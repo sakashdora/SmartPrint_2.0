@@ -2,6 +2,17 @@ import { icon } from './ui.js';
 import { downloadPdf, showDocument, getDocPageCount } from './viewer.js';
 import { waitForQuote } from './preparation.js';
 import { openDocumentEditor } from './crop.js';
+import {
+  parseRangeToSet,
+  pagesToRangeString,
+  loadImageFromFile,
+  applyQuickTransformToFile,
+  renderPdfPages,
+  composeMultiPagePdf,
+  composeIdCardPdf,
+  composeCollagePdf,
+  renderLiveSheetPreview
+} from './studio.js';
 
 // Same rules as the server's print-options.js, so the on-screen page count and price match what is charged.
 export const PAGES_PER_SIDE = { single: 1, two: 2, four: 4, card: 1 };
@@ -294,7 +305,6 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       </dialog>
     </main>`);
 
-    // Wire up Find a Shop buttons to show the real active shops list
     const openShopModal = async () => {
       const modal = document.querySelector('#shop-finder-modal');
       const listContainer = document.querySelector('#shop-finder-list');
@@ -353,13 +363,42 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     return;
   }
 
-  const isImage = file => /\.(png|jpe?g)$/i.test(file.name);
+  const isImage = file => /\.(png|jpe?g)$/i.test(file?.name || '');
+  const isPdfFile = file => /\.pdf$/i.test(file?.name || '');
+
+  // Core order state
   let files = [], originalFiles = [], editedFiles = [], activeDocumentMode = 'original';
   let quote = null, isCalculating = false, isOrdering = false, knownPageCount = null, pageTotalKnown = false;
   let revision = 0, calculateTimer, preview, pendingPreparation, sourceRevision = 0;
   let localPreviews = [];
   let preparedQuote;
   const uploadsByFile = new WeakMap();
+
+  // Studio state: supports Document (1 PDF/Office OR 1..N scanned images), ID Card (Front + Back), and Photo Collage (2/4/6/9-up)
+  let studioMode = 'document'; // 'document' | 'idcard' | 'collage'
+  let imageItems = [];         // [{ id, origFile, editedFile, isEdited }] for multi-image scans / collage
+  let pdfPageItems = [];       // [{ pageNum, origFile, editedFile, isEdited }] when editing a multi-page PDF
+  let idCardState = {
+    frontOrig: null,
+    frontEdited: null,
+    backOrig: null,
+    backEdited: null,
+    arrangement: 'stacked',   // 'stacked' | 'side-by-side' | 'single-side'
+    repeatCount: 1,           // 1 | 2 | 4
+    cutGuides: true,
+    fit: 'contain'
+  };
+  let collageState = {
+    perSheet: 4,              // 2 | 4 | 6 | 9
+    fit: 'contain',           // 'contain' | 'fill'
+    orientation: 'portrait',  // 'portrait' | 'landscape'
+    marginMode: 'normal',     // 'normal' | 'tight'
+    showBorders: true
+  };
+  let activePreviewTab = 'live'; // 'live' | 'original'
+  let liveSheetIndex = 0;
+  let livePageSources = [];      // Cached HTMLImageElement / HTMLCanvasElement per source page for instant WYSIWYG rendering
+  let composeGeneration = 0;
 
   function formatBytes(bytes) {
     if (!bytes) return '0 B';
@@ -384,7 +423,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         </div>
       </div>
       <div class="shop-rates-row">
-        <span class="rate-badge rate-bw">${money(shop.bw)} B&W / page</span>
+        <span class="rate-badge rate-bw">${money(shop.bw)} B&amp;W / page</span>
         <span class="rate-badge rate-color">${money(shop.color)} Colour / page</span>
       </div>
     </div>
@@ -392,33 +431,33 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     <!-- Hero Header -->
     <div class="customer-hero-header">
       <h1 class="customer-hero-title">Print your document</h1>
-      <p class="customer-hero-sub">Choose a file, pick your options and pay. The shop prints it for you to collect.</p>
-      
+      <p class="customer-hero-sub">Scan or upload documents, Aadhaar/ID cards, or photo collages. Adjust cleanly, preview exact A4 sheets, and print.</p>
+
       <!-- 3-Step Indicator -->
       <div class="customer-stepper" aria-label="Order progress">
         <div class="step-item is-active" id="step-1">
           <span class="step-circle"><span class="step-circle-num">1</span><span class="step-circle-check">✓</span></span>
-          <span class="step-name">Upload file</span>
+          <span class="step-name">Upload &amp; Adjust</span>
         </div>
         <div class="step-line" id="line-1"></div>
         <div class="step-item" id="step-2">
           <span class="step-circle"><span class="step-circle-num">2</span><span class="step-circle-check">✓</span></span>
-          <span class="step-name">Print options</span>
+          <span class="step-name">Layout &amp; Options</span>
         </div>
         <div class="step-line" id="line-2"></div>
         <div class="step-item" id="step-3">
           <span class="step-circle"><span class="step-circle-num">3</span><span class="step-circle-check">✓</span></span>
-          <span class="step-name">Pay & print</span>
+          <span class="step-name">Pay &amp; Print</span>
         </div>
       </div>
     </div>
 
     <!-- Two-Column Order Layout -->
     <div class="customer-order-layout">
-      <!-- Left Column: Step 1 (Document) & Step 2 (Print Options) -->
+      <!-- Left Column: Step 1 (Document & Studio) & Step 2 (Print Options) -->
       <div class="customer-steps-column">
-        
-        <!-- Step 1 Card: Select Document -->
+
+        <!-- Step 1 Card: Select Document / Studio -->
         <section class="panel customer-card select-document-card" id="drop-panel">
           <div class="customer-card-header">
             <div class="card-step-title">
@@ -433,31 +472,110 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
             </div>
           </div>
 
+          <!-- Intent Switcher: Document, ID Card, Photo Collage -->
+          <div class="studio-mode-bar" id="studio-mode-bar" role="tablist" aria-label="Print type">
+            <button type="button" class="studio-mode-btn is-active" data-studio="document" id="tab-studio-document" role="tab" aria-selected="true">
+              ${icon('file')} <span>Document / Scan</span>
+            </button>
+            <button type="button" class="studio-mode-btn" data-studio="idcard" id="tab-studio-idcard" role="tab" aria-selected="false">
+              ${icon('idcard')} <span>ID Card (Front &amp; Back)</span>
+            </button>
+            <button type="button" class="studio-mode-btn" data-studio="collage" id="tab-studio-collage" role="tab" aria-selected="false">
+              ${icon('collage')} <span>Photo Collage</span>
+            </button>
+          </div>
+
           <div class="document-section-content">
-            <!-- State 1: Upload Dropzone (visible before upload) -->
+            <!-- State 1: Upload Dropzone (visible before upload in Document / Collage mode) -->
             <div class="direct-dropzone" id="direct-dropzone">
               <div class="dropzone-icon-circle">
                 ${icon('upload')}
               </div>
-              <strong class="dropzone-main-text"><span class="only-pointer">Drag &amp; drop your document here</span><span class="only-touch">Add the document you want to print</span></strong>
+              <strong class="dropzone-main-text" id="dropzone-main-title">
+                <span class="only-pointer">Drag &amp; drop your document or photos here</span>
+                <span class="only-touch">Upload a document or scan pages with your camera</span>
+              </strong>
               <span class="dropzone-or-divider only-pointer">or</span>
-              <label class="primary btn-browse-files" for="files">
-                ${icon('file')} <span>Choose a file</span>
-              </label>
-              <label class="secondary btn-take-photo only-touch" for="camera">
-                ${icon('crop')} <span>Take a photo of a page</span>
-              </label>
+              <div class="dropzone-cta-row">
+                <label class="primary btn-browse-files" for="files">
+                  ${icon('file')} <span id="dropzone-choose-label">Choose file(s)</span>
+                </label>
+                <label class="secondary btn-take-photo" for="camera">
+                  ${icon('crop')} <span>Scan with Camera</span>
+                </label>
+              </div>
               <input id="camera" class="visually-hidden" type="file" accept="image/*" capture="environment">
-              <p class="dropzone-sub-text">PDF, JPG, PNG${health.office ? ', Word, PowerPoint, Excel' : ''}<br>Up to 20 MB</p>
+              <p class="dropzone-sub-text" id="dropzone-sub-text">PDF, JPG, PNG${health.office ? ', Word, PowerPoint, Excel' : ''} &bull; Single or multi-page scans up to 20 MB</p>
               <input id="files" class="visually-hidden" type="file" accept=".pdf,.jpg,.jpeg,.png${health.office ? ',.docx,.pptx,.xlsx' : ''}" multiple>
+              <input id="add-more-files" class="visually-hidden" type="file" accept=".jpg,.jpeg,.png" multiple>
+              <input id="id-front-input" class="visually-hidden" type="file" accept=".jpg,.jpeg,.png,image/*">
+              <input id="id-back-input" class="visually-hidden" type="file" accept=".jpg,.jpeg,.png,image/*">
+            </div>
+
+            <!-- Guided ID Card Studio Slots (shown when ID Card mode is selected) -->
+            <div class="idcard-studio-panel" id="idcard-studio-panel" hidden>
+              <div class="idcard-slots-grid">
+                <div class="idcard-slot-card" id="idcard-slot-front">
+                  <div class="idcard-slot-head">
+                    <strong>Front Side</strong>
+                    <span class="badge" id="idcard-front-badge">Empty</span>
+                  </div>
+                  <div class="idcard-slot-preview" id="idcard-front-preview">
+                    <span class="muted small">Upload or snap Front of Aadhaar / PAN / ID</span>
+                  </div>
+                  <div class="idcard-slot-actions">
+                    <label class="secondary small" for="id-front-input">${icon('upload')} <span>Upload / Snap</span></label>
+                    <button type="button" class="secondary small" id="btn-id-crop-front" disabled>${icon('crop')} <span>Crop CR80</span></button>
+                    <button type="button" class="secondary small" id="btn-id-rot-front" disabled title="Rotate 90°">${icon('rotate')}</button>
+                  </div>
+                </div>
+
+                <div class="idcard-slot-card" id="idcard-slot-back">
+                  <div class="idcard-slot-head">
+                    <strong>Back Side <span class="muted small">(optional)</span></strong>
+                    <span class="badge" id="idcard-back-badge">Empty</span>
+                  </div>
+                  <div class="idcard-slot-preview" id="idcard-back-preview">
+                    <span class="muted small">Upload or snap Back side (or leave blank for 1-side)</span>
+                  </div>
+                  <div class="idcard-slot-actions">
+                    <label class="secondary small" for="id-back-input">${icon('upload')} <span>Upload / Snap</span></label>
+                    <button type="button" class="secondary small" id="btn-id-crop-back" disabled>${icon('crop')} <span>Crop CR80</span></button>
+                    <button type="button" class="secondary small" id="btn-id-rot-back" disabled title="Rotate 90°">${icon('rotate')}</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="idcard-studio-controls">
+                <div class="studio-control-row">
+                  <span class="studio-ctrl-label">ID Placement:</span>
+                  <div class="studio-chip-group" id="idcard-arrangement-group">
+                    <button type="button" class="studio-chip is-active" data-arr="stacked">Stacked (Standard)</button>
+                    <button type="button" class="studio-chip" data-arr="side-by-side">Side-by-Side</button>
+                    <button type="button" class="studio-chip" data-arr="single-side">Front Only</button>
+                  </div>
+                </div>
+                <div class="studio-control-row">
+                  <span class="studio-ctrl-label">Copies on Sheet:</span>
+                  <div class="studio-chip-group" id="idcard-repeat-group">
+                    <button type="button" class="studio-chip is-active" data-rep="1">1 Set</button>
+                    <button type="button" class="studio-chip" data-rep="2">2 Sets</button>
+                    <button type="button" class="studio-chip" data-rep="4">4 Sets</button>
+                  </div>
+                  <label class="studio-toggle-inline">
+                    <input type="checkbox" id="chk-id-cutguides" checked> Cut guides
+                  </label>
+                  <button type="button" class="secondary small" id="btn-id-swap" title="Swap Front & Back">${icon('refresh')} Swap</button>
+                </div>
+              </div>
             </div>
 
             <!-- Empty Preview Placeholder (visible before upload) -->
             <div class="preview-empty-card" id="preview-empty-state">
               <div class="preview-empty-icon">${icon('file')}</div>
               <div class="preview-empty-text">
-                <strong>Document preview</strong>
-                <p>Your document preview will appear here after you upload a file.</p>
+                <strong>Live A4 Print Preview</strong>
+                <p>Upload a document, ID card, or photos to crop, remove shadows, arrange layouts, and inspect the exact printable sheet.</p>
               </div>
             </div>
 
@@ -492,12 +610,52 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               </div>
             </div>
 
+            <!-- Incremental Multi-Page / Collage Photo Tray -->
+            <div class="scan-pages-tray" id="scan-pages-tray" hidden>
+              <div class="scan-tray-header">
+                <strong id="scan-tray-title">Scanned Pages &amp; Photos</strong>
+                <div class="scan-tray-actions">
+                  <label class="secondary small" for="add-more-files">${icon('plus')} <span>Add Photo / Page</span></label>
+                  <button type="button" class="secondary small" id="btn-tray-camera">${icon('crop')} <span>Camera Scan</span></button>
+                </div>
+              </div>
+              <div class="scan-tray-grid" id="scan-tray-grid"></div>
+            </div>
+
+            <!-- Collage Studio Controls (visible when Photo Collage mode is active and photos are loaded) -->
+            <div class="collage-studio-panel" id="collage-studio-panel" hidden>
+              <div class="studio-control-row">
+                <span class="studio-ctrl-label">Grid per Sheet:</span>
+                <div class="studio-chip-group" id="collage-persheet-group">
+                  <button type="button" class="studio-chip" data-per="2">2 Photos</button>
+                  <button type="button" class="studio-chip is-active" data-per="4">4 Photos (2×2)</button>
+                  <button type="button" class="studio-chip" data-per="6">6 Photos</button>
+                  <button type="button" class="studio-chip" data-per="9">9 Photos (3×3)</button>
+                </div>
+              </div>
+              <div class="studio-control-row">
+                <span class="studio-ctrl-label">Photo Fit:</span>
+                <div class="studio-chip-group" id="collage-fit-group">
+                  <button type="button" class="studio-chip is-active" data-fit="contain">Fit Whole Photo</button>
+                  <button type="button" class="studio-chip" data-fit="fill">Fill Frame</button>
+                </div>
+                <span class="studio-ctrl-label">Orientation:</span>
+                <div class="studio-chip-group" id="collage-orient-group">
+                  <button type="button" class="studio-chip is-active" data-orient="portrait">Portrait</button>
+                  <button type="button" class="studio-chip" data-orient="landscape">Landscape</button>
+                </div>
+                <label class="studio-toggle-inline">
+                  <input type="checkbox" id="chk-collage-borders" checked> Frame borders
+                </label>
+              </div>
+            </div>
+
             <!-- State 2: Dedicated Document Editor Section -->
             <div class="document-editor-card" id="document-editor-card" hidden>
               <div class="doc-editor-section-header">
                 <div class="doc-editor-title-group">
-                  <strong class="doc-editor-title">Document Editor</strong>
-                  <span class="doc-editor-sub">Edit, enhance or rotate your document before printing.</span>
+                  <strong class="doc-editor-title">Document Scan &amp; Adjustment</strong>
+                  <span class="doc-editor-sub">Straighten corners, remove shadows, redact private info, or rotate before printing.</span>
                 </div>
                 <span class="badge active" id="doc-editor-status-badge">Original (Unedited)</span>
               </div>
@@ -518,18 +676,18 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
                   ${icon('rotate')} <span>Rotate</span>
                 </button>
                 <button type="button" class="action-chip-btn" id="chip-doc-autocrop" title="Automatically detect corners and crop">
-                  ${icon('crop')} <span>Crop</span>
+                  ${icon('crop')} <span>Auto Crop</span>
                 </button>
                 <button type="button" class="action-chip-btn" id="chip-doc-corners" title="Adjust 4 independent corners">
                   📐 <span>4-Corner</span>
                 </button>
-                <button type="button" class="action-chip-btn" id="chip-doc-enhance" title="Boost text contrast and clarity">
-                  ✨ <span>Enhance</span>
+                <button type="button" class="action-chip-btn" id="chip-doc-enhance" title="Remove shadows and sharpen text">
+                  ✨ <span>Scan Enhance</span>
                 </button>
                 <button type="button" class="action-chip-btn" id="chip-doc-blur" title="Redact private personal details">
                   🔒 <span>Redact</span>
                 </button>
-                <button type="button" class="action-chip-btn" id="chip-doc-filters" title="Grayscale or Clean B&W">
+                <button type="button" class="action-chip-btn" id="chip-doc-filters" title="Magic Scan, Grayscale or Clean B&amp;W">
                   🎨 <span>Filters</span>
                 </button>
                 <button type="button" class="action-chip-btn" id="btn-revert-original" title="Reset all changes to original">
@@ -540,7 +698,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               <!-- Active Edit Banner -->
               <div class="doc-edit-active-banner" id="doc-edit-active-banner" hidden>
                 <div class="active-banner-info">
-                  <span class="active-banner-pill">✓ Document Edited</span>
+                  <span class="active-banner-pill">✓ Document Adjusted</span>
                   <span class="active-banner-text" id="doc-edit-active-text">Scanner enhancements applied. Ready for printing.</span>
                 </div>
                 <div class="active-banner-actions">
@@ -558,13 +716,28 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
                   <span class="preview-pill" id="preview-pill">No file chosen</span>
                 </div>
                 <div class="preview-header-right">
+                  <div class="preview-mode-pills" id="preview-mode-pills" hidden>
+                    <button type="button" class="preview-tab-btn is-active" id="btn-preview-live">A4 Sheet Preview</button>
+                    <button type="button" class="preview-tab-btn" id="btn-preview-source">Source File</button>
+                  </div>
                   <button type="button" class="secondary small btn-view-layout" id="show-preview" disabled>
                     View print layout
                   </button>
                 </div>
               </div>
               <div class="preview-box-content" id="preview-viewport">
-                <!-- Actual rendered previews -->
+                <!-- Live WYSIWYG A4 Sheet Canvas -->
+                <div id="live-sheet-wrap" class="live-sheet-wrap" hidden>
+                  <div class="paper-frame live-paper-frame">
+                    <canvas id="live-sheet-canvas" aria-label="Live A4 print sheet preview"></canvas>
+                  </div>
+                  <div class="preview-toolbar live-sheet-toolbar" id="live-sheet-toolbar">
+                    <button type="button" class="secondary" id="btn-live-prev">← Prev Sheet</button>
+                    <span id="live-sheet-label" aria-live="polite">Sheet 1 of 1</span>
+                    <button type="button" class="secondary" id="btn-live-next">Next Sheet →</button>
+                  </div>
+                </div>
+                <!-- Actual rendered source & server PDF previews -->
                 <div id="source-preview" class="source-preview-container"></div>
                 <div id="document-preview" class="document-preview-container"></div>
               </div>
@@ -594,7 +767,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
                   <div class="option-card-inner">
                     <span class="option-radio-dot"></span>
                     <div class="option-card-content">
-                      <strong class="option-title">Black & White</strong>
+                      <strong class="option-title">Black &amp; White</strong>
                       <span class="option-price">(${money(shop.bw)})</span>
                     </div>
                   </div>
@@ -650,7 +823,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               </div>
             </div>
 
-            <!-- Pages to print: one tap for the common choices, or type your own -->
+            <!-- Pages to print: visual picker + one-tap chips + custom input -->
             <div class="option-group option-pages-group">
               <label class="option-group-label" for="print-range-input">Pages to print</label>
               <div class="page-chips" role="group" aria-label="Choose which pages to print">
@@ -660,6 +833,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
                 <button type="button" class="page-chip" data-range="odd">Odd pages</button>
                 <button type="button" class="page-chip" data-range="even">Even pages</button>
               </div>
+              <div class="visual-page-picker" id="visual-page-picker" hidden></div>
               <div class="input-with-icon">
                 <input id="print-range-input" name="range" placeholder="Or type pages, e.g. 1-3, 5" autocomplete="off" maxlength="200">
               </div>
@@ -718,7 +892,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
             </div>
             <div class="summary-spec-row">
               <span>Colour</span>
-              <strong id="summary-spec-color">Black & White</strong>
+              <strong id="summary-spec-color">Black &amp; White</strong>
             </div>
             <div class="summary-spec-row">
               <span>Sides</span>
@@ -784,8 +958,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   </main>`);
 
   const form = document.querySelector('#print-form');
-  // Only offer what this shop's printers can actually do (set by the shop owner, or detected from the printer).
-  //   disable: the option cannot be chosen (no connected printer can do it); a plain note only warns (a capable printer exists but is not ready).
+  const qsa = (root, sel) => (typeof root?.querySelectorAll === 'function' ? [...root.querySelectorAll(sel)] : []);
   const setNote = (selector, groupSelector, key, message, { disable = false } = {}) => {
     const input = form.querySelector(selector);
     if (!input) return;
@@ -798,8 +971,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     else if (message && note) note.innerHTML = message;
     else if (!message && note) note.remove();
   };
-  // What this shop's printers can do, and which of them are ready right now. Called on load and every 20 seconds, so a
-  // printer that is switched off, jammed or unplugged is reflected without the customer reloading the page.
+
   let capabilitiesApplied = false;
   function applyShopCapabilities() {
     if (!shop.printerCount && !capabilitiesApplied) return;
@@ -820,30 +992,13 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     try { Object.assign(shop, await api(`/api/shops/${encodeURIComponent(slug)}`)); applyShopCapabilities(); } catch {}
   }, 20000);
   capabilityTimer.unref?.();
+
   const dropPanel = document.querySelector('#drop-panel');
   const fileInput = document.querySelector('#files');
-  // A photo taken with the phone camera goes through exactly the same path as a chosen file.
-  document.querySelector('#camera')?.addEventListener('change', event => {
-    const transfer = new DataTransfer();
-    [...event.target.files].forEach(file => transfer.items.add(file));
-    if (transfer.files.length) { fileInput.files = transfer.files; fileInput.dispatchEvent(new Event('change', { bubbles: true })); }
-    event.target.value = '';
-  });
-  // Phone checkout bar: shows the price and the order button without scrolling back up. It only mirrors the real controls.
-  {
-    const bar = document.querySelector('#mobile-checkout-bar'), real = document.querySelector('#place-order-btn'), total = document.querySelector('#total-amount');
-    const sync = () => {
-      document.querySelector('#mobile-total').textContent = total.textContent;
-      document.querySelector('#mobile-place-order').disabled = real.disabled;
-      bar.hidden = real.disabled && !/\d/.test(total.textContent); // nothing to pay yet: stay out of the way
-    };
-    if (bar && real && total && typeof MutationObserver === 'function') {
-      new MutationObserver(sync).observe(total, { childList: true, characterData: true, subtree: true });
-      new MutationObserver(sync).observe(real, { attributes: true, attributeFilter: ['disabled'] });
-      document.querySelector('#mobile-place-order').onclick = () => real.click();
-      sync();
-    }
-  }
+  const addMoreInput = document.querySelector('#add-more-files');
+  const idFrontInput = document.querySelector('#id-front-input');
+  const idBackInput = document.querySelector('#id-back-input');
+  const cameraInput = document.querySelector('#camera');
   const dropzone = document.querySelector('#direct-dropzone');
   const fileDisplay = document.querySelector('#selected-files-display');
   const placeBtn = document.querySelector('#place-order-btn');
@@ -854,16 +1009,68 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   const previewButton = document.querySelector('#show-preview');
   const retryButton = document.querySelector('#retry-quote');
 
+  // Helper: sync visual .is-active / .choice-card-active classes with actual radio input state
+  function syncOptionCardStyles() {
+    form.querySelectorAll('input[type=radio]').forEach(r => {
+      const cardParent = r.closest('.option-card');
+      const segParent = r.closest('.segment-btn');
+      if (cardParent) cardParent.classList.toggle('choice-card-active', r.checked);
+      if (segParent) segParent.classList.toggle('is-active', r.checked);
+    });
+  }
+
+  function setRadioValue(name, value) {
+    const target = form.querySelector(`input[name="${name}"][value="${value}"]`);
+    if (target) target.checked = true;
+    if (form.elements?.[name]) form.elements[name].value = value;
+    syncOptionCardStyles();
+  }
+
+  // Phone checkout bar sync
+  {
+    const bar = document.querySelector('#mobile-checkout-bar'), real = document.querySelector('#place-order-btn'), total = document.querySelector('#total-amount');
+    const sync = () => {
+      document.querySelector('#mobile-total').textContent = total.textContent;
+      document.querySelector('#mobile-place-order').disabled = real.disabled;
+      bar.hidden = real.disabled && !/\d/.test(total.textContent);
+    };
+    if (bar && real && total && typeof MutationObserver === 'function') {
+      new MutationObserver(sync).observe(total, { childList: true, characterData: true, subtree: true });
+      new MutationObserver(sync).observe(real, { attributes: true, attributeFilter: ['disabled'] });
+      document.querySelector('#mobile-place-order').onclick = () => real.click();
+      sync();
+    }
+  }
+
+  function isUsingComposedPdf() {
+    if (studioMode === 'collage' && imageItems.length > 0) return true;
+    if (studioMode === 'idcard') {
+      const front = idCardState.frontEdited || idCardState.frontOrig;
+      const back = idCardState.backEdited || idCardState.backOrig;
+      if (!front) return false;
+      const needsCustomSheet = !back || idCardState.arrangement !== 'stacked' || idCardState.repeatCount > 1 || idCardState.cutGuides;
+      return needsCustomSheet;
+    }
+    if (studioMode === 'document' && imageItems.length > 1) return true;
+    return false;
+  }
+
+  function effectiveClientLayout() {
+    if (studioMode === 'collage') return 'single';
+    if (studioMode === 'idcard') return isUsingComposedPdf() ? 'single' : 'card';
+    return readOptions().layout;
+  }
+
   function updateInstantPriceDisplay() {
     const total = knownPageCount ?? quote?.pages;
-    if (!total || !files.length) { syncPageChoices(null); return; }
+    if (!total || !files.length) { syncPageChoices(null); renderVisualPagePicker(null); return; }
     const settings = readOptions();
-    // Count only the pages the customer chose; if the total is a guess (office files are counted on the server) or the
-    // range is not valid yet, fall back to the whole document and let the server quote give the exact figure.
+    const effectiveLayout = isUsingComposedPdf() ? 'single' : settings.layout;
     const chosen = pageTotalKnown ? countSelectedPages(settings.range, total) : { count: null, error: null };
     syncPageChoices(pageTotalKnown ? total : null, chosen);
+    renderVisualPagePicker(pageTotalKnown ? total : null);
     const pCount = chosen.count ? chosen.count : total;
-    const { sides, sheets, amount } = estimatePrint(pCount, settings, { color: shop.color ?? 1000, bw: shop.bw ?? 200 });
+    const { sides, sheets, amount } = estimatePrint(pCount, { ...settings, layout: effectiveLayout }, { color: shop.color ?? 1000, bw: shop.bw ?? 200 });
 
     const specPages = document.querySelector('#spec-pages');
     if (specPages) specPages.textContent = String(pCount);
@@ -885,37 +1092,530 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     const sidesEl = document.querySelector('#summary-spec-sides');
     if (sidesEl) sidesEl.textContent = options.duplex ? 'Both sides (Duplex)' : 'One-sided';
     const layoutEl = document.querySelector('#summary-spec-layout');
-    if (layoutEl) layoutEl.textContent = LAYOUT_NAMES[options.layout] || 'Standard';
+    if (layoutEl) {
+      if (studioMode === 'collage') layoutEl.textContent = `Collage (${collageState.perSheet}/sheet)`;
+      else if (studioMode === 'idcard') layoutEl.textContent = `ID Card (${idCardState.arrangement === 'side-by-side' ? 'Side-by-Side' : idCardState.arrangement === 'single-side' ? 'Front Only' : 'Stacked'})`;
+      else layoutEl.textContent = LAYOUT_NAMES[options.layout] || 'Standard';
+    }
     const copiesEl = document.querySelector('#spec-copies');
     if (copiesEl) copiesEl.textContent = String(options.copies);
     updateInstantPriceDisplay();
+    void refreshLiveSheetPreview();
   }
 
   function updateFileMetaDisplay(pageCount) {
-    const activeList = activeDocumentMode === 'original' ? originalFiles : editedFiles;
+    const activeList = files.length ? files : (activeDocumentMode === 'original' ? originalFiles : editedFiles);
     if (!activeList.length) return;
-    const names = activeList.map(f => f.name).join(' + ');
+    let names = activeList.map(f => f.name).join(' + ');
+    if (studioMode === 'collage' && imageItems.length) {
+      names = `Photo Collage (${imageItems.length} photo${imageItems.length === 1 ? '' : 's'})`;
+    } else if (studioMode === 'idcard') {
+      const hasFront = Boolean(idCardState.frontEdited || idCardState.frontOrig);
+      const hasBack = Boolean(idCardState.backEdited || idCardState.backOrig);
+      names = hasFront && hasBack ? 'ID Card (Front + Back)' : hasFront ? 'ID Card (Front)' : names;
+    } else if (imageItems.length > 1) {
+      names = `Scanned Document (${imageItems.length} pages)`;
+    }
     const totalSize = activeList.reduce((sum, f) => sum + f.size, 0);
     const nameEl = document.querySelector('#display-file-name');
     const sizeEl = document.querySelector('#display-file-size');
     if (nameEl) nameEl.textContent = names;
     if (sizeEl) {
-      const pageNum = pageCount ?? (quote?.pages);
-      const pageStr = pageNum ? ` • ${pageNum} page${pageNum === 1 ? '' : 's'}` : (activeList.length === 1 ? ' • 1 file' : ' • 2 files');
+      const pageNum = pageCount ?? quote?.pages;
+      const pageStr = pageNum ? ` • ${pageNum} page${pageNum === 1 ? '' : 's'}` : (activeList.length === 1 ? ' • 1 file' : ` • ${activeList.length} files`);
       sizeEl.textContent = `${formatBytes(totalSize)}${pageStr}`;
     }
     const badgeEl = document.querySelector('#file-type-badge');
     if (badgeEl && activeList[0]) {
       const isPdf = /\.pdf$/i.test(activeList[0].name);
       const isImg = /\.(png|jpe?g)$/i.test(activeList[0].name);
-      badgeEl.textContent = isPdf ? 'PDF' : isImg ? 'IMG' : 'DOC';
+      badgeEl.textContent = studioMode === 'idcard' ? 'ID' : studioMode === 'collage' ? 'GRID' : isPdf ? 'PDF' : isImg ? 'IMG' : 'DOC';
       badgeEl.className = isPdf ? 'file-badge-pdf' : isImg ? 'file-badge-img' : 'file-badge-doc';
     }
   }
 
+  // Visual clickable page picker for multi-page PDFs / scans
+  function renderVisualPagePicker(total) {
+    const picker = document.querySelector('#visual-page-picker');
+    if (!picker) return;
+    if (!total || total < 2 || studioMode !== 'document') {
+      picker.hidden = true;
+      picker.innerHTML = '';
+      return;
+    }
+    const maxButtons = Math.min(total, 30);
+    const currentSet = parseRangeToSet(form.elements.range?.value ?? '', total);
+    picker.hidden = false;
+    picker.innerHTML = `<span class="visual-picker-label">Tap pages:</span>` +
+      Array.from({ length: maxButtons }, (_, idx) => {
+        const p = idx + 1;
+        const active = currentSet ? currentSet.has(p) : true;
+        return `<button type="button" class="visual-page-pill ${active ? 'is-selected' : ''}" data-page-pick="${p}" aria-pressed="${active}">${p}</button>`;
+      }).join('') +
+      (total > maxButtons ? `<span class="muted small">+${total - maxButtons} more (use range box)</span>` : '');
+
+    picker.querySelectorAll('[data-page-pick]').forEach(btn => {
+      btn.onclick = () => {
+        const p = Number(btn.dataset.pagePick);
+        const set = parseRangeToSet(form.elements.range?.value ?? '', total) || new Set(Array.from({ length: total }, (_, i) => i + 1));
+        if (set.has(p)) {
+          if (set.size <= 1) { notify('At least 1 page must stay selected.'); return; }
+          set.delete(p);
+        } else {
+          set.add(p);
+        }
+        form.elements.range.value = pagesToRangeString(set, total);
+        form.elements.range.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+    });
+  }
+
+  // Load image elements for live WYSIWYG A4 sheet rendering
+  async function rebuildLivePageSources() {
+    livePageSources = [];
+    if (typeof Image === 'undefined' || typeof URL?.createObjectURL !== 'function') return;
+    try {
+      if (studioMode === 'idcard') {
+        const front = idCardState.frontEdited || idCardState.frontOrig;
+        const back = idCardState.backEdited || idCardState.backOrig;
+        if (front) livePageSources.push(await loadImageFromFile(front));
+        if (back) livePageSources.push(await loadImageFromFile(back));
+      } else if (imageItems.length) {
+        for (const item of imageItems) {
+          livePageSources.push(await loadImageFromFile(item.editedFile || item.origFile));
+        }
+      } else if (pdfPageItems.length) {
+        for (const item of pdfPageItems) {
+          livePageSources.push(await loadImageFromFile(item.editedFile || item.origFile));
+        }
+      } else if (files.length === 1 && isImage(files[0])) {
+        livePageSources.push(await loadImageFromFile(files[0]));
+      } else if (files.length === 1 && isPdfFile(files[0])) {
+        const rendered = await renderPdfPages(files[0], { scale: 0.85, maxPages: 12 });
+        for (const pf of rendered.pages) {
+          livePageSources.push(await loadImageFromFile(pf));
+        }
+      }
+    } catch {
+      livePageSources = [];
+    }
+    liveSheetIndex = 0;
+    await refreshLiveSheetPreview();
+  }
+
+  async function refreshLiveSheetPreview() {
+    const wrap = document.querySelector('#live-sheet-wrap');
+    const canvas = document.querySelector('#live-sheet-canvas');
+    const pills = document.querySelector('#preview-mode-pills');
+    const sourceEl = document.querySelector('#source-preview');
+    const docEl = document.querySelector('#document-preview');
+    if (!wrap || !canvas || typeof canvas.getContext !== 'function') return;
+
+    if (!livePageSources.length || !files.length) {
+      wrap.hidden = true;
+      if (pills) pills.hidden = true;
+      return;
+    }
+
+    if (pills) pills.hidden = false;
+    const options = readOptions();
+    let selectedSources = livePageSources;
+    if (studioMode === 'document' && livePageSources.length > 1) {
+      const set = parseRangeToSet(options.range, livePageSources.length);
+      if (set && set.size) {
+        selectedSources = [...set].sort((a, b) => a - b).map(n => livePageSources[n - 1]).filter(Boolean);
+      }
+    }
+
+    const layoutType = studioMode === 'collage' ? 'collage' : studioMode === 'idcard' ? 'card' : options.layout;
+    const { totalSheets } = await renderLiveSheetPreview(canvas, {
+      pageSources: selectedSources,
+      layout: layoutType,
+      color: options.color,
+      sheetIndex: liveSheetIndex,
+      idCardConfig: idCardState,
+      collageConfig: collageState
+    });
+
+    if (liveSheetIndex >= totalSheets) liveSheetIndex = Math.max(0, totalSheets - 1);
+    const label = document.querySelector('#live-sheet-label');
+    const prevBtn = document.querySelector('#btn-live-prev');
+    const nextBtn = document.querySelector('#btn-live-next');
+    if (label) {
+      const duplexSide = options.duplex && totalSheets > 1 ? ` · ${liveSheetIndex % 2 === 0 ? 'Front' : 'Back'}` : '';
+      label.textContent = `Sheet ${liveSheetIndex + 1} of ${totalSheets}${duplexSide}`;
+    }
+    if (prevBtn) prevBtn.disabled = liveSheetIndex <= 0;
+    if (nextBtn) nextBtn.disabled = liveSheetIndex >= totalSheets - 1;
+
+    const showLive = activePreviewTab === 'live' && (!docEl || docEl.hidden !== false);
+    wrap.hidden = !showLive;
+    if (sourceEl && pills && !pills.hidden) {
+      sourceEl.hidden = showLive;
+    }
+  }
+
+  function renderStudioPanels() {
+    const idPanel = document.querySelector('#idcard-studio-panel');
+    const collagePanel = document.querySelector('#collage-studio-panel');
+    const tray = document.querySelector('#scan-pages-tray');
+    const trayGrid = document.querySelector('#scan-tray-grid');
+    const trayTitle = document.querySelector('#scan-tray-title');
+    const dzTitle = document.querySelector('#dropzone-main-title');
+    const dzChoose = document.querySelector('#dropzone-choose-label');
+
+    qsa(document, '.studio-mode-btn').forEach(btn => {
+      const isAct = btn.dataset.studio === studioMode;
+      btn.classList.toggle('is-active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+    });
+
+    if (dzTitle && dzChoose) {
+      if (studioMode === 'collage') {
+        dzChoose.textContent = 'Choose Photos';
+      } else {
+        dzChoose.textContent = 'Choose a file';
+      }
+    }
+
+    if (idPanel) idPanel.hidden = studioMode !== 'idcard';
+    if (collagePanel) collagePanel.hidden = !(studioMode === 'collage' && imageItems.length > 0);
+    if (dropzone) {
+      if (studioMode === 'idcard') dropzone.hidden = true;
+      else dropzone.hidden = files.length > 0;
+    }
+
+    // Update ID card slot previews
+    if (studioMode === 'idcard') {
+      const frontFile = idCardState.frontEdited || idCardState.frontOrig;
+      const backFile = idCardState.backEdited || idCardState.backOrig;
+      const fBadge = document.querySelector('#idcard-front-badge');
+      const bBadge = document.querySelector('#idcard-back-badge');
+      const fPrev = document.querySelector('#idcard-front-preview');
+      const bPrev = document.querySelector('#idcard-back-preview');
+      const cropF = document.querySelector('#btn-id-crop-front');
+      const rotF = document.querySelector('#btn-id-rot-front');
+      const cropB = document.querySelector('#btn-id-crop-back');
+      const rotB = document.querySelector('#btn-id-rot-back');
+
+      if (fBadge) { fBadge.textContent = frontFile ? (idCardState.frontEdited ? 'Cropped' : 'Ready') : 'Empty'; fBadge.className = frontFile ? 'badge active' : 'badge'; }
+      if (bBadge) { bBadge.textContent = backFile ? (idCardState.backEdited ? 'Cropped' : 'Ready') : 'Optional'; bBadge.className = backFile ? 'badge active' : 'badge'; }
+      if (cropF) cropF.disabled = !frontFile;
+      if (rotF) rotF.disabled = !frontFile;
+      if (cropB) cropB.disabled = !backFile;
+      if (rotB) rotB.disabled = !backFile;
+
+      const mountThumb = (el, file, emptyText) => {
+        if (!el) return;
+        if (!file) { el.innerHTML = `<span class="muted small">${emptyText}</span>`; return; }
+        if (typeof URL?.createObjectURL === 'function') {
+          const img = document.createElement('img');
+          img.className = 'idcard-slot-thumb';
+          img.alt = file.name;
+          const u = URL.createObjectURL(file);
+          img.src = u;
+          img.onload = () => URL.revokeObjectURL(u);
+          el.replaceChildren(img);
+        } else {
+          el.textContent = file.name;
+        }
+      };
+      mountThumb(fPrev, frontFile, 'Upload or snap Front of Aadhaar / PAN / ID');
+      mountThumb(bPrev, backFile, 'Upload or snap Back side (or leave blank for 1-side)');
+    }
+
+    // Update incremental scan / photo tray
+    if (tray && trayGrid) {
+      const items = studioMode === 'collage' ? imageItems : (studioMode === 'document' && imageItems.length ? imageItems : []);
+      if (!items.length || studioMode === 'idcard') {
+        tray.hidden = true;
+        trayGrid.innerHTML = '';
+      } else {
+        tray.hidden = false;
+        if (trayTitle) trayTitle.textContent = studioMode === 'collage' ? `Collage Photos (${items.length})` : `Scanned Pages (${items.length})`;
+        trayGrid.replaceChildren();
+        items.forEach((item, idx) => {
+          const activeF = item.editedFile || item.origFile;
+          const card = document.createElement('div');
+          card.className = 'scan-tray-card';
+          const thumbWrap = document.createElement('div');
+          thumbWrap.className = 'scan-tray-thumb';
+          if (typeof URL?.createObjectURL === 'function') {
+            const img = document.createElement('img');
+            img.alt = activeF.name;
+            const u = URL.createObjectURL(activeF);
+            img.src = u;
+            img.onload = () => URL.revokeObjectURL(u);
+            thumbWrap.append(img);
+          }
+          const badgeNum = document.createElement('span');
+          badgeNum.className = 'scan-tray-num';
+          badgeNum.textContent = `${idx + 1}${item.isEdited ? ' ✓' : ''}`;
+          thumbWrap.append(badgeNum);
+
+          const actions = document.createElement('div');
+          actions.className = 'scan-tray-btns';
+          actions.innerHTML = `
+            <button type="button" class="tray-mini-btn" data-act="left" title="Move earlier" ${idx === 0 ? 'disabled' : ''}>◀</button>
+            <button type="button" class="tray-mini-btn" data-act="rotate" title="Rotate 90°">↻</button>
+            <button type="button" class="tray-mini-btn" data-act="edit" title="Crop & Enhance">✂️</button>
+            <button type="button" class="tray-mini-btn" data-act="right" title="Move later" ${idx === items.length - 1 ? 'disabled' : ''}>▶</button>
+            <button type="button" class="tray-mini-btn danger-mini" data-act="del" title="Remove page">✕</button>
+          `;
+          actions.querySelector('[data-act="left"]').onclick = () => moveTrayItem(idx, -1);
+          actions.querySelector('[data-act="right"]').onclick = () => moveTrayItem(idx, 1);
+          actions.querySelector('[data-act="rotate"]').onclick = () => quickRotateTrayItem(idx);
+          actions.querySelector('[data-act="edit"]').onclick = () => editTrayItem(idx, 'auto');
+          actions.querySelector('[data-act="del"]').onclick = () => removeTrayItem(idx);
+
+          card.append(thumbWrap, actions);
+          trayGrid.append(card);
+        });
+      }
+    }
+  }
+
+  async function syncComposedStudioFiles({ triggerQuote = true } = {}) {
+    const gen = ++composeGeneration;
+    if (studioMode === 'idcard') {
+      const front = idCardState.frontEdited || idCardState.frontOrig;
+      const back = idCardState.backEdited || idCardState.backOrig;
+      if (!front) {
+        files = [];
+        renderStudioPanels();
+        return;
+      }
+      const needsCustomSheet = !back || idCardState.arrangement !== 'stacked' || idCardState.repeatCount > 1 || idCardState.cutGuides;
+      if (!needsCustomSheet) {
+        files = [front, back];
+        originalFiles = [idCardState.frontOrig, idCardState.backOrig].filter(Boolean);
+        editedFiles = [front, back];
+      } else {
+        const sheetPdf = await composeIdCardPdf({
+          frontFile: front,
+          backFile: back,
+          arrangement: idCardState.arrangement,
+          repeatCount: idCardState.repeatCount,
+          cutGuides: idCardState.cutGuides,
+          fit: idCardState.fit
+        });
+        if (gen !== composeGeneration) return;
+        files = [sheetPdf];
+        originalFiles = [sheetPdf];
+        editedFiles = [sheetPdf];
+      }
+      knownPageCount = 1;
+      pageTotalKnown = true;
+      setRadioValue('duplex', 'false');
+      setRadioValue('layout', 'card');
+    } else if (studioMode === 'collage') {
+      if (!imageItems.length) { files = []; renderStudioPanels(); return; }
+      const activeList = imageItems.map(it => it.editedFile || it.origFile);
+      const collagePdf = await composeCollagePdf({
+        files: activeList,
+        perSheet: collageState.perSheet,
+        fit: collageState.fit,
+        orientation: collageState.orientation,
+        marginMode: collageState.marginMode,
+        showBorders: collageState.showBorders
+      });
+      if (gen !== composeGeneration) return;
+      files = [collagePdf];
+      editedFiles = [collagePdf];
+      originalFiles = activeList;
+      knownPageCount = Math.max(1, Math.ceil(activeList.length / collageState.perSheet));
+      pageTotalKnown = true;
+    } else if (studioMode === 'document' && imageItems.length > 1) {
+      const activeList = imageItems.map(it => it.editedFile || it.origFile);
+      const mergedPdf = await composeMultiPagePdf(activeList, { fileName: 'scanned-document.pdf' });
+      if (gen !== composeGeneration) return;
+      files = [mergedPdf];
+      editedFiles = [mergedPdf];
+      originalFiles = activeList;
+      knownPageCount = activeList.length;
+      pageTotalKnown = true;
+    } else if (studioMode === 'document' && imageItems.length === 1) {
+      const item = imageItems[0];
+      files = [item.isEdited && item.editedFile ? item.editedFile : item.origFile];
+      originalFiles = [item.origFile];
+      editedFiles = item.editedFile ? [item.editedFile] : [item.origFile];
+      knownPageCount = 1;
+      pageTotalKnown = true;
+    }
+
+    revealUploadedState();
+    renderStudioPanels();
+    updateFileMetaDisplay();
+    updateSummarySpecs();
+    void rebuildLivePageSources();
+    void previewSources(files);
+    if (triggerQuote) scheduleQuote();
+  }
+
+  function revealUploadedState() {
+    if (!files.length) return;
+    if (dropzone && studioMode !== 'idcard') dropzone.hidden = true;
+    if (fileDisplay) fileDisplay.hidden = false;
+    const editorCard = document.querySelector('#document-editor-card');
+    if (editorCard) editorCard.hidden = false;
+    const previewEmpty = document.querySelector('#preview-empty-state');
+    if (previewEmpty) previewEmpty.hidden = true;
+    const previewPane = document.querySelector('#document-preview-pane');
+    if (previewPane) previewPane.hidden = false;
+    const changeHeader = document.querySelector('#btn-change-header');
+    if (changeHeader) changeHeader.hidden = false;
+    const cardHeading = document.querySelector('#step-1-card-heading');
+    if (cardHeading) cardHeading.textContent = '1. Document';
+    const cropBtn = document.querySelector('#btn-crop-doc');
+    if (cropBtn) {
+      cropBtn.hidden = false;
+      if (cropBtn.style) cropBtn.style.display = 'inline-flex';
+    }
+    statusBadge.textContent = `${files.length} file ready`;
+    statusBadge.className = 'badge active';
+  }
+
+  async function moveTrayItem(index, delta) {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= imageItems.length) return;
+    const [moved] = imageItems.splice(index, 1);
+    imageItems.splice(nextIdx, 0, moved);
+    await syncComposedStudioFiles();
+  }
+
+  async function quickRotateTrayItem(index) {
+    const item = imageItems[index];
+    if (!item) return;
+    const base = item.editedFile || item.origFile;
+    try {
+      const rotated = await applyQuickTransformToFile(base, { rotation: 90 });
+      item.editedFile = rotated;
+      item.isEdited = true;
+      activeDocumentMode = 'edited';
+      await syncComposedStudioFiles();
+      notify(`Page ${index + 1} rotated 90°.`);
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function editTrayItem(index, initialMode = 'auto') {
+    const item = imageItems[index];
+    if (!item) return;
+    const target = item.editedFile || item.origFile;
+    try {
+      const result = await openDocumentEditor({
+        file: target,
+        pageIndex: index,
+        totalPages: imageItems.length,
+        initialMode,
+        allowApplyAll: imageItems.length > 1,
+        onPrintOriginal: () => {
+          item.editedFile = null;
+          item.isEdited = false;
+          void syncComposedStudioFiles();
+        }
+      });
+      if (result?.action === 'edited' && result.file) {
+        item.editedFile = result.file;
+        item.isEdited = true;
+        if (result.meta?.applyAll && (result.meta.filter !== 'original' || result.meta.rotation)) {
+          for (let i = 0; i < imageItems.length; i++) {
+            if (i === index) continue;
+            const other = imageItems[i];
+            const transformed = await applyQuickTransformToFile(other.editedFile || other.origFile, {
+              rotation: result.meta.rotation,
+              filter: result.meta.filter
+            });
+            other.editedFile = transformed;
+            other.isEdited = true;
+          }
+        }
+        activeDocumentMode = 'edited';
+        await syncComposedStudioFiles();
+        notify('Page updated.');
+      }
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function removeTrayItem(index) {
+    if (isOrdering || isCalculating) return;
+    imageItems.splice(index, 1);
+    if (!imageItems.length) {
+      clearAllDocuments();
+      return;
+    }
+    await syncComposedStudioFiles();
+  }
+
+  function clearAllDocuments() {
+    if (isOrdering || isCalculating) return;
+    files = [];
+    originalFiles = [];
+    editedFiles = [];
+    imageItems = [];
+    pdfPageItems = [];
+    livePageSources = [];
+    idCardState.frontOrig = idCardState.frontEdited = idCardState.backOrig = idCardState.backEdited = null;
+    activeDocumentMode = 'original';
+    knownPageCount = null;
+    pageTotalKnown = false;
+    if (fileInput) fileInput.value = '';
+    if (dropzone && studioMode !== 'idcard') dropzone.hidden = false;
+    if (fileDisplay) fileDisplay.hidden = true;
+    const editorCard = document.querySelector('#document-editor-card');
+    if (editorCard) editorCard.hidden = true;
+    const previewPane = document.querySelector('#document-preview-pane');
+    if (previewPane) previewPane.hidden = true;
+    const previewEmpty = document.querySelector('#preview-empty-state');
+    if (previewEmpty) previewEmpty.hidden = false;
+    const changeHeader = document.querySelector('#btn-change-header');
+    if (changeHeader) changeHeader.hidden = true;
+    statusBadge.textContent = 'No file chosen';
+    statusBadge.className = 'badge';
+    const cardHeading = document.querySelector('#step-1-card-heading');
+    if (cardHeading) cardHeading.textContent = '1. Select Document';
+    document.querySelector('#step-1')?.classList.remove('complete');
+    document.querySelector('#step-1')?.classList.add('is-active');
+    document.querySelector('#step-2')?.classList.remove('is-active', 'complete');
+    document.querySelector('#step-3')?.classList.remove('is-active', 'complete');
+    document.querySelector('#line-1')?.classList.remove('is-active');
+    document.querySelector('#line-2')?.classList.remove('is-active');
+    previewSources([]);
+    renderStudioPanels();
+    renderVisualPagePicker(null);
+    quote = null;
+    preparedQuote = null;
+    pendingPreparation = null;
+    placeBtn.disabled = true;
+    previewButton.disabled = true;
+    document.querySelector('#spec-pages').textContent = '—';
+    document.querySelector('#spec-sheets').textContent = '—';
+    document.querySelector('#total-amount').textContent = '—';
+    document.querySelector('#price-subnote').textContent = 'Select a document to calculate price';
+    orderStatusText.textContent = 'Awaiting Document';
+    orderStatusText.className = 'badge badge-awaiting';
+    placeBtn.innerHTML = `${icon('lock')} <span>Place Print Order →</span>`;
+    notify('Document removed.');
+  }
+
   function switchToOriginalMode() {
     activeDocumentMode = 'original';
-    files = originalFiles;
+    if (studioMode === 'document' && imageItems.length) {
+      imageItems.forEach(it => { it.isEdited = false; });
+      void syncComposedStudioFiles();
+    } else {
+      files = originalFiles;
+      knownPageCount = originalFiles.every(isImage) ? originalFiles.length : knownPageCount;
+      if (originalFiles.every(isImage)) pageTotalKnown = true;
+      updateFileMetaDisplay();
+      updateInstantPriceDisplay();
+      scheduleQuote();
+      void rebuildLivePageSources();
+      void previewSources(files);
+    }
     document.querySelector('#btn-choice-original')?.classList.add('is-active');
     document.querySelector('#btn-choice-edit')?.classList.remove('is-active');
     const badge = document.querySelector('#doc-editor-status-badge');
@@ -930,12 +1630,6 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     }
     const banner = document.querySelector('#doc-edit-active-banner');
     if (banner) banner.hidden = true;
-    knownPageCount = originalFiles.every(isImage) ? originalFiles.length : knownPageCount;
-    if (originalFiles.every(isImage)) pageTotalKnown = true;
-    updateFileMetaDisplay();
-    updateInstantPriceDisplay();
-    scheduleQuote();
-    void previewSources(files);
     notify('Switched to Original document. Printing without edits.');
   }
 
@@ -962,65 +1656,128 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         bannerText.textContent = `Scanner enhancements applied (${editedFiles[0].name}).`;
       }
     }
-    knownPageCount = editedFiles.every(isImage) ? editedFiles.length : 1;
-    pageTotalKnown = editedFiles.every(isImage);
+    if (editedFiles.every(isImage)) {
+      knownPageCount = editedFiles.length;
+      pageTotalKnown = true;
+    }
     updateFileMetaDisplay();
     updateInstantPriceDisplay();
     scheduleQuote();
+    void rebuildLivePageSources();
     void previewSources(files);
     notify('Document updated with scanner enhancements.');
   }
 
-  async function launchDocumentEditor(initialMode = 'auto') {
-    if (!files.length) return;
-    const targetFile = (activeDocumentMode === 'edited' && editedFiles.length)
-      ? editedFiles[0]
-      : originalFiles[0];
-    let editableFile = targetFile;
+  async function launchDocumentEditor(initialMode = 'auto', { slot = null } = {}) {
+    if (!files.length && !idCardState.frontOrig) return;
 
-    // If PDF, render target page to high-DPI image for scanner operations
-    if (/\.pdf$/i.test(targetFile.name)) {
+    // Case A: ID Card Front or Back editing (never loses the other side!)
+    if (studioMode === 'idcard') {
+      const targetSlot = slot || (idCardState.frontOrig ? 'front' : 'back');
+      const targetFile = targetSlot === 'back'
+        ? (idCardState.backEdited || idCardState.backOrig)
+        : (idCardState.frontEdited || idCardState.frontOrig);
+      if (!targetFile) { notify(`Upload the ${targetSlot} side first.`); return; }
       try {
-        notify('Preparing document page for editor...');
-        const pdfjs = await import('/vendor/pdfjs/pdf.mjs');
-        pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
-        const arrayBuf = await targetFile.arrayBuffer();
-        const task = pdfjs.getDocument({
-          data: new Uint8Array(arrayBuf),
-          isEvalSupported: false,
-          maxImageSize: 20_000_000,
-          standardFontDataUrl: '/vendor/pdfjs-fonts/',
-          wasmUrl: '/vendor/pdfjs-wasm/'
+        const result = await openDocumentEditor({
+          file: targetFile,
+          initialMode,
+          initialRatio: 1.586,
+          onPrintOriginal: () => {
+            if (targetSlot === 'back') idCardState.backEdited = null;
+            else idCardState.frontEdited = null;
+            void syncComposedStudioFiles();
+          }
         });
-        const pdf = await task.promise;
-        const page = await pdf.getPage(1);
-        const viewport = page.getViewport({ scale: 1.5 });
-        const offCanvas = document.createElement('canvas');
-        offCanvas.width = viewport.width;
-        offCanvas.height = viewport.height;
-        await page.render({ canvasContext: offCanvas.getContext('2d'), viewport }).promise;
-        const blob = await new Promise(res => offCanvas.toBlob(res, 'image/jpeg', 0.90));
-        offCanvas.width = offCanvas.height = 1;
-        editableFile = new File([blob], targetFile.name.replace(/\.[^.]+$/, '') + '-page1.jpg', { type: 'image/jpeg' });
+        if (result?.action === 'edited' && result.file) {
+          if (targetSlot === 'back') idCardState.backEdited = result.file;
+          else idCardState.frontEdited = result.file;
+          activeDocumentMode = 'edited';
+          await syncComposedStudioFiles();
+          notify(`ID Card ${targetSlot} updated.`);
+        }
       } catch (err) {
-        notify('Unable to extract page for scanning: ' + err.message);
-        return;
+        notify(err.message);
       }
+      return;
     }
 
+    // Case B: Multi-image tray (Document scan or Photo Collage)
+    if (imageItems.length > 0) {
+      await editTrayItem(0, initialMode);
+      return;
+    }
+
+    // Case C: PDF document — preserve ALL pages!
+    const origTarget = originalFiles[0];
+    if (origTarget && isPdfFile(origTarget)) {
+      try {
+        notify('Rendering PDF pages for editing...');
+        if (!pdfPageItems.length) {
+          const rendered = await renderPdfPages(origTarget, { scale: 1.55, maxPages: 40 });
+          pdfPageItems = rendered.pages.map((f, idx) => ({
+            pageNum: idx + 1,
+            origFile: f,
+            editedFile: null,
+            isEdited: false
+          }));
+          if (rendered.truncated) notify(`Showing first 40 of ${rendered.totalPages} pages for editing.`);
+        }
+        const activeIdx = 0;
+        const pageObj = pdfPageItems[activeIdx];
+        const result = await openDocumentEditor({
+          file: pageObj.editedFile || pageObj.origFile,
+          pageIndex: activeIdx,
+          totalPages: pdfPageItems.length,
+          initialMode,
+          allowApplyAll: pdfPageItems.length > 1,
+          onPrintOriginal: () => switchToOriginalMode()
+        });
+        if (result?.action === 'edited' && result.file) {
+          pageObj.editedFile = result.file;
+          pageObj.isEdited = true;
+          if (result.meta?.applyAll && (result.meta.filter !== 'original' || result.meta.rotation)) {
+            for (let i = 0; i < pdfPageItems.length; i++) {
+              if (i === activeIdx) continue;
+              const p = pdfPageItems[i];
+              p.editedFile = await applyQuickTransformToFile(p.editedFile || p.origFile, {
+                rotation: result.meta.rotation,
+                filter: result.meta.filter
+              });
+              p.isEdited = true;
+            }
+          }
+          const packedPdf = await composeMultiPagePdf(
+            pdfPageItems.map(p => p.editedFile || p.origFile),
+            { fileName: origTarget.name.replace(/\.pdf$/i, '') + '-edited.pdf' }
+          );
+          editedFiles = [packedPdf];
+          knownPageCount = pdfPageItems.length;
+          pageTotalKnown = true;
+          switchToEditedMode();
+        }
+      } catch (err) {
+        notify('Unable to prepare PDF pages for editing: ' + err.message);
+      }
+      return;
+    }
+
+    // Case D: Single image fallback
+    const targetFile = (activeDocumentMode === 'edited' && editedFiles.length) ? editedFiles[0] : originalFiles[0];
+    if (!targetFile || !isImage(targetFile)) {
+      notify('Office files are converted automatically on the server. Upload a PDF or image to edit visually.');
+      return;
+    }
     try {
       const result = await openDocumentEditor({
-        file: editableFile,
+        file: targetFile,
         initialMode,
-        onPrintOriginal: () => {
-          switchToOriginalMode();
-        }
+        onPrintOriginal: () => switchToOriginalMode()
       });
-
-      if (result && result.action === 'edited' && result.file) {
+      if (result?.action === 'edited' && result.file) {
         editedFiles = [result.file];
         switchToEditedMode();
-      } else if (result && result.action === 'original') {
+      } else if (result?.action === 'original') {
         switchToOriginalMode();
       }
     } catch (err) {
@@ -1028,72 +1785,208 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     }
   }
 
-  // Bind Document Editor Mode and Toolbar buttons immediately
-  document.querySelector('#btn-choice-original')?.addEventListener('click', () => switchToOriginalMode());
-  document.querySelector('#btn-choice-edit')?.addEventListener('click', () => launchDocumentEditor('auto'));
-  document.querySelector('#chip-doc-autocrop')?.addEventListener('click', () => launchDocumentEditor('auto'));
-  document.querySelector('#chip-doc-corners')?.addEventListener('click', () => launchDocumentEditor('perspective'));
-  document.querySelector('#chip-doc-enhance')?.addEventListener('click', () => launchDocumentEditor('enhance'));
-  document.querySelector('#chip-doc-blur')?.addEventListener('click', () => launchDocumentEditor('blur'));
-  document.querySelector('#chip-doc-rotate')?.addEventListener('click', () => launchDocumentEditor('rotate'));
-  document.querySelector('#chip-doc-filters')?.addEventListener('click', () => launchDocumentEditor('filter'));
-  document.querySelector('#btn-revert-original')?.addEventListener('click', () => switchToOriginalMode());
-  document.querySelector('#btn-revert-banner')?.addEventListener('click', () => switchToOriginalMode());
-  document.querySelector('#btn-adjust-edits')?.addEventListener('click', () => launchDocumentEditor('perspective'));
-  document.querySelector('#btn-crop-doc')?.addEventListener('click', () => launchDocumentEditor('auto'));
+  // Bind Document Editor Mode and Toolbar buttons ONCE (using .onclick for clean single binding & test compatibility)
+  const bindClick = (sel, fn) => { const el = document.querySelector(sel); if (el) el.onclick = fn; };
+  bindClick('#btn-choice-original', () => switchToOriginalMode());
+  bindClick('#btn-choice-edit', () => launchDocumentEditor('auto'));
+  bindClick('#chip-doc-autocrop', () => launchDocumentEditor('auto'));
+  bindClick('#chip-doc-corners', () => launchDocumentEditor('perspective'));
+  bindClick('#chip-doc-enhance', () => launchDocumentEditor('magic'));
+  bindClick('#chip-doc-blur', () => launchDocumentEditor('blur'));
+  bindClick('#chip-doc-rotate', () => launchDocumentEditor('rotate'));
+  bindClick('#chip-doc-filters', () => launchDocumentEditor('filter'));
+  bindClick('#btn-revert-original', () => switchToOriginalMode());
+  bindClick('#btn-revert-banner', () => switchToOriginalMode());
+  bindClick('#btn-adjust-edits', () => launchDocumentEditor('perspective'));
+  bindClick('#btn-crop-doc', () => launchDocumentEditor('auto'));
+  bindClick('#btn-remove-file', () => clearAllDocuments());
+  bindClick('#btn-change-header', () => fileInput.click());
 
-  // Bind Remove Document button
-  document.querySelector('#btn-remove-file')?.addEventListener('click', () => {
-    if (isOrdering || isCalculating) return;
-    files = [];
-    originalFiles = [];
-    editedFiles = [];
-    activeDocumentMode = 'original';
-    fileInput.value = '';
-    dropzone.hidden = false;
-    fileDisplay.hidden = true;
-    const editorCard = document.querySelector('#document-editor-card');
-    if (editorCard) editorCard.hidden = true;
-    const previewPane = document.querySelector('#document-preview-pane');
-    if (previewPane) previewPane.hidden = true;
-    const previewEmpty = document.querySelector('#preview-empty-state');
-    if (previewEmpty) previewEmpty.hidden = false;
-    const changeHeader = document.querySelector('#btn-change-header');
-    if (changeHeader) changeHeader.hidden = true;
-    statusBadge.textContent = 'No file chosen';
-    statusBadge.className = 'badge';
-    const cardHeading = document.querySelector('#step-1-card-heading');
-    if (cardHeading) cardHeading.textContent = '1. Select Document';
-    document.querySelector('#step-1')?.classList.remove('complete');
-    document.querySelector('#step-1')?.classList.add('is-active');
-    document.querySelector('#step-2')?.classList.remove('is-active', 'complete');
-    document.querySelector('#step-3')?.classList.remove('is-active', 'complete');
-    document.querySelector('#line-1')?.classList.remove('is-active');
-    document.querySelector('#line-2')?.classList.remove('is-active');
-    previewSources([]);
-    quote = null;
-    preparedQuote = null;
-    pendingPreparation = null;
-    placeBtn.disabled = true;
-    document.querySelector('#spec-pages').textContent = '—';
-    document.querySelector('#spec-sheets').textContent = '—';
-    document.querySelector('#total-amount').textContent = '—';
-    document.querySelector('#price-subnote').textContent = 'Select a document to calculate price';
-    orderStatusText.textContent = 'Awaiting Document';
-    orderStatusText.className = 'badge badge-awaiting';
-    placeBtn.innerHTML = `${icon('printer')} <span>Place Print Order →</span>`;
-    notify('Document removed.');
+  // Studio mode tabs (Document / ID Card / Collage)
+  qsa(document, '.studio-mode-btn').forEach(btn => {
+    btn.onclick = async () => {
+      const nextMode = btn.dataset.studio;
+      if (nextMode === studioMode) return;
+      studioMode = nextMode;
+      if (studioMode === 'idcard') {
+        // Carry over up to 2 uploaded images into Front/Back slots smoothly
+        if (!idCardState.frontOrig && imageItems.length) {
+          idCardState.frontOrig = imageItems[0].origFile;
+          idCardState.frontEdited = imageItems[0].isEdited ? imageItems[0].editedFile : null;
+          if (imageItems[1]) {
+            idCardState.backOrig = imageItems[1].origFile;
+            idCardState.backEdited = imageItems[1].isEdited ? imageItems[1].editedFile : null;
+          }
+        }
+        setRadioValue('layout', 'card');
+        setRadioValue('duplex', 'false');
+        renderStudioPanels();
+        if (idCardState.frontOrig) await syncComposedStudioFiles();
+      } else if (studioMode === 'collage') {
+        if (!imageItems.length && idCardState.frontOrig) {
+          imageItems = [{ id: 'f', origFile: idCardState.frontOrig, editedFile: idCardState.frontEdited, isEdited: Boolean(idCardState.frontEdited) }];
+          if (idCardState.backOrig) imageItems.push({ id: 'b', origFile: idCardState.backOrig, editedFile: idCardState.backEdited, isEdited: Boolean(idCardState.backEdited) });
+        }
+        setRadioValue('layout', 'single');
+        renderStudioPanels();
+        if (imageItems.length) await syncComposedStudioFiles();
+      } else {
+        setRadioValue('layout', 'single');
+        renderStudioPanels();
+        if (imageItems.length) await syncComposedStudioFiles();
+      }
+      updateSummarySpecs();
+    };
+  });
+
+  // ID Card Studio Controls
+  const handleIdSlotUpload = (side, file) => {
+    if (!file || !isImage(file)) { notify('Please choose a JPG or PNG image for the ID card.'); return; }
+    if (side === 'front') { idCardState.frontOrig = file; idCardState.frontEdited = null; }
+    else { idCardState.backOrig = file; idCardState.backEdited = null; }
+    studioMode = 'idcard';
+    void syncComposedStudioFiles();
+  };
+  idFrontInput?.addEventListener('change', e => { if (e.target.files?.[0]) handleIdSlotUpload('front', e.target.files[0]); e.target.value = ''; });
+  idBackInput?.addEventListener('change', e => { if (e.target.files?.[0]) handleIdSlotUpload('back', e.target.files[0]); e.target.value = ''; });
+  document.querySelector('#btn-id-crop-front')?.addEventListener('click', () => launchDocumentEditor('auto', { slot: 'front' }));
+  document.querySelector('#btn-id-crop-back')?.addEventListener('click', () => launchDocumentEditor('auto', { slot: 'back' }));
+  document.querySelector('#btn-id-rot-front')?.addEventListener('click', async () => {
+    const src = idCardState.frontEdited || idCardState.frontOrig;
+    if (!src) return;
+    idCardState.frontEdited = await applyQuickTransformToFile(src, { rotation: 90 });
+    await syncComposedStudioFiles();
+  });
+  document.querySelector('#btn-id-rot-back')?.addEventListener('click', async () => {
+    const src = idCardState.backEdited || idCardState.backOrig;
+    if (!src) return;
+    idCardState.backEdited = await applyQuickTransformToFile(src, { rotation: 90 });
+    await syncComposedStudioFiles();
+  });
+  document.querySelector('#btn-id-swap')?.addEventListener('click', () => {
+    [idCardState.frontOrig, idCardState.backOrig] = [idCardState.backOrig, idCardState.frontOrig];
+    [idCardState.frontEdited, idCardState.backEdited] = [idCardState.backEdited, idCardState.frontEdited];
+    void syncComposedStudioFiles();
+  });
+  qsa(document, '#idcard-arrangement-group .studio-chip').forEach(btn => {
+    btn.onclick = () => {
+      qsa(document, '#idcard-arrangement-group .studio-chip').forEach(b => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+      idCardState.arrangement = btn.dataset.arr;
+      void syncComposedStudioFiles();
+    };
+  });
+  qsa(document, '#idcard-repeat-group .studio-chip').forEach(btn => {
+    btn.onclick = () => {
+      qsa(document, '#idcard-repeat-group .studio-chip').forEach(b => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+      idCardState.repeatCount = Number(btn.dataset.rep) || 1;
+      void syncComposedStudioFiles();
+    };
+  });
+  document.querySelector('#chk-id-cutguides')?.addEventListener('change', e => {
+    idCardState.cutGuides = Boolean(e.target.checked);
+    void syncComposedStudioFiles();
+  });
+
+  // Collage Studio Controls
+  qsa(document, '#collage-persheet-group .studio-chip').forEach(btn => {
+    btn.onclick = () => {
+      qsa(document, '#collage-persheet-group .studio-chip').forEach(b => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+      collageState.perSheet = Number(btn.dataset.per) || 4;
+      void syncComposedStudioFiles();
+    };
+  });
+  qsa(document, '#collage-fit-group .studio-chip').forEach(btn => {
+    btn.onclick = () => {
+      qsa(document, '#collage-fit-group .studio-chip').forEach(b => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+      collageState.fit = btn.dataset.fit;
+      void syncComposedStudioFiles();
+    };
+  });
+  qsa(document, '#collage-orient-group .studio-chip').forEach(btn => {
+    btn.onclick = () => {
+      qsa(document, '#collage-orient-group .studio-chip').forEach(b => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+      collageState.orientation = btn.dataset.orient;
+      void syncComposedStudioFiles();
+    };
+  });
+  document.querySelector('#chk-collage-borders')?.addEventListener('change', e => {
+    collageState.showBorders = Boolean(e.target.checked);
+    void syncComposedStudioFiles();
+  });
+
+  // Incremental Add More Photos / Camera Scan
+  let appendTargetMode = false;
+  addMoreInput?.addEventListener('change', async e => {
+    const added = [...(e.target.files || [])].filter(isImage);
+    e.target.value = '';
+    if (!added.length) return;
+    if (imageItems.length + added.length > 20) {
+      notify('Up to 20 photos/pages can be combined per order.');
+      return;
+    }
+    added.forEach(f => imageItems.push({ id: `${Date.now()}-${Math.random()}`, origFile: f, editedFile: null, isEdited: false }));
+    await syncComposedStudioFiles();
+    notify(`Added ${added.length} page${added.length === 1 ? '' : 's'}.`);
+  });
+  document.querySelector('#btn-tray-camera')?.addEventListener('click', () => {
+    appendTargetMode = true;
+    cameraInput?.click();
+  });
+  cameraInput?.addEventListener('change', event => {
+    const picked = [...(event.target.files || [])];
+    event.target.value = '';
+    if (!picked.length) { appendTargetMode = false; return; }
+    if (appendTargetMode || imageItems.length > 0) {
+      appendTargetMode = false;
+      picked.filter(isImage).forEach(f => imageItems.push({ id: `${Date.now()}-${Math.random()}`, origFile: f, editedFile: null, isEdited: false }));
+      void syncComposedStudioFiles();
+      return;
+    }
+    if (typeof DataTransfer !== 'undefined') {
+      const transfer = new DataTransfer();
+      picked.forEach(file => transfer.items.add(file));
+      if (transfer.files.length) { fileInput.files = transfer.files; fileInput.dispatchEvent(new Event('change', { bubbles: true })); }
+    } else {
+      fileInput.onchange({ target: { files: picked } });
+    }
+  });
+
+  // Live Sheet Preview Navigation & Tabs
+  document.querySelector('#btn-preview-live')?.addEventListener('click', () => {
+    activePreviewTab = 'live';
+    document.querySelector('#btn-preview-live')?.classList.add('is-active');
+    document.querySelector('#btn-preview-source')?.classList.remove('is-active');
+    const docPrev = document.querySelector('#document-preview');
+    if (docPrev) docPrev.hidden = true;
+    void refreshLiveSheetPreview();
+  });
+  document.querySelector('#btn-preview-source')?.addEventListener('click', () => {
+    activePreviewTab = 'original';
+    document.querySelector('#btn-preview-source')?.classList.add('is-active');
+    document.querySelector('#btn-preview-live')?.classList.remove('is-active');
+    const docPrev = document.querySelector('#document-preview');
+    if (docPrev) docPrev.hidden = true;
+    const wrap = document.querySelector('#live-sheet-wrap');
+    if (wrap) wrap.hidden = true;
+    const src = document.querySelector('#source-preview');
+    if (src) src.hidden = false;
+  });
+  document.querySelector('#btn-live-prev')?.addEventListener('click', () => {
+    if (liveSheetIndex > 0) { liveSheetIndex--; void refreshLiveSheetPreview(); }
+  });
+  document.querySelector('#btn-live-next')?.addEventListener('click', () => {
+    liveSheetIndex++;
+    void refreshLiveSheetPreview();
   });
 
   form.querySelectorAll('input[type=radio]').forEach(radio => {
     radio.addEventListener('change', () => {
-      const name = radio.name;
-      form.querySelectorAll(`input[name="${name}"]`).forEach(r => {
-        const cardParent = r.closest('.option-card');
-        const segParent = r.closest('.segment-btn');
-        if (cardParent) cardParent.classList.toggle('choice-card-active', r.checked);
-        if (segParent) segParent.classList.toggle('is-active', r.checked);
-      });
+      syncOptionCardStyles();
       updateSummarySpecs();
     });
   });
@@ -1157,6 +2050,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       }
     }));
   }
+
   retryButton.onclick = () => recalculateQuote();
   previewButton.onclick = async () => {
     const current = quote, generation = revision;
@@ -1172,6 +2066,8 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       if (generation !== revision) { preview?.destroy(); return; }
       document.querySelector('#document-preview').hidden = false;
       document.querySelector('#source-preview').hidden = true;
+      const liveWrap = document.querySelector('#live-sheet-wrap');
+      if (liveWrap) liveWrap.hidden = true;
       help.textContent = 'These are the prepared pages for your selected print options.';
     } catch (error) { if (generation === revision) help.textContent = error.message; }
     finally { if (generation === revision) previewButton.disabled = !quote; }
@@ -1183,7 +2079,8 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     quote = null;
     placeBtn.disabled = previewButton.disabled = true;
     preview?.destroy();
-    document.querySelector('#source-preview').hidden = false;
+    const srcEl = document.querySelector('#source-preview');
+    if (srcEl && (!livePageSources.length || activePreviewTab === 'original')) srcEl.hidden = false;
     if (localPreviews.length) document.querySelector('#preview-help').textContent = 'Original document preview. Print options are updating in the background.';
     orderStatusText.textContent = 'Updating options…';
     clearTimeout(calculateTimer);
@@ -1212,7 +2109,6 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     };
   }
 
-  // "Printing 3 of 12 pages" under the page choices, and the chosen chip highlighted. total null = not known yet.
   function syncPageChoices(total, chosen = { count: null, error: null }) {
     const range = String(form.elements.range?.value ?? '').trim().toLowerCase();
     const current = range === 'all' ? '' : range.replace(/\s+/g, '');
@@ -1241,18 +2137,37 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       const input = form.elements.copies;
       input.value = Math.max(1, Math.min(100, (Number(input.value) || 1) + Number(button.dataset.copy)));
       document.querySelector('#spec-copies').textContent = input.value;
+      updateInstantPriceDisplay();
       scheduleQuote();
     };
   });
 
   form.oninput = () => {
-    document.querySelector('#spec-copies').textContent = form.elements.copies.value || '1';
+    document.querySelector('#spec-copies').textContent = form.elements.copies?.value || '1';
     updateSummarySpecs();
     scheduleQuote();
   };
-  form.onchange = () => {
-    if (form.elements.layout.value === 'card') {
-      form.querySelector('[name=duplex][value=false]').checked = true;
+  form.onchange = async () => {
+    const chosenLayout = form.elements.layout?.value;
+    if (chosenLayout === 'card') {
+      setRadioValue('duplex', 'false');
+      if (files.length && studioMode !== 'idcard' && files.every(isImage)) {
+        studioMode = 'idcard';
+        idCardState.frontOrig = imageItems[0]?.origFile || files[0];
+        idCardState.frontEdited = imageItems[0]?.isEdited ? imageItems[0].editedFile : null;
+        idCardState.backOrig = imageItems[1]?.origFile || files[1] || null;
+        idCardState.backEdited = imageItems[1]?.isEdited ? imageItems[1].editedFile : null;
+        await syncComposedStudioFiles();
+        return;
+      }
+      if (files.length === 1 && isPdfFile(files[0]) && studioMode !== 'idcard') {
+        notify('ID Card layout works on images. Switch to ID Card mode above to upload Front & Back photos.');
+        setRadioValue('layout', 'single');
+      }
+    } else if (studioMode === 'idcard' && chosenLayout !== 'card') {
+      // User switched away from ID Card to Standard/2-up/4-up
+      studioMode = 'document';
+      renderStudioPanels();
     }
     updateSummarySpecs();
     scheduleQuote();
@@ -1310,11 +2225,9 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         const start = part * info.chunkSize;
         const chunkBlob = file.slice(start, Math.min(file.size, start + info.chunkSize));
         const base64Data = await readChunkBase64(chunkBlob);
-        let uploaded = false;
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             await api(`/api/uploads/${info.id}/chunks/${part}`, { method: 'PUT', token: info.token, body: { data: base64Data } });
-            uploaded = true;
             completedParts++;
             updateProgress();
             break;
@@ -1346,9 +2259,15 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   async function recalculateQuote() {
     if (!files.length || isCalculating || isOrdering) return;
     if (!form.reportValidity()) return;
-    // A page choice we already know is impossible (e.g. pages 5-40 of a 12-page file) is explained here instead of
-    // being sent to the server to fail.
-    const badRange = pageTotalKnown && knownPageCount ? countSelectedPages(readOptions().range, knownPageCount).error : null;
+    const rawSettings = readOptions();
+    const effectiveLayout = isUsingComposedPdf() ? 'single' : rawSettings.layout;
+    const settings = { ...rawSettings, layout: effectiveLayout };
+    // Never send layout='card' to server unless we actually have 2 image files
+    if (settings.layout === 'card' && (files.length !== 2 || !files.every(isImage))) {
+      settings.layout = 'single';
+    }
+
+    const badRange = pageTotalKnown && knownPageCount ? countSelectedPages(settings.range, knownPageCount).error : null;
     if (badRange) {
       quote = null;
       placeBtn.disabled = previewButton.disabled = true;
@@ -1372,7 +2291,6 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     updateInstantPriceDisplay();
 
     try {
-      const settings = readOptions();
       const uploads = [];
       for (const file of selectedFiles) {
         uploads.push(await upload(file));
@@ -1394,7 +2312,6 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       pendingPreparation = null;
       if (generation !== revision || !form.isConnected) return;
       quote = result;
-      // With no page range the quote's page count is the document's total; with a range it is only the chosen pages.
       if (!settings.range) { knownPageCount = result.pages; pageTotalKnown = true; }
       document.querySelector('#spec-pages').textContent = String(result.pages);
       document.querySelector('#spec-sheets').textContent = String(result.sheets);
@@ -1442,140 +2359,82 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     const validTypes = health.office ? /\.(pdf|png|jpe?g|docx|pptx|xlsx)$/i : /\.(pdf|png|jpe?g)$/i;
     const isTooBig = next.reduce((sum, f) => sum + f.size, 0) > 20 * 1048576;
     const isBadType = next.some(f => !f.size || !validTypes.test(f.name));
-    const isBadCard = next.length === 2 && !next.every(isImage);
+    const hasMixedMulti = next.length > 1 && !next.every(isImage);
 
-    if (next.length > 2 || isTooBig || isBadType || isBadCard) {
+    if (next.length > 20 || isTooBig || isBadType || hasMixedMulti) {
       event.target.value = '';
-      notify('Please choose 1 document or 2 card images (Front & Back), up to 20 MB total.');
+      notify('Choose 1 PDF/Office file or up to 20 JPG/PNG images (20 MB max total).');
       return;
     }
 
-    originalFiles = [...next];
-    editedFiles = [...next];
+    pdfPageItems = [];
     activeDocumentMode = 'original';
-    files = originalFiles;
 
-    dropzone.hidden = true;
-    fileDisplay.hidden = false;
-
-    const editorCard = document.querySelector('#document-editor-card');
-    if (editorCard) editorCard.hidden = false;
-    const previewEmpty = document.querySelector('#preview-empty-state');
-    if (previewEmpty) previewEmpty.hidden = true;
-    const previewPane = document.querySelector('#document-preview-pane');
-    if (previewPane) previewPane.hidden = false;
-    const changeHeader = document.querySelector('#btn-change-header');
-    if (changeHeader) changeHeader.hidden = false;
-    const cardHeading = document.querySelector('#step-1-card-heading');
-    if (cardHeading) cardHeading.textContent = '1. Document';
-
-    updateFileMetaDisplay();
-    statusBadge.textContent = `${files.length} file ready`;
-    statusBadge.className = 'badge active';
-
-    const choiceOrig = document.querySelector('#btn-choice-original');
-    if (choiceOrig) choiceOrig.onclick = () => switchToOriginalMode();
-
-    const choiceEdit = document.querySelector('#btn-choice-edit');
-    if (choiceEdit) choiceEdit.onclick = () => launchDocumentEditor('auto');
-
-    const chipAuto = document.querySelector('#chip-doc-autocrop');
-    if (chipAuto) chipAuto.onclick = () => launchDocumentEditor('auto');
-
-    const chipCorners = document.querySelector('#chip-doc-corners');
-    if (chipCorners) chipCorners.onclick = () => launchDocumentEditor('perspective');
-
-    const chipEnhance = document.querySelector('#chip-doc-enhance');
-    if (chipEnhance) chipEnhance.onclick = () => launchDocumentEditor('enhance');
-
-    const chipBlur = document.querySelector('#chip-doc-blur');
-    if (chipBlur) chipBlur.onclick = () => launchDocumentEditor('blur');
-
-    const chipRotate = document.querySelector('#chip-doc-rotate');
-    if (chipRotate) chipRotate.onclick = () => launchDocumentEditor('rotate');
-
-    const chipFilters = document.querySelector('#chip-doc-filters');
-    if (chipFilters) chipFilters.onclick = () => launchDocumentEditor('filter');
-
-    const revertBtn = document.querySelector('#btn-revert-original');
-    if (revertBtn) revertBtn.onclick = () => switchToOriginalMode();
-
-    const revertBanner = document.querySelector('#btn-revert-banner');
-    if (revertBanner) revertBanner.onclick = () => switchToOriginalMode();
-
-    const adjustBtn = document.querySelector('#btn-adjust-edits');
-    if (adjustBtn) adjustBtn.onclick = () => launchDocumentEditor('perspective');
-
-    const cropBtn = document.querySelector('#btn-crop-doc');
-    if (cropBtn) {
-      cropBtn.hidden = false;
-      if (cropBtn.style) cropBtn.style.display = 'inline-flex';
-      cropBtn.onclick = () => launchDocumentEditor('auto');
-    }
-
-    const removeBtn = document.querySelector('#btn-remove-file');
-    if (removeBtn) {
-      removeBtn.onclick = () => {
-        fileInput.value = '';
-        files = [];
-        originalFiles = [];
-        editedFiles = [];
-        activeDocumentMode = 'original';
-        knownPageCount = null;
-        pageTotalKnown = false;
-        dropzone.hidden = false;
-        fileDisplay.hidden = true;
-        const editorCard = document.querySelector('#document-editor-card');
-        if (editorCard) editorCard.hidden = true;
-        const previewEmpty = document.querySelector('#preview-empty-state');
-        if (previewEmpty) previewEmpty.hidden = false;
-        const previewPane = document.querySelector('#document-preview-pane');
-        if (previewPane) previewPane.hidden = true;
-        const changeHdr = document.querySelector('#btn-change-header');
-        if (changeHdr) changeHdr.hidden = true;
-        statusBadge.textContent = 'Awaiting file';
-        statusBadge.className = 'badge';
-        quote = null;
-        placeBtn.disabled = true;
-        previewButton.disabled = true;
-        previewSources([]);
-      };
-    }
-
-    const changeHdr = document.querySelector('#btn-change-header');
-    if (changeHdr) {
-      changeHdr.onclick = () => fileInput.click();
-    }
-
-    if (files.length === 2) {
-      form.elements.layout.value = 'card';
-      form.querySelector('[name=duplex][value=false]').checked = true;
-    } else if (form.elements.layout.value === 'card') {
-      form.elements.layout.value = 'single';
-    }
-
-    if (files.every(isImage)) {
-      knownPageCount = files.length;
+    if (next.every(isImage)) {
+      imageItems = next.map((f, i) => ({ id: `${Date.now()}-${i}`, origFile: f, editedFile: null, isEdited: false }));
+      if (next.length === 2 && studioMode !== 'collage') {
+        studioMode = 'idcard';
+        idCardState.frontOrig = next[0]; idCardState.frontEdited = null;
+        idCardState.backOrig = next[1]; idCardState.backEdited = null;
+        setRadioValue('layout', 'card');
+        setRadioValue('duplex', 'false');
+        await syncComposedStudioFiles();
+        return;
+      }
+      if (next.length > 2) {
+        if (studioMode !== 'document') studioMode = 'collage';
+        setRadioValue('layout', 'single');
+        await syncComposedStudioFiles();
+        return;
+      }
+      // Single image uploaded
+      if (studioMode === 'idcard') {
+        idCardState.frontOrig = next[0]; idCardState.frontEdited = null;
+        idCardState.backOrig = null; idCardState.backEdited = null;
+        await syncComposedStudioFiles();
+        return;
+      }
+      if (studioMode === 'collage') {
+        await syncComposedStudioFiles();
+        return;
+      }
+      originalFiles = [...next];
+      editedFiles = [...next];
+      files = originalFiles;
+      knownPageCount = 1;
       pageTotalKnown = true;
-      updateInstantPriceDisplay();
-    } else if (/\.pdf$/i.test(files[0]?.name || '')) {
-      knownPageCount = 1;
-      pageTotalKnown = false;
-      updateInstantPriceDisplay();
-      getDocPageCount(files[0]).then(count => {
-        if (count) {
-          knownPageCount = count;
-          pageTotalKnown = true;
-          updateInstantPriceDisplay();
-        }
-      }).catch(() => {});
+      if (form.elements.layout?.value === 'card') setRadioValue('layout', 'single');
     } else {
-      knownPageCount = 1;
-      pageTotalKnown = false;
-      updateInstantPriceDisplay();
+      // Single PDF or Office document
+      imageItems = [];
+      studioMode = 'document';
+      originalFiles = [...next];
+      editedFiles = [...next];
+      files = originalFiles;
+      if (form.elements.layout?.value === 'card') setRadioValue('layout', 'single');
+
+      if (/\.pdf$/i.test(files[0]?.name || '')) {
+        knownPageCount = 1;
+        pageTotalKnown = false;
+        getDocPageCount(files[0]).then(count => {
+          if (count) {
+            knownPageCount = count;
+            pageTotalKnown = true;
+            updateInstantPriceDisplay();
+          }
+        }).catch(() => {});
+      } else {
+        knownPageCount = 1;
+        pageTotalKnown = false;
+      }
     }
 
+    revealUploadedState();
+    renderStudioPanels();
+    updateFileMetaDisplay();
+    updateInstantPriceDisplay();
     scheduleQuote();
+    void rebuildLivePageSources();
     void previewSources(files);
   };
 
@@ -1609,7 +2468,6 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     placeBtn.innerHTML = `Submitting order...`;
     errorEl.textContent = '';
 
-    // Assign stable idempotency key per quote submission to prevent duplicates on retries
     quote.idempotencyKey ??= (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : 'idemp-' + Date.now() + '-' + Math.random().toString(36).slice(2));
 
     try {
