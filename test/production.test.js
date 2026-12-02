@@ -58,9 +58,14 @@ test('chunked upload, shop preparation, UPI verification and printer leases', as
   const denied = await call('/api/quotes', { method: 'POST', body: { slug: 'campus-print', files: [{ uploadId: upload.data.id, token: 'wrong' }], options: {} } });
   assert.equal(denied.status, 400, 'Retained sources still require their private token');
   process.env.CONNECTOR_PROCESSING = 'true';
-  const order = await call('/api/orders', { method: 'POST', token: prep.token, body: { quoteId: prep.id, method: 'upi' } }); assert.equal(order.status, 201);
+  const oldCheckout = await call('/api/orders', { method: 'POST', token: prep.token, body: { quoteId: prep.id, method: 'upi' } });
+  assert.equal(oldCheckout.status, 400, 'New orders cannot use direct UPI');
+  const order = await call('/api/orders', { method: 'POST', token: prep.token, body: { quoteId: prep.id, method: 'cash' } }); assert.equal(order.status, 201);
   assert.equal((await call(`/api/preparations/${prep.id}`, { token: prep.token })).status, 409, 'Used preparation must not report ready');
   const id = order.data.id, receiptToken = order.data.token;
+  // Simulate a direct UPI order accepted before the checkout change.
+  await db.query("UPDATE orders SET method='upi' WHERE id=$1", [id]);
+  await db.query("INSERT INTO upi_receipts (order_id,upi_id,payee) VALUES ($1,'fixture@bank','Test Shop')", [id]);
   const upi = await call(`/api/orders/${id}/upi`, { token: receiptToken }); assert.equal(upi.data.upi_id, 'fixture@bank'); assert.ok(upi.data.uri.includes('am=10.00'));
   await call(`/api/orders/${id}/upi`, { method: 'POST', token: receiptToken, body: { reference: '123456789012' } });
   assert.equal((await call(`/api/orders/${id}`, { token: receiptToken })).data.payment, 'pending');

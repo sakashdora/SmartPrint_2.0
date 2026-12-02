@@ -25,13 +25,15 @@ dns.lookup = (hostname, options, callback) => {
   });
 };
 import { schema } from './schema.js';
-const tableNames = 'users|shops|documents|quotes|orders|transactions|payment_events|audit|sessions|rate_limits|mfa|passkeys|devices|connectors|connector_pairings|print_leases|refunds|worker_status|shop_payments|upi_receipts|uploads|upload_chunks|preparations|idempotency_keys|order_history|notifications|schema_migrations|organizations|memberships|organization_registrations|invitations|auth_tokens|audit_log_v2|email_outbox|agents|agent_credentials|printers|printer_pools|pool_members|stored_objects|print_jobs|print_attempts|queue_events|agent_health_events|institution_settings|campuses|departments|edu_profiles|queue_classes|wallet_accounts|wallet_balances|ledger_entries|wallet_holds|offline_reservations|offline_sync_log|reconciliation_cases|offline_staff_pins|pool_departments|alerts|webhook_endpoints|webhook_deliveries|payment_settings|payment_intents|gateway_events|refunds_v2|shop_route_accounts|order_gateway_finance|order_refund_requests|order_gateway_refunds|order_gateway_disputes|order_gateway_signals';
-const qualify = sql => sql.replace(new RegExp(`\\b(FROM|JOIN|UPDATE|INTO|TABLE IF NOT EXISTS|REFERENCES|ON)\\s+(${tableNames})\\b`, 'gi'), '$1 smartprint.$2');
+const tableNames = 'users|shops|documents|quotes|orders|transactions|payment_events|audit|sessions|rate_limits|mfa|passkeys|devices|connectors|connector_pairings|print_leases|refunds|worker_status|shop_payments|upi_receipts|uploads|upload_chunks|preparations|idempotency_keys|order_history|notifications|schema_migrations|organizations|memberships|organization_registrations|invitations|auth_tokens|audit_log_v2|email_outbox|agents|agent_credentials|printers|printer_pools|pool_members|stored_objects|print_jobs|print_attempts|queue_events|agent_health_events|institution_settings|campuses|departments|edu_profiles|queue_classes|wallet_accounts|wallet_balances|ledger_entries|wallet_holds|offline_reservations|offline_sync_log|reconciliation_cases|offline_staff_pins|pool_departments|alerts|webhook_endpoints|webhook_deliveries|payment_settings|payment_intents|gateway_events|refunds_v2|shop_route_accounts|order_gateway_finance|order_refund_requests|order_gateway_refunds|order_gateway_disputes|order_gateway_signals|shop_payout_requests|shop_payout_items';
+const financeTables = 'shop_finance_postings|shop_fee_rules|shop_fee_snapshots|shop_bank_reviews|shop_payout_holds|shop_bank_settlement_evidence|shop_refund_amounts|shop_checkout_buyers|shop_reconciliation_runs|shop_reconciliation_items';
+const schemaTables = new RegExp(`\\b(FROM|JOIN|UPDATE|INTO|TABLE IF NOT EXISTS|REFERENCES|ON)\\s+(${tableNames}|${financeTables})\\b`, 'gi');
+const qualify = sql => sql.replace(schemaTables, '$1 smartprint.$2');
 
 export async function openDatabase({ url = process.env.DATABASE_URL, path = process.env.SMARTPRINT_SQLITE_PATH || '.data/smartprint.sqlite' } = {}) {
   if (url) {
     let hasSmartprintSchema = true;
-    const qualify = sql => hasSmartprintSchema ? sql.replace(new RegExp(`\\b(FROM|JOIN|UPDATE|INTO|TABLE IF NOT EXISTS|REFERENCES|ON)\\s+(${tableNames})\\b`, 'gi'), '$1 smartprint.$2') : sql;
+    const scoped = sql => hasSmartprintSchema ? qualify(sql) : sql;
     const pool = new pg.Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 10000, idleTimeoutMillis: 60000 });
     pool.on('error', () => console.error('Idle database connection closed; the next request will reconnect.'));
     const connect = async () => {
@@ -44,7 +46,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       }
     };
     // Only acquisition retries. Once SQL starts, never replay an ambiguous write.
-    const query = async (sql, params = []) => { const client = await connect(); try { return (await client.query(qualify(sql), params)).rows; } finally { client.release(); } };
+    const query = async (sql, params = []) => { const client = await connect(); try { return (await client.query(scoped(sql), params)).rows; } finally { client.release(); } };
     // In development or preview, probe connection. If remote DB is unreachable, cleanly fall back to SQLite
     if (process.env.NODE_ENV !== 'production') {
       try {
@@ -83,7 +85,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
           await client.query('BEGIN');
           try {
             await client.query('SAVEPOINT sp_schema');
-            await client.query(qualify(schema));
+            await client.query(scoped(schema));
             await client.query('RELEASE SAVEPOINT sp_schema');
           } catch (err) {
             await client.query('ROLLBACK TO SAVEPOINT sp_schema').catch(() => {});
@@ -133,7 +135,8 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['devices', 'connector_id', 'TEXT'],
             ['devices', 'connector_version', 'TEXT'],
             ['devices', 'queue_jobs', 'INTEGER DEFAULT 0'],
-            ['orders', 'target_device_id', 'TEXT']
+            ['orders', 'target_device_id', 'TEXT'],
+            ['shop_route_accounts', 'fee_bps', 'INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000)']
           ]) {
             try {
               await client.query(`SAVEPOINT sp_${table}_${column}`);
@@ -160,7 +163,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       }, close: () => pool.end(),
       transaction: async fn => {
         const client = await connect();
-        try { await client.query('BEGIN'); const result = await fn({ query: async (s, p = []) => (await client.query(qualify(s), p)).rows }); await client.query('COMMIT'); return result; }
+        try { await client.query('BEGIN'); const result = await fn({ query: async (s, p = []) => (await client.query(scoped(s), p)).rows }); await client.query('COMMIT'); return result; }
         catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
       }
     };
@@ -184,6 +187,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE mfa ADD COLUMN created TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';"); } catch {}
       try { sqlite.exec("ALTER TABLE shop_payments ADD COLUMN qr_image TEXT;"); } catch {}
+      try { sqlite.exec('ALTER TABLE shop_route_accounts ADD COLUMN fee_bps INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000);'); } catch {}
       try { sqlite.exec("ALTER TABLE sessions ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0;"); } catch {}
       try { sqlite.exec("ALTER TABLE devices ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;"); } catch {}
       try { sqlite.exec("ALTER TABLE devices ADD COLUMN paused_note TEXT;"); } catch {}

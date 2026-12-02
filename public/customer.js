@@ -89,7 +89,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
                   <span class="step-icon-corner">${icon('printer')}</span>
                 </div>
                 <strong class="step-title">Pay & Collect</strong>
-                <p class="step-desc">Pay by UPI or cash, then collect your printed document.</p>
+                <p class="step-desc">Pay online with Razorpay or pay cash at the shop, then collect your print.</p>
               </div>
             </div>
 
@@ -228,7 +228,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
                   </div>
                   <div class="feature-text-block">
                     <strong class="feature-name">Flexible Payment</strong>
-                    <p class="feature-detail">Pay by UPI or cash at the shop.</p>
+                    <p class="feature-detail">Pay with Razorpay or cash at the shop.</p>
                   </div>
                 </div>
               </div>
@@ -277,7 +277,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               <article class="support-card">
                 <div class="support-icon amber">${icon('shop')}</div>
                 <h3 class="support-card-title">Flexible Shop Payments</h3>
-                <p class="support-card-desc">Pay online via Razorpay/UPI or directly at the counter with UPI QR or cash when your print is ready.</p>
+                <p class="support-card-desc">Pay by UPI or card in Razorpay Checkout where available, or pay cash at the counter.</p>
               </article>
             </div>
             <div class="support-footer">
@@ -925,15 +925,14 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               <div class="payment-select-wrap">
                 <span class="payment-select-icon">${icon('wallet')}</span>
                 <select id="method">
-                  ${onlinePayments ? `<option value="online">${health.paymentMode === 'test' ? 'Razorpay (Test Mode)' : 'Online Payment (UPI, Cards, Netbanking)'}</option>` : ''}
-                  <option value="upi" ${shop.upi_id ? 'selected' : 'disabled'}>Direct UPI · Shop verifies${shop.upi_id ? '' : ' (unavailable)'}</option>
-                  <option value="cash" ${!shop.upi_id && !onlinePayments ? 'selected' : ''}>Cash at counter</option>
+                  ${onlinePayments ? `<option value="online">${health.paymentMode === 'test' ? 'Razorpay (Test Mode)' : 'Razorpay (UPI, cards, net banking)'}</option>` : ''}
+                  <option value="cash">Cash at counter</option>
                 </select>
               </div>
             </label>
             <div class="payment-instruction-box">
               ${icon('info')}
-              <span id="payment-note">Pay directly to the shop’s UPI QR on the next screen. The shop verifies and prints immediately.</span>
+              <span id="payment-note"></span>
             </div>
           </div>
 
@@ -983,7 +982,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     setNote('[name=color][value=color]', '.option-color-group', 'ready', has && shop.colorAvailable !== false && shop.colorReady === false ? 'The shop\'s colour printer is not ready right now. Colour orders wait until it is back; pay at the counter if you order now.' : '');
     setNote('[name=duplex][value=true]', '.option-sides-group', 'ready', has && shop.duplexAvailable !== false && shop.duplexReady === false ? 'The shop\'s two-sided printer is not ready right now.' : '');
     let banner = document.querySelector('#shop-ready-note');
-    const message = has && shop.printersReady === 0 ? 'The shop\'s printer is not ready right now (switched off, unplugged or has a problem). You can still prepare your order; online payment is paused until it is ready, and cash or UPI at the counter still works.' : '';
+    const message = has && shop.printersReady === 0 ? 'The shop’s printer is unavailable. You can prepare your order and pay cash at the counter. Online checkout resumes when the printer is ready.' : '';
     if (message && !banner) { form.insertAdjacentHTML('afterbegin', '<p class="notice-inline" id="shop-ready-note" role="status"></p>'); banner = document.querySelector('#shop-ready-note'); }
     if (banner) { banner.textContent = message; banner.hidden = !message; }
   }
@@ -1598,7 +1597,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     document.querySelector('#price-subnote').textContent = 'Select a document to calculate price';
     orderStatusText.textContent = 'Awaiting Document';
     orderStatusText.className = 'badge badge-awaiting';
-    placeBtn.innerHTML = `${icon('lock')} <span>Place Print Order →</span>`;
+    updateOrderButton();
     notify('Document removed.');
   }
 
@@ -2088,15 +2087,22 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     calculateTimer = setTimeout(recalculateQuote, 350);
   }
 
+  function updateOrderButton() {
+    const online = methodSelect.value === 'online';
+    const label = online ? 'Pay with Razorpay' : 'Place print order';
+    const amount = quote ? ` · ${money(quote.amount)}` : '';
+    placeBtn.innerHTML = `${icon('lock')} <span>${label}${amount} →</span>`;
+    document.querySelector('#mobile-place-order').textContent = online ? 'Pay online →' : 'Place order →';
+  }
+
   function updatePaymentHelp() {
     const method = methodSelect.value;
     document.querySelector('#payment-note').textContent = method === 'online'
       ? health.paymentMode === 'test'
         ? 'Use Razorpay test payment details. No real money is charged.'
         : 'Pay securely online. Your document enters the print queue after Razorpay captures the payment.'
-      : method === 'upi'
-      ? 'Pay directly to the shop’s UPI QR on the next screen. The shop verifies and prints immediately.'
-      : 'Pay cash at the shop counter. Printing starts as soon as payment is confirmed.';
+      : 'Pay cash at the shop counter. Printing starts as soon as the shop confirms payment.';
+    updateOrderButton();
   }
   methodSelect.onchange = updatePaymentHelp;
   updatePaymentHelp();
@@ -2329,7 +2335,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       placeBtn.disabled = false;
       previewButton.disabled = false;
       if (!localPreviews.length) document.querySelector('#preview-help').textContent = 'Your order is ready. Viewing the print layout is optional.';
-      placeBtn.innerHTML = `${icon('lock')} <span>Place Print Order · ${money(result.amount)} →</span>`;
+      updateOrderButton();
       updateFileMetaDisplay(result.pages);
       updateSummarySpecs();
     } catch (err) {
@@ -2472,6 +2478,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     errorEl.textContent = '';
 
     quote.idempotencyKey ??= (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : 'idemp-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    const method = methodSelect.value;
 
     try {
       const fileName = files.map(f => f.name).join(' + ') || 'document.pdf';
@@ -2483,14 +2490,14 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         },
         body: {
           quoteId: quote.id,
-          method: methodSelect.value,
+          method,
           fileName
         }
       });
-      onOrder(result);
+      onOrder(result, method);
     } catch (err) {
       let friendlyMessage = err.message || 'Failed to place order.';
-      if (err.status === 409) {
+      if (err.status === 409 && /quote expired|quote has already been ordered/i.test(friendlyMessage)) {
         friendlyMessage = 'Your quote or preview has expired. Recalculating price for you...';
         setTimeout(() => recalculateQuote(), 1200);
       } else if (err.status === 404) {
@@ -2498,13 +2505,11 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       } else if (err.status === 400) {
         friendlyMessage = 'Please review your print settings and try placing the order again.';
       } else if (err.status === 429) {
-        friendlyMessage = 'The print shop is currently busy. Please wait a few seconds and tap Place Print Order again.';
-      } else if (err.status >= 500) {
-        friendlyMessage = 'Temporary connection issue. Tap Place Print Order to retry safely.';
+        friendlyMessage = 'The print shop is busy. Wait a few seconds and try again.';
       }
       errorEl.textContent = friendlyMessage;
       placeBtn.disabled = false;
-      placeBtn.innerHTML = `${icon('printer')} Place Print Order · ${quote ? money(quote.amount) : ''} →`;
+      updateOrderButton();
       isOrdering = false;
       form.inert = false;
       methodSelect.disabled = false;

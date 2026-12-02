@@ -250,7 +250,7 @@ test('Notification persistence and REST operations', async () => {
   assert.equal(Number(unreadCount[0].count), 0);
 });
 
-test('Payment safety: live Razorpay blocked unless explicitly enabled', () => {
+test('Payment safety: live Razorpay needs explicit activation and a webhook secret', () => {
   const origEnv = { ...process.env };
 
   try {
@@ -262,6 +262,12 @@ test('Payment safety: live Razorpay blocked unless explicitly enabled', () => {
     const confBlocked = configuration();
     assert.equal(confBlocked.payments, false, 'Live payments must be disabled without explicit flag');
     assert.equal(confBlocked.paymentMode, 'disabled');
+
+    process.env.RAZORPAY_LIVE_ENABLED = 'true';
+    delete process.env.RAZORPAY_WEBHOOK_SECRET;
+    assert.equal(configuration().paymentMode, 'disabled', 'Live capture delivery requires a webhook secret');
+    process.env.RAZORPAY_WEBHOOK_SECRET = 'test-only-webhook-secret';
+    assert.equal(configuration().paymentMode, 'live');
 
     // 2. Test key provided
     process.env.RAZORPAY_KEY_ID = 'rzp_test_1234567890abcdef';

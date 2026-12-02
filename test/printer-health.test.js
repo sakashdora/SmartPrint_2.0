@@ -181,7 +181,7 @@ test('online payment is refused, before any charge, while the shop printer canno
   const ok = await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } });
   assert.equal(ok.status, 201);
 
-  // Jammed: refused, quote left untouched so the customer can pick cash/UPI or retry.
+  // Jammed: refused, quote left untouched so the customer can pick cash or retry.
   await report(device, 0x8);
   quote = await makeQuote();
   const jammed = await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } });
@@ -194,13 +194,13 @@ test('online payment is refused, before any charge, while the shop printer canno
   assert.equal(cash.status, 201);
 
   // The second gate: an order already created cannot start a NEW Razorpay payment while the printer is down.
-  const order = await request('/api/orders', { method: 'POST', token: (await makeQuote()).secret, body: { quoteId: (await db.query('SELECT id FROM quotes WHERE used=0 LIMIT 1'))[0].id, method: 'cash' } });
-  assert.equal(order.status, 201);
-  const refused = await request(`/api/orders/${order.body.id}/payment`, { method: 'POST', token: order.body.token });
+  const refused = await request(`/api/orders/${ok.body.id}/payment`, { method: 'POST', token: ok.body.token });
   assert.equal(refused.status, 409);
   assert.match(refused.body.error, /not been charged/);
-  const [{ provider_order }] = await db.query('SELECT provider_order FROM orders WHERE id=$1', [order.body.id]);
+  const [{ provider_order }] = await db.query('SELECT provider_order FROM orders WHERE id=$1', [ok.body.id]);
   assert.equal(provider_order, null, 'no payment attempt was created at the provider');
+  const wrongMethod = await request(`/api/orders/${cash.body.id}/payment`, { method: 'POST', token: cash.body.token });
+  assert.equal(wrongMethod.status, 409, 'a cash order cannot also open a Razorpay checkout');
 });
 
 test('a colour order is not payable online when only black-and-white printers are ready', async t => {
