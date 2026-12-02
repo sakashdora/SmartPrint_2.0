@@ -1,4 +1,6 @@
 import { renderPrinterConnectPage } from './printer-connect.js';
+import { watchUpdates } from './live.js';
+import { icon } from './ui.js';
 export async function paymentsPage({ api, workspace, escape, notify }) {
   const saved = await api('/api/owner/payments');
   workspace(`<div class="workhead"><div><h1>Your shop’s UPI payments</h1><p class="muted">Receive payments directly through your PhonePe, Google Pay, Paytm or bank UPI ID.</p></div></div><section class="panel"><p class="notice-inline">${saved ? 'UPI is configured for your shop. Customers can pay your account using their preferred UPI app.' : 'Add your shop’s UPI ID to enable QR payments at customer checkout.'}</p><form id="upi-settings"><label class="field">Shop UPI ID<input name="upi_id" placeholder="yourname@bank" autocapitalize="none" spellcheck="false" value="${escape(saved?.upi_id || '')}" required maxlength="264"></label><label class="field">Account holder’s name<input name="payee" value="${escape(saved?.payee || '')}" required maxlength="100"></label><p class="muted">Copy the UPI ID linked to your shop’s receiving account from your payment app. Enter the account name customers should check before paying. Never enter a UPI PIN, OTP or password here.</p><button class="primary">Save UPI details</button></form><p class="muted">SmartPrint generates an order-specific QR with your UPI ID and the exact amount. No payment gateway account is required. Check the credit in your own bank or UPI app before confirming payment. A customer’s reference or screenshot is not payment verification.</p></section>`, 'payments');
@@ -250,7 +252,7 @@ export async function securityPage({ api, mount, escape, notify, onVerified, onS
   }
 }
 
-export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh }) {
+export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode }) {
   if (!receipt) {
     mount(`<main class="customer-order-shell" style="max-width: 580px; margin: 40px auto; padding: 24px;">
       <div style="text-align: center; margin-bottom: 24px;">
@@ -283,7 +285,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
         const order = await api(`/api/orders/${orderId}`, { token: orderToken });
         const savedReceipt = { id: order.id, token: orderToken };
         sessionStorage.setItem('receipt', JSON.stringify(savedReceipt));
-        trackingPage({ api, mount, money, escape, receipt: savedReceipt, notify, refresh });
+        trackingPage({ api, mount, money, escape, receipt: savedReceipt, notify, refresh, paymentMode });
       } catch (err) {
         notify(err.message || 'Could not find order. Please verify your Order ID and secret token.');
       }
@@ -356,9 +358,9 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
     </section>`;
   } else if (order.method === 'online' && order.status === 'awaiting_payment') {
     payment = `<section class="panel online-pay-card">
-      <span class="online-pay-badge">Instant Verification</span>
+      ${paymentMode === 'test' ? '<span class="online-pay-badge">Razorpay Test Mode</span>' : ''}
       <h2>Pay ${money(order.amount)} Online</h2>
-      <p class="muted">Pay securely using Google Pay, PhonePe, Paytm, Cards, or Netbanking. Once confirmed by the gateway, your document enters the print queue automatically.</p>
+      <p class="muted">${paymentMode === 'test' ? 'Use Razorpay’s test payment details. No real money is charged.' : 'Your document enters the print queue after Razorpay captures the payment.'}</p>
       <button id="pay-online-btn" class="primary wide" style="margin-top: 12px; font-size: 1.05rem;">
         💳 Pay ${money(order.amount)} Online Now →
       </button>
@@ -444,11 +446,36 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
 
   const payOnlineBtn = document.querySelector('#pay-online-btn');
   if (payOnlineBtn) {
+    const errorEl = document.querySelector('#online-pay-error');
+    const payLabel = payOnlineBtn.textContent.trim();
+
+    async function verifyPayment(body) {
+      payOnlineBtn.disabled = true;
+      payOnlineBtn.textContent = 'Verifying payment…';
+      errorEl.textContent = '';
+      try {
+        for (const delay of [0, 1000, 2000, 4000]) {
+          if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+          const result = await api(`/api/orders/${receipt.id}/payment/verify`, { method: 'POST', token: receipt.token, body });
+          if (result.verified) {
+            notify(result.status === 'payment_review' ? 'Payment verified. Contact the shop for help with this order.' : 'Payment verified.');
+            refresh();
+            return;
+          }
+        }
+        errorEl.textContent = 'Razorpay is still confirming this payment. Check again shortly.';
+      } catch (error) {
+        errorEl.textContent = error.message;
+      }
+      payOnlineBtn.disabled = false;
+      payOnlineBtn.textContent = 'Check payment status';
+      payOnlineBtn.onclick = () => verifyPayment(body);
+    }
+
     payOnlineBtn.onclick = async () => {
       payOnlineBtn.disabled = true;
-      payOnlineBtn.textContent = 'Loading checkout...';
-      const errorEl = document.querySelector('#online-pay-error');
-      if (errorEl) errorEl.textContent = '';
+      payOnlineBtn.textContent = 'Loading checkout…';
+      errorEl.textContent = '';
 
       try {
         const orderData = await api(`/api/orders/${receipt.id}/payment`, { method: 'POST', token: receipt.token });
@@ -470,37 +497,23 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           name: 'SmartPrint',
           description: `Order #${receipt.id.slice(0, 8).toUpperCase()}`,
           order_id: orderData.order_id,
-          handler: async response => {
-            payOnlineBtn.textContent = 'Verifying payment...';
-            try {
-              await api(`/api/orders/${receipt.id}/payment/verify`, {
-                method: 'POST',
-                token: receipt.token,
-                body: {
-                  razorpay_payment_id: response.razorpay_payment_id,
-                  razorpay_order_id: response.razorpay_order_id,
-                  razorpay_signature: response.razorpay_signature
-                }
-              });
-              notify('✅ Payment verified! Your document is queued for printing.');
-              refresh();
-            } catch (vErr) {
-              if (errorEl) errorEl.textContent = 'Payment received by gateway, awaiting server confirmation: ' + vErr.message;
-              refresh();
-            }
-          },
+          handler: response => verifyPayment({
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_signature: response.razorpay_signature
+          }),
           modal: {
             ondismiss: () => {
               payOnlineBtn.disabled = false;
-              payOnlineBtn.textContent = `💳 Pay ${money(order.amount)} Online Now →`;
+              payOnlineBtn.textContent = payLabel;
             }
           }
         });
         rzp.open();
       } catch (err) {
-        if (errorEl) errorEl.textContent = err.message || 'Could not initiate online payment.';
+        errorEl.textContent = err.message || 'Could not initiate online payment.';
         payOnlineBtn.disabled = false;
-        payOnlineBtn.textContent = `💳 Pay ${money(order.amount)} Online Now →`;
+        payOnlineBtn.textContent = payLabel;
       }
     };
   }
