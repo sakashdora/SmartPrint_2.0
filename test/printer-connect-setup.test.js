@@ -168,6 +168,62 @@ test('local-bridge /set-default and /refresh endpoints work with trusted origin'
   }
 });
 
+test('the live dashboard can scan and rescan a new unpaired Windows connector', async t => {
+  const production = 'https://smartprint-2-0.onrender.com';
+  const scannedAt = '2026-12-02T10:00:00.000Z';
+  const rescannedAt = '2026-12-02T10:01:00.000Z';
+  const printer = { name: 'Shop USB Printer', portName: 'USB001' };
+  const unplugged = { ...printer, status: 'Offline' };
+  let scanState = { lastScanAt: null, lastScanError: null };
+  let scans = 0;
+  let scanFailed = false;
+  const server = (await import('node:http')).createServer(createBridgeHandler({
+    state: () => ({ base: 'http://localhost:3000', linked: false, ...scanState }),
+    drivers: async () => ['Shop USB Driver'],
+    printers: async ({ fresh }) => {
+      scans++;
+      if (scanFailed) scanState.lastScanError = 'Windows could not read the printer queues.';
+      else scanState = { lastScanAt: fresh ? rescannedAt : scannedAt, lastScanError: null };
+      return [fresh ? unplugged : printer];
+    }
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const request = (path, { origin = production, method = 'GET' } = {}) => fetch(base + path, { method, headers: { Origin: origin } });
+
+  const preflight = await request('/pair', { method: 'OPTIONS' });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), production);
+
+  const initial = await request('/status?drivers=1');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.headers.get('access-control-allow-origin'), production);
+  const status = await initial.json();
+  assert.equal(status.linked, false);
+  assert.equal(status.lastScanAt, scannedAt);
+  assert.deepEqual(status.printers, [printer]);
+  assert.deepEqual(status.drivers, ['Shop USB Driver']);
+
+  const retry = await request('/status?fresh=1&drivers=1');
+  assert.equal(retry.status, 200);
+  const refreshed = await retry.json();
+  assert.deepEqual(refreshed.printers, [unplugged]);
+  assert.equal(refreshed.lastScanAt, rescannedAt);
+
+  scanFailed = true;
+  const failed = await request('/status?fresh=1&drivers=1');
+  const failedScan = await failed.json();
+  assert.equal(failedScan.lastScanError, 'Windows could not read the printer queues.');
+  assert.equal(failedScan.lastScanAt, rescannedAt);
+
+  const unrelated = await request('/status', { origin: 'https://other.onrender.com' });
+  assert.equal(unrelated.status, 403);
+  assert.equal(unrelated.headers.get('access-control-allow-origin'), null);
+  await unrelated.json();
+  assert.equal(scans, 3);
+});
+
 test('shop-scoped connector pairing prevents silent shop hijacking and supports authorized release', async t => {
   const { db, request, owner } = await startServer(t);
   const pt1 = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });

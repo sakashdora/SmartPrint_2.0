@@ -90,6 +90,15 @@ On the Windows PC connected to your printer:
 start-connector.bat
 ```
 
+Keep the connector window open. On the same PC, open the [live SmartPrint dashboard](https://smartprint-2-0.onrender.com), go to **Printers**, and click **Scan Printers**. Allow local network or loopback access if the browser prompts you. Click **Connect** on the Windows printer you want to use.
+
+If the shop still has an older connector, close it and run these commands in PowerShell from its SmartPrint folder, then scan again.
+
+```powershell
+$env:SMARTPRINT_TRUSTED_ORIGINS = 'https://smartprint-2-0.onrender.com'
+.\start-connector.bat
+```
+
 ---
 
 ## Verification & Maintenance

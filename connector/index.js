@@ -163,7 +163,7 @@ async function collectLocalPrinters({ maxAge = 15000, includeVirtual = false } =
   if (Date.now() - lastScan.at < maxAge && !includeVirtual) return lastScan.list;
   let rawWindows = [];
   try {
-    rawWindows = await getWindowsPrinters();
+    rawWindows = await getWindowsPrinters({ throwOnError: true });
     lastScan.error = null;
   } catch (err) {
     lastScan.error = err.message || 'Windows printer scan failed.';

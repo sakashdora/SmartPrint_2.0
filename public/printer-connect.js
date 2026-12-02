@@ -16,7 +16,6 @@ let uiState = {
   autoRefresh: true,
   freshScan: false,
   scanning: false,
-  scanStage: '',
   scanError: '',
   showNetworkModal: false,
   configPrinter: null,
@@ -38,12 +37,13 @@ const fmtTime = iso => {
   return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 };
 
-async function connectorCall(path, { method = 'GET', body } = {}) {
+async function connectorCall(path, { method = 'GET', body, timeout = method === 'GET' ? 25000 : 40000 } = {}) {
   const response = await fetch(CONNECTOR + path, {
     method,
+    targetAddressSpace: 'loopback',
     headers: body ? { 'Content-Type': 'application/json' } : {},
     ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(method === 'GET' ? 25000 : 40000)
+    signal: AbortSignal.timeout(timeout)
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
@@ -197,7 +197,7 @@ function renderConnectorBanner(pc, connEval, escape) {
         <div class="pc-setup-steps">
           <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Install Printer in Windows</strong><p class="small muted">Connect USB or network printer and confirm a Windows test page prints.</p></div></div>
           <div class="pc-step"><span class="pc-step-num">2</span><div><strong>Start Connector</strong><p class="small muted">Run <code>start-connector.bat</code> or auto-start via <code>scripts\\install-connector-task.bat</code>.</p></div></div>
-          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>1-Click Connect</strong><p class="small muted">Printers appear automatically below within 5 seconds.</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Scan and connect</strong><p class="small muted">Open this page on the same PC. Allow local network or loopback access if your browser asks, then scan for printers.</p></div></div>
         </div>
         <div class="pc-driver-links">
           <span class="small muted">Official drivers:</span>
@@ -228,7 +228,7 @@ function renderConnectorBanner(pc, connEval, escape) {
 function renderDiscoveryBar(pc, items, escape) {
   const usbCount = items.filter(i => i.scanned ? i.scanned.isWired : /usb/i.test(i.device?.connection_type || '')).length;
   const netCount = items.filter(i => i.scanned ? i.scanned.isWifi : /wi-?fi|network|tcp|ethernet|shared/i.test(i.device?.connection_type || '')).length;
-  const lastScan = pc?.lastScanAt ? fmtTime(pc.lastScanAt) : (pc ? 'Just now' : '—');
+  const lastScan = pc?.lastScanAt ? fmtTime(pc.lastScanAt) : '—';
 
   return `
     <section class="pc-discovery-bar panel">
@@ -254,8 +254,7 @@ function renderDiscoveryBar(pc, items, escape) {
       </div>
       <div class="pc-discovery-meta">
         <span>Last scan: <strong>${escape(lastScan)}</strong></span>
-        ${uiState.scanStage ? `<span class="pc-scanning-pill">${escape(uiState.scanStage)}</span>` : ''}
-        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button></span>` : ''}
+        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline" role="status">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button></span>` : ''}
       </div>
     </section>
   `;
@@ -459,24 +458,26 @@ function renderDiagnosticsModal(diag, escape) {
 }
 
 export async function renderPrinterConnectPage({ api, workspace, escape, notify }) {
-  uiState.scanning = uiState.freshScan;
-  if (uiState.freshScan) uiState.scanStage = 'Reading Windows printers & capabilities…';
+  const freshScan = uiState.freshScan;
+  uiState.freshScan = false;
   let devices = [], reported = [], connectorsData = null, pc = null, diagData = null;
+  uiState.scanError = '';
   try {
     [devices, reported, connectorsData, pc] = await Promise.all([
       api('/api/owner/devices'),
       api('/api/owner/printers/scan').catch(() => []),
       api('/api/owner/connectors').catch(() => null),
-      connectorCall(uiState.freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1').catch(() => null)
+      connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', { timeout: 45000 }).catch(err => {
+        if (freshScan) uiState.scanError = err.name === 'TimeoutError'
+          ? 'The connector did not finish scanning Windows printers. Check Print Spooler and try again.'
+          : 'Could not reach the Windows Connector. Start it on this PC and allow local network or loopback access for this site.';
+        return null;
+      })
     ]);
-    uiState.scanError = '';
-    if (uiState.freshScan) uiState.scanStage = 'Discovery complete.';
   } catch (err) {
     uiState.scanError = err.message || 'Failed to load printer data.';
-    uiState.scanStage = '';
   } finally {
-    uiState.freshScan = false;
-    uiState.scanning = false;
+    if (freshScan) uiState.scanning = false;
   }
 
   if (uiState.diagDeviceId) {
@@ -529,9 +530,20 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
   const autoChk = document.querySelector('#pc-autorefresh');
   if (autoChk) autoChk.onchange = e => { uiState.autoRefresh = e.target.checked; };
 
-  document.querySelector('#pc-scan-btn')?.addEventListener('click', () => { uiState.freshScan = true; rerender(); });
-  document.querySelector('#pc-retry-scan')?.addEventListener('click', () => { uiState.freshScan = true; rerender(); });
-  document.querySelector('#pc-check-connector')?.addEventListener('click', () => rerender());
+  const scan = () => {
+    if (uiState.scanning) return;
+    uiState.scanning = true;
+    uiState.freshScan = true;
+    const button = document.querySelector('#pc-scan-btn');
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Scanning…';
+    }
+    rerender();
+  };
+  for (const id of ['pc-scan-btn', 'pc-retry-scan', 'pc-check-connector']) {
+    document.getElementById(id)?.addEventListener('click', scan);
+  }
   document.querySelector('#pc-add-network')?.addEventListener('click', () => {
     if (!pc) return notify('Start the Windows Connector on this PC first.');
     uiState.showNetworkModal = true; rerender();
@@ -752,7 +764,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       ]),
       [devices, reported, pcSnapshot],
       () => {
-        if (!uiState.autoRefresh || uiState.configPrinter || uiState.diagDeviceId || uiState.showNetworkModal) return;
+        if (!uiState.autoRefresh || uiState.scanning || uiState.configPrinter || uiState.diagDeviceId || uiState.showNetworkModal) return;
         if (document.activeElement?.id === 'pc-search') return;
         rerender();
       },
