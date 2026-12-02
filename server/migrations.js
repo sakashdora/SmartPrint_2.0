@@ -191,6 +191,15 @@ export const migrations = [
       await tx.query('SELECT 1 FROM connectors LIMIT 1');
       await tx.query('SELECT 1 FROM connector_pairings LIMIT 1');
     }
+  },
+  {
+    id: '0023_shop_gateway_finance',
+    description: 'Shop Route accounts, held transfers, refund requests, and payment disputes',
+    async up(tx) {
+      for (const table of ['shop_route_accounts', 'order_gateway_finance', 'order_refund_requests', 'order_gateway_refunds', 'order_gateway_disputes', 'order_gateway_signals']) {
+        await tx.query(`SELECT 1 FROM ${table} LIMIT 1`);
+      }
+    }
   }
 ];
 

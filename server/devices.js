@@ -665,12 +665,20 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   app.post('/api/owner/orders/:id/retry', owner, async (req, res) => {
     const shop = await ownerShop(req);
     await db.transaction(async tx => {
+      await tx.query('UPDATE orders SET id=id WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]);
       const [order] = await tx.query(
         "SELECT o.*, (SELECT id FROM documents WHERE id=o.document_id AND expires>$3) AS doc_valid FROM orders o WHERE o.id=$1 AND o.shop_id=$2",
         [req.params.id, shop.id, now()]
       );
       if (!order) throw fail(404, 'Order not found.');
       if (order.payment !== 'paid') throw fail(409, 'Only paid orders can be printed or retried.');
+      if (order.method === 'online') {
+        const [blocked] = await tx.query(`SELECT o.id FROM orders o WHERE o.id=$1 AND (
+          EXISTS (SELECT order_id FROM order_refund_requests WHERE order_id=o.id AND state<>'rejected') OR
+          EXISTS (SELECT id FROM order_gateway_refunds WHERE order_id=o.id AND state IN ('pending','processed')) OR
+          EXISTS (SELECT id FROM order_gateway_disputes WHERE order_id=o.id AND state<>'won'))`, [order.id]);
+        if (blocked) throw fail(409, 'A payment refund or dispute must be resolved before retrying this print.');
+      }
       if (!order.doc_valid) throw fail(409, 'The document file has expired. Ask the customer to re-upload.');
 
       const [lease] = await tx.query("SELECT * FROM print_leases WHERE order_id=$1", [order.id]);

@@ -366,6 +366,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   const isImage = file => /\.(png|jpe?g)$/i.test(file?.name || '');
   const isPdfFile = file => /\.pdf$/i.test(file?.name || '');
 
+  const onlinePayments = shop.onlinePayments ?? health.payments;
   // Core order state
   let files = [], originalFiles = [], editedFiles = [], activeDocumentMode = 'original';
   let quote = null, isCalculating = false, isOrdering = false, knownPageCount = null, pageTotalKnown = false;
@@ -924,9 +925,9 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               <div class="payment-select-wrap">
                 <span class="payment-select-icon">${icon('wallet')}</span>
                 <select id="method">
-                  ${health.payments ? `<option value="online">${health.paymentMode === 'test' ? 'Razorpay (Test Mode)' : 'Online Payment (UPI, Cards, Netbanking)'}</option>` : ''}
+                  ${onlinePayments ? `<option value="online">${health.paymentMode === 'test' ? 'Razorpay (Test Mode)' : 'Online Payment (UPI, Cards, Netbanking)'}</option>` : ''}
                   <option value="upi" ${shop.upi_id ? 'selected' : 'disabled'}>Direct UPI · Shop verifies${shop.upi_id ? '' : ' (unavailable)'}</option>
-                  <option value="cash" ${!shop.upi_id && !health.payments ? 'selected' : ''}>Cash at counter</option>
+                  <option value="cash" ${!shop.upi_id && !onlinePayments ? 'selected' : ''}>Cash at counter</option>
                 </select>
               </div>
             </label>

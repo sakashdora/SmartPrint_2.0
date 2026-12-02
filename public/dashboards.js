@@ -60,10 +60,12 @@ function actions(order, money) {
   } else if (order.status === 'failed') {
     primaryBtn = `<button class="primary btn-retry" data-action="retry" data-id="${order.id}">🔄 Retry Print</button>`;
     menuItems.push({ action: 'cancel', label: 'Cancel order', danger: true });
-    if (order.payment === 'paid') menuItems.push({ action: 'refund', label: 'Record refund', danger: true });
+    if (order.payment === 'paid') menuItems.push(order.method === 'online'
+      ? { action: 'refund-online', label: 'Request refund', danger: true }
+      : { action: 'refund', label: 'Record refund', danger: true });
   } else if (order.status === 'completed') {
     primaryBtn = `<span class="status-pill status-completed">${icon('check')} Fulfilled</span>`;
-    if (order.payment === 'paid') menuItems.push({ action: 'refund', label: 'Record refund', danger: true });
+    if (order.payment === 'paid' && order.method !== 'online') menuItems.push({ action: 'refund', label: 'Record refund', danger: true });
   }
 
   return `

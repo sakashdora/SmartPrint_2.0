@@ -137,12 +137,14 @@ function workspace(content, active, admin = false) {
     ['registrations', 'Registrations', 'list'],
     ['audit', 'Audit log', 'clock'],
     ['reports', 'Reports', 'chart'],
+    ['admin-finance', 'Online payments', 'wallet'],
     ['settings-admin', 'Settings', 'gear'],
     ['account', 'Account', 'user']
   ] : [
     ['owner', 'Overview', 'home'],
     ['queue', 'Print queue', 'file'],
     ['transactions', 'Transactions', 'list'],
+    ['shop-finance', 'Online payments', 'wallet'],
     ['payments', 'UPI payments', 'wallet'],
     ['printers', 'Printers', 'printer'],
     ['settings', 'Prices & QR', 'tag'],
@@ -408,6 +410,10 @@ async function owner(view) {
   if (me.role === 'admin') { location.hash = 'admin'; await route(); return; }
   if (me.role === 'customer') { location.hash = 'edu'; await route(); return; }
   if (me.role !== 'owner') { location.hash = 'login'; await route(); return; }
+  if (view === 'shop-finance') {
+    const { financePage } = await import('./shop-finance.js');
+    return financePage({ api, workspace, money, time, escape, notify, busy, admin: false });
+  }
   
   if (view === 'payments') {
     const { paymentsPage } = await import('./workspaces.js');
@@ -669,6 +675,14 @@ async function owner(view) {
     let reference;
     if (action === 'upi-confirm') { reference = prompt('Check the credit in your OWN UPI or bank app, then enter its 12-digit reference:'); if (!reference) return; }
     if (action === 'refund') { reference = prompt('Return the money first. Enter the refund reference (or cash receipt reference):'); if (!reference) return; }
+    if (action === 'refund-online') {
+      const reason = prompt('Why does this order need a full refund?');
+      if (!reason) return;
+      await api(`/api/owner/online-payments/${id}/refund`, { method: 'POST', body: { reason } });
+      notify('Refund request sent for admin review.');
+      location.hash = 'shop-finance';
+      return;
+    }
     if (action === 'cancel' && !confirm('Cancel this order and delete its file? Any collected payment still needs a refund.')) return;
     await api(`/api/owner/orders/${id}/${action}`, { method: 'POST', body: { confirmed: true, reference } });
     const actionMessages = {
@@ -709,6 +723,10 @@ async function admin(view) {
   if (me.role === 'customer') { location.hash = 'edu'; await route(); return; }
   if (me.role !== 'admin') { location.hash = 'login'; await route(); return; }
   if (me.mfaRequired) { location.hash = 'security'; await route(); return; }
+  if (view === 'admin-finance') {
+    const { financePage } = await import('./shop-finance.js');
+    return financePage({ api, workspace, money, time, escape, notify, busy, admin: true });
+  }
   const { adminDashboard } = await import('./dashboards.js?v=1.0.4');
   const withPrinters = view === 'admin-printers';
   const load = () => Promise.all([api('/api/admin/shops'), api('/api/admin/audit'), api('/api/admin/stats').catch(() => null), ...(withPrinters ? [api('/api/admin/devices')] : [])]);
@@ -1097,8 +1115,8 @@ async function route() {
       }
     }
     else if (view === 'track') await tracking();
-    else if (['owner', 'queue', 'settings', 'transactions', 'payments', 'printers'].includes(view)) await owner(view);
-    else if (['admin', 'shops', 'admin-printers', 'registrations', 'audit', 'reports', 'settings-admin'].includes(view)) await admin(view);
+    else if (['owner', 'queue', 'settings', 'transactions', 'payments', 'printers', 'shop-finance'].includes(view)) await owner(view);
+    else if (['admin', 'shops', 'admin-printers', 'registrations', 'audit', 'reports', 'settings-admin', 'admin-finance'].includes(view)) await admin(view);
     else auth(false);
   } catch (error) {
     mount(`<main class="container"><section class="panel"><h1>We couldn’t open this page.</h1><p class="error">${escape(error.message)}</p><a href="#login">Sign in</a> · <a href="#print">Try your shop again</a></section></main>`);

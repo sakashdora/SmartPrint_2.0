@@ -21,6 +21,36 @@ CREATE INDEX IF NOT EXISTS connectors_shop ON connectors(shop_id, status);
 CREATE TABLE IF NOT EXISTS connector_pairings (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), token_hash TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used_at TEXT, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS print_leases (order_id TEXT PRIMARY KEY REFERENCES orders(id), device_id TEXT NOT NULL REFERENCES devices(id), token TEXT NOT NULL, expires TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'claimed', detail TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS refunds (order_id TEXT PRIMARY KEY REFERENCES orders(id), shop_id TEXT NOT NULL REFERENCES shops(id), amount INTEGER NOT NULL, method TEXT NOT NULL, state TEXT NOT NULL, reference TEXT, reason TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS shop_route_accounts (
+  shop_id TEXT NOT NULL REFERENCES shops(id), mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  account_id TEXT NOT NULL, product_id TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+  verified_at TEXT NOT NULL, PRIMARY KEY(shop_id,mode), UNIQUE(mode,account_id)
+);
+CREATE TABLE IF NOT EXISTS order_gateway_finance (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  route_account_id TEXT, transfer_id TEXT UNIQUE, settlement_id TEXT, transfer_amount INTEGER,
+  transfer_state TEXT NOT NULL DEFAULT 'awaiting_capture', settlement_state TEXT, reversed_amount INTEGER NOT NULL DEFAULT 0,
+  release_requested_at TEXT, checked_at TEXT, next_check TEXT, review_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS order_refund_requests (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), requested_by TEXT NOT NULL REFERENCES users(id),
+  state TEXT NOT NULL CHECK(state IN ('requested','rejected','submitting','pending','processed','failed','review')),
+  reason TEXT NOT NULL, provider_refund_id TEXT UNIQUE, created TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_gateway_refunds (
+  id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), amount INTEGER NOT NULL CHECK(amount > 0),
+  state TEXT NOT NULL CHECK(state IN ('pending','processed','failed')), updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_gateway_disputes (
+  id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), state TEXT NOT NULL, provider_timestamp BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_gateway_signals (
+  event_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS order_gateway_finance_due ON order_gateway_finance(mode,next_check);
+CREATE INDEX IF NOT EXISTS order_gateway_refunds_order ON order_gateway_refunds(order_id);
+CREATE INDEX IF NOT EXISTS order_gateway_disputes_order ON order_gateway_disputes(order_id);
+CREATE INDEX IF NOT EXISTS order_gateway_signals_payment ON order_gateway_signals(payment_id,created);
 CREATE TABLE IF NOT EXISTS worker_status (id TEXT PRIMARY KEY, last_success TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
 CREATE TABLE IF NOT EXISTS shop_payments (shop_id TEXT PRIMARY KEY REFERENCES shops(id), upi_id TEXT NOT NULL, payee TEXT NOT NULL, qr_image TEXT);
