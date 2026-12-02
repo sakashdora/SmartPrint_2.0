@@ -182,12 +182,24 @@ test('Production Audit: Fast pricing, WhatsApp prevention, Online payment HMAC, 
   assert.equal(invalidVerify.status, 400);
 
   // B. Test valid HMAC signature verification
-  const testPaymentId = `pay_valid_${randomUUID().slice(0, 12)}`;
+  const testPaymentId = `pay_valid_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const validSignature = createHmac('sha256', secretKey)
     .update(`${mockProviderOrderId}|${testPaymentId}`)
     .digest('hex');
 
-  const validVerify = await call(`/api/orders/${onlineOrderId}/payment/verify`, {
+  const [pendingOrder] = await db.query('SELECT amount FROM orders WHERE id=$1', [onlineOrderId]);
+  const providerPayment = {
+    id: testPaymentId, order_id: mockProviderOrderId, currency: 'INR',
+    amount: pendingOrder.amount, status: 'authorized'
+  };
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (url === `https://api.razorpay.com/v1/payments/${testPaymentId}`) {
+      return Promise.resolve(Response.json(providerPayment));
+    }
+    return realFetch(url, options);
+  });
+  const verification = {
     method: 'POST',
     token: onlineOrderToken,
     body: {
@@ -195,7 +207,18 @@ test('Production Audit: Fast pricing, WhatsApp prevention, Online payment HMAC, 
       razorpay_order_id: mockProviderOrderId,
       razorpay_signature: validSignature
     }
-  });
+  };
+  const awaitingCapture = await call(`/api/orders/${onlineOrderId}/payment/verify`, verification);
+  assert.equal(awaitingCapture.status, 202);
+  assert.equal(awaitingCapture.data.verified, false);
+  assert.equal((await db.query('SELECT status FROM orders WHERE id=$1', [onlineOrderId]))[0].status, 'awaiting_payment');
+
+  providerPayment.status = 'captured';
+  providerPayment.amount++;
+  const wrongAmount = await call(`/api/orders/${onlineOrderId}/payment/verify`, verification);
+  assert.equal(wrongAmount.status, 409);
+  providerPayment.amount = pendingOrder.amount;
+  const validVerify = await call(`/api/orders/${onlineOrderId}/payment/verify`, verification);
   assert.equal(validVerify.status, 200);
   assert.equal(validVerify.data.verified, true);
   assert.equal(validVerify.data.status, 'queued');
@@ -206,15 +229,7 @@ test('Production Audit: Fast pricing, WhatsApp prevention, Online payment HMAC, 
   assert.equal(dbOrder.payment, 'paid');
 
   // C. Test Idempotency: Duplicate payment event must not create duplicate transaction or print job
-  const duplicateVerify = await call(`/api/orders/${onlineOrderId}/payment/verify`, {
-    method: 'POST',
-    token: onlineOrderToken,
-    body: {
-      razorpay_payment_id: testPaymentId,
-      razorpay_order_id: mockProviderOrderId,
-      razorpay_signature: validSignature
-    }
-  });
+  const duplicateVerify = await call(`/api/orders/${onlineOrderId}/payment/verify`, verification);
   assert.equal(duplicateVerify.status, 200);
   assert.equal(duplicateVerify.data.verified, true);
 

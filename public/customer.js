@@ -924,7 +924,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
               <div class="payment-select-wrap">
                 <span class="payment-select-icon">${icon('wallet')}</span>
                 <select id="method">
-                  ${health.payments ? '<option value="online">Online Payment (UPI, Cards, Netbanking)</option>' : ''}
+                  ${health.payments ? `<option value="online">${health.paymentMode === 'test' ? 'Razorpay (Test Mode)' : 'Online Payment (UPI, Cards, Netbanking)'}</option>` : ''}
                   <option value="upi" ${shop.upi_id ? 'selected' : 'disabled'}>Direct UPI · Shop verifies${shop.upi_id ? '' : ' (unavailable)'}</option>
                   <option value="cash" ${!shop.upi_id && !health.payments ? 'selected' : ''}>Cash at counter</option>
                 </select>
@@ -2090,7 +2090,9 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   function updatePaymentHelp() {
     const method = methodSelect.value;
     document.querySelector('#payment-note').textContent = method === 'online'
-      ? 'Pay securely online with Google Pay, PhonePe, Cards or Netbanking. Order prints instantly upon confirmation.'
+      ? health.paymentMode === 'test'
+        ? 'Use Razorpay test payment details. No real money is charged.'
+        : 'Pay securely online. Your document enters the print queue after Razorpay captures the payment.'
       : method === 'upi'
       ? 'Pay directly to the shop’s UPI QR on the next screen. The shop verifies and prints immediately.'
       : 'Pay cash at the shop counter. Printing starts as soon as payment is confirmed.';

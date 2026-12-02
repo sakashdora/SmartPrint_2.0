@@ -51,6 +51,14 @@ Open **http://localhost:3000**.
 
 > **Isolated Local Demo:** Run `npm run demo` (without remote `DATABASE_URL`) to preview with sample SQLite accounts (`owner@smartprint.local` / `admin@smartprint.local`, password `SmartPrintDemo!2026`).
 
+### Razorpay Test Mode
+
+1. In your company's Razorpay Dashboard, select the company merchant account and switch to **Test Mode**. Open **Account & Settings → API Keys**. Use the team's existing test key pair or generate a key if the account has none. Put the `rzp_test_` key ID and its secret in the local `.env` as `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`. Enable automatic payment capture in the dashboard. [Razorpay API keys](https://razorpay.com/docs/payments/dashboard/account-settings/api-keys) · [Payment capture](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps#2-payment-capture)
+2. Run `npm run build` and `npm run demo:razorpay`. Open [Campus Print Studio](http://127.0.0.1:3100/?shop=campus-print). The demo uses an in-memory database and has no paired printer. Its orders clear when the demo exits.
+3. Upload a sample PDF, choose **Razorpay (Test Mode)**, place the order, and open checkout from the receipt. Select **Cards** and use Razorpay's test Visa `4100 2800 0000 1007` with any future expiry and a sample CVV such as `123`. SmartPrint should show **Ready in print queue** after Razorpay captures the simulated payment. For a failure test, use a documented error card on a new order and confirm that the order stays unpaid. [Razorpay test payments](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps#2-test-integration)
+
+The local demo confirms capture through Razorpay’s Payments API. To test asynchronous delivery, use a test deployment with a public HTTPS URL, set `RAZORPAY_WEBHOOK_SECRET` in that environment, and configure the matching secret and the `payment.captured` event for `/api/payments/webhook` in the Test Mode Dashboard.
+
 ---
 
 ## Production Deployment (Render + Neon)
@@ -67,7 +75,7 @@ SmartPrint runs best on a persistent Node.js / Docker host such as **Render** (`
    - `CRON_SECRET` — 64-character hex secret for maintenance sweeps
 4. **Centralized Razorpay (Optional):**
    - Set `PAYMENT_SETTLEMENT_MODE=single_merchant`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and `RAZORPAY_LIVE_ENABLED=true` (for live keys).
-   - Point Razorpay Webhooks (`payment.captured`) to `https://<your-domain>/api/payments/webhook`.
+   - Point Razorpay Webhooks (`payment.captured`) to `https://<your-domain>/api/payments/webhook` and set the same dedicated webhook secret in Razorpay and Render.
 5. **Keep-Alive:** Ping `/readyz` every 5–10 minutes (e.g., via a Cloudflare Worker Cron trigger `*/5 * * * *`) if hosting on a free tier that sleeps on inactivity.
 
 ---

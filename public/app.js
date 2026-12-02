@@ -110,7 +110,7 @@ async function customer() {
 }
 async function tracking() {
   const { trackingPage } = await import('./workspaces.js');
-  return trackingPage({ api, mount, money, escape, receipt, notify, refresh: route });
+  return trackingPage({ api, mount, money, escape, receipt, notify, refresh: route, paymentMode: health?.paymentMode });
 }
 // Page scroll plus scrolled tables/lists and open <details>, matched by position in the re-rendered
 // markup (a refresh renders the same structure with fresher data).

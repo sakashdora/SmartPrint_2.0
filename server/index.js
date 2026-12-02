@@ -176,11 +176,12 @@ export async function createApp({ database, seed = true } = {}) {
     await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, targetStatus, 'system', 'payment.collected', reference, now()]);
   };
   app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res) => {
-    const secret = process.env.RAZORPAY_WEBHOOK_SECRET || process.env.RAZORPAY_KEY_SECRET;
-    if (!secret) throw fail(503, 'Online payments are not configured.');
-    const expected = createHmac('sha256', secret).update(req.body).digest('hex');
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret) throw fail(503, 'The Razorpay webhook is not configured.');
+    if (!Buffer.isBuffer(req.body)) throw fail(400, 'Expected a JSON webhook body.');
+    const expected = createHmac('sha256', secret).update(req.body).digest();
     const signature = req.headers['x-razorpay-signature'] ?? '';
-    if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) throw fail(401, 'Invalid signature.');
+    if (!/^[a-f0-9]{64}$/.test(signature) || !timingSafeEqual(Buffer.from(signature, 'hex'), expected)) throw fail(401, 'Invalid signature.');
     const event = JSON.parse(req.body.toString());
     const eventId = req.headers['x-razorpay-event-id'];
     if (!eventId) throw fail(400, 'Missing event id.');
@@ -436,42 +437,56 @@ export async function createApp({ database, seed = true } = {}) {
     res.json({ key: keyId, order_id: order.provider_order, amount: order.amount, currency: 'INR' });
   });
   app.post('/api/orders/:id/payment/verify', async (req, res) => {
-    let [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2", [req.params.id, digest(bearer(req))]);
+    const [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2", [req.params.id, digest(bearer(req))]);
     if (!order) throw fail(404, 'Order not found.');
     if (order.payment === 'paid') return res.json({ verified: true, status: order.status });
-    if (order.status !== 'awaiting_payment') throw fail(409, 'Order is not awaiting payment.');
+    if (order.method !== 'online' || order.payment !== 'pending') throw fail(409, 'Order is not awaiting an online payment.');
 
     const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body;
-    if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
-      throw fail(400, 'Missing payment verification credentials.');
+    if (typeof razorpay_payment_id !== 'string' || !/^pay_[a-zA-Z0-9_]+$/.test(razorpay_payment_id) ||
+        typeof razorpay_order_id !== 'string' || !razorpay_order_id.startsWith('order_') ||
+        typeof razorpay_signature !== 'string' || !/^[a-f0-9]{64}$/.test(razorpay_signature)) {
+      throw fail(400, 'Invalid payment verification credentials.');
     }
 
     if (order.provider_order !== razorpay_order_id) {
       throw fail(400, 'Payment order identifier mismatch.');
     }
 
-    const secret = process.env.RAZORPAY_KEY_SECRET;
-    if (!secret) throw fail(503, 'Online payment verification unavailable.');
+    const keyId = process.env.RAZORPAY_KEY_ID, secret = process.env.RAZORPAY_KEY_SECRET;
+    if (!config.payments || !keyId || !secret) throw fail(503, 'Online payment verification unavailable.');
 
-    const expected = createHmac('sha256', secret).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex');
-    if (razorpay_signature.length !== expected.length || !timingSafeEqual(Buffer.from(razorpay_signature), Buffer.from(expected))) {
+    const expected = createHmac('sha256', secret).update(`${order.provider_order}|${razorpay_payment_id}`).digest();
+    if (!timingSafeEqual(Buffer.from(razorpay_signature, 'hex'), expected)) {
       throw fail(400, 'Invalid payment signature verification.');
     }
+
+    // Checkout signs successful authorizations. Only a captured payment can release a print job.
+    let payment;
+    try {
+      const response = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
+        headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}` },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (response.ok) payment = await response.json();
+    } catch {
+      throw fail(503, 'Razorpay could not confirm the payment. Check again shortly.');
+    }
+    if (!payment) throw fail(503, 'Razorpay could not confirm the payment. Check again shortly.');
+    if (payment.id !== razorpay_payment_id || payment.order_id !== order.provider_order ||
+        payment.amount !== order.amount || payment.currency !== 'INR') throw fail(409, 'Payment does not match order.');
+    if (payment.status === 'authorized') return res.status(202).json({ verified: false, status: 'awaiting_capture' });
+    if (payment.status !== 'captured') throw fail(409, 'Razorpay has not captured this payment.');
 
     await db.transaction(async tx => {
       const inserted = await tx.query('INSERT INTO payment_events (id,created) VALUES ($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id', [razorpay_payment_id, now()]);
       if (!inserted.length) return;
-      // Only a payment whose signature has been verified may change how the order is paid.
-      if (order.method !== 'online') {
-        await tx.query("UPDATE orders SET method='online' WHERE id=$1 AND payment='pending'", [order.id]);
-        order.method = 'online';
-      }
       await collect(tx, order, razorpay_payment_id);
       await audit(tx, 'gateway.verify', 'payment.verified', order.id);
     });
 
     const [updated] = await db.query('SELECT status, payment FROM orders WHERE id=$1', [order.id]);
-    res.json({ verified: true, status: updated?.status || 'queued' });
+    res.json({ verified: updated.payment === 'paid', status: updated.status });
   });
   app.use('/api/owner', requireRole('owner'));
   app.get('/api/owner/shop', async (req, res) => res.json(await ownerShop(req)));
