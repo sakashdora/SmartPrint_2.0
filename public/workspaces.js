@@ -314,6 +314,15 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
     { key: 'completed', label: 'Ready', done: order.status === 'completed' }
   ];
 
+  const refundStatus = {
+    requested: 'The shop requested a refund. It is awaiting review.',
+    submitting: 'The refund is being submitted to Razorpay.',
+    pending: 'Razorpay is processing your refund.',
+    processed: 'Razorpay confirmed your refund.',
+    rejected: 'The refund request was declined. Contact the shop for details.',
+    failed: 'Razorpay could not complete this refund. Contact the shop.',
+    review: 'The shop is checking your refund with Razorpay.'
+  }[order.refund_status];
   let payment = '';
   if (order.method === 'upi' && order.status === 'awaiting_payment') {
     const upi = await api(`/api/orders/${receipt.id}/upi`, { token: receipt.token });
@@ -421,6 +430,10 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
         </div>
       ` : ''}
 
+      ${refundStatus || order.refunded_amount ? `<div class="notice-inline" role="status">
+        ${refundStatus ? `<p>${refundStatus}</p>` : ''}
+        ${order.refunded_amount ? `<p>Refund confirmed via Razorpay: <strong>${money(order.refunded_amount)}</strong> to the original payment method.</p>` : ''}
+      </div>` : ''}
       <div class="tracking-actions">
         <button id="refresh" class="secondary">${icon('refresh')} Refresh status</button>
       </div>

@@ -66,6 +66,7 @@ export function configuration() {
     } catch {}
   }
   const settlement = process.env.PAYMENT_SETTLEMENT_MODE || 'single_merchant';
+  const route = settlement === 'razorpay_route';
   const keyId = process.env.RAZORPAY_KEY_ID || '';
   const isLiveKey = keyId.startsWith('rzp_live');
   const liveAuthorized = process.env.RAZORPAY_LIVE_ENABLED === 'true';
@@ -77,11 +78,11 @@ export function configuration() {
   const paymentsEnabled = Boolean(
     keyId &&
     process.env.RAZORPAY_KEY_SECRET &&
-    settlement === 'single_merchant' &&
+    (settlement === 'single_merchant' || (route && process.env.RAZORPAY_WEBHOOK_SECRET)) &&
     (!isLiveKey || liveAuthorized)
   );
 
   const paymentMode = paymentsEnabled ? (isLiveKey && liveAuthorized ? 'live' : 'test') : 'disabled';
-  return { production, origin, payments: paymentsEnabled, paymentMode };
+  return { production, origin, payments: paymentsEnabled, paymentMode, route };
 }
 

@@ -59,6 +59,8 @@ Open **http://localhost:3000**.
 
 The local demo confirms capture through Razorpay’s Payments API. To test asynchronous delivery, use a test deployment with a public HTTPS URL, set `RAZORPAY_WEBHOOK_SECRET` in that environment, and configure the matching secret and the `payment.captured` event for `/api/payments/webhook` in the Test Mode Dashboard.
 
+For shops that receive their own bank settlements, see the [Razorpay Route workflow](docs/shop-payments-and-settlements.md).
+
 ---
 
 ## Production Deployment (Render + Neon)
