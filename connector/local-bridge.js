@@ -4,7 +4,10 @@ import { createServer } from 'node:http';
 // read this PC's real printers and link this connector with one click: the device key goes straight
 // from the dashboard to the connector, so the owner never copies a key or a command.
 export const BRIDGE_PORT = Number(process.env.SMARTPRINT_BRIDGE_PORT) || 17631;
-export const DEFAULT_TRUSTED_ORIGINS = ['https://smartprint-ieks.onrender.com'];
+export const DEFAULT_TRUSTED_ORIGINS = [
+  'https://smartprint-2-0.onrender.com',
+  'https://smartprint-ieks.onrender.com'
+];
 
 const originOf = value => { try { return new URL(value).origin; } catch { return ''; } };
 
@@ -58,6 +61,11 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
       // A request without a trusted Origin (another website, or a plain script) gets nothing.
       if (!trusted) return send(403, { error: 'Origin not allowed.' });
       if (req.method === 'GET' && path === '/status') {
+        const [printers, drivers] = await Promise.all([
+          // ?printers=0 is the cheap "is the connector running" check the Printers page polls.
+          url.searchParams.get('printers') === '0' ? [] : connector.printers({ fresh: url.searchParams.has('fresh'), includeVirtual: url.searchParams.get('virtual') === '1' }),
+          url.searchParams.get('drivers') === '1' && connector.drivers ? connector.drivers() : undefined
+        ]);
         const s = connector.state();
         return send(200, {
           app: 'smartprint-connector',
@@ -79,9 +87,8 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
           // Every printer this PC prints for, and whether each one's device key is currently accepted.
           linkedPrinters: s.linkedPrinters ?? (s.printer ? [{ name: s.printer, authFailed: Boolean(s.needsRelink) }] : []),
           // Drivers already installed in Windows (for adding a network printer); only when asked for.
-          ...(url.searchParams.get('drivers') === '1' && connector.drivers ? { drivers: await connector.drivers() } : {}),
-          // ?printers=0 is the cheap "is the connector running" check the Printers page polls.
-          printers: url.searchParams.get('printers') === '0' ? [] : await connector.printers({ fresh: url.searchParams.has('fresh'), includeVirtual: url.searchParams.get('virtual') === '1' })
+          ...(drivers !== undefined ? { drivers } : {}),
+          printers
         });
       }
       if (req.method === 'POST' && path === '/pair') {

@@ -1,5 +1,6 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
+cd /d "%~dp0" || exit /b 1
 title SmartPrint Windows Print Connector
 echo ============================================================
 echo        SmartPrint Windows Shop Print Connector Launcher      

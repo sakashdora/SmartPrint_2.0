@@ -207,7 +207,7 @@ export async function setDefaultWindowsPrinter(printerName) {
   return true;
 }
 
-export async function getWindowsPrinters() {
+export async function getWindowsPrinters({ throwOnError = false } = {}) {
   if (process.platform !== 'win32') return [];
   // Get-Printer has no Default property, so the Windows default printer comes from Win32_Printer.
   // PowerShell can take several seconds to start on a busy shop PC, so allow a generous timeout.
@@ -222,15 +222,16 @@ export async function getWindowsPrinters() {
     '$offline = @{}; foreach ($c in @(Get-CimInstance -ClassName Win32_Printer)) { $offline[$c.Name] = [bool]$c.WorkOffline }',
     '$ports = @{}; foreach ($pt in @(Get-PrinterPort)) { $ports[$pt.Name] = [pscustomobject]@{ Monitor = $pt.PortMonitor; Host = $pt.PrinterHostAddress } }',
     '$nodes = $null; try { $nodes = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like "USBPRINT*" } | ForEach-Object { $_.InstanceId }) } catch { $nodes = $null }',
-    '$list = @(foreach ($p in @(Get-Printer)) { $usb = $null; if (($null -ne $nodes) -and ($p.PortName -match "^USB[0-9]+$")) { $usb = [bool](@($nodes | Where-Object { $_ -like ("*&" + $p.PortName) }).Count) }; $ptInfo = $ports[$p.PortName]; [pscustomobject]@{ Name = $p.Name; PrinterStatus = $p.PrinterStatus; PortName = $p.PortName; PortMonitor = $ptInfo.Monitor; PrinterHostAddress = $ptInfo.Host; DriverName = $p.DriverName; Default = ($p.Name -eq $def); Shared = [bool]$p.Shared; ShareName = $p.ShareName; Location = $p.Location; JobCount = [int]$p.JobCount; Type = [string]$p.Type; WorkOffline = [bool]$offline[$p.Name]; UsbPresent = $usb } })',
+    'try { $queues = @(Get-Printer -ErrorAction Stop) } catch { Write-Error -ErrorRecord $_ -ErrorAction Continue; exit 1 }',
+    '$list = @(foreach ($p in $queues) { $usb = $null; if (($null -ne $nodes) -and ($p.PortName -match "^USB[0-9]+$")) { $usb = [bool](@($nodes | Where-Object { $_ -like ("*&" + $p.PortName) }).Count) }; $ptInfo = $ports[$p.PortName]; [pscustomobject]@{ Name = $p.Name; PrinterStatus = $p.PrinterStatus; PortName = $p.PortName; PortMonitor = $ptInfo.Monitor; PrinterHostAddress = $ptInfo.Host; DriverName = $p.DriverName; Default = ($p.Name -eq $def); Shared = [bool]$p.Shared; ShareName = $p.ShareName; Location = $p.Location; JobCount = [int]$p.JobCount; Type = [string]$p.Type; WorkOffline = [bool]$offline[$p.Name]; UsbPresent = $usb } })',
     'ConvertTo-Json -Compress -InputObject $list'
   ].join('; ');
   try {
     const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 25000, windowsHide: true });
-    if (!stdout || !stdout.trim()) return [];
     const parsed = JSON.parse(stdout);
     return (Array.isArray(parsed) ? parsed : [parsed]).filter(p => p && p.Name);
-  } catch {
+  } catch (err) {
+    if (throwOnError) throw new Error('Windows could not read the printer queues. Check the Print Spooler service and try scanning again.', { cause: err });
     return [];
   }
 }
