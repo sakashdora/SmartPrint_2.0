@@ -1,11 +1,6 @@
 import { renderPrinterConnectPage } from './printer-connect.js';
 import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
-export async function paymentsPage({ api, workspace, escape, notify }) {
-  const saved = await api('/api/owner/payments');
-  workspace(`<div class="workhead"><div><h1>Your shop’s UPI payments</h1><p class="muted">Receive payments directly through your PhonePe, Google Pay, Paytm or bank UPI ID.</p></div></div><section class="panel"><p class="notice-inline">${saved ? 'UPI is configured for your shop. Customers can pay your account using their preferred UPI app.' : 'Add your shop’s UPI ID to enable QR payments at customer checkout.'}</p><form id="upi-settings"><label class="field">Shop UPI ID<input name="upi_id" placeholder="yourname@bank" autocapitalize="none" spellcheck="false" value="${escape(saved?.upi_id || '')}" required maxlength="264"></label><label class="field">Account holder’s name<input name="payee" value="${escape(saved?.payee || '')}" required maxlength="100"></label><p class="muted">Copy the UPI ID linked to your shop’s receiving account from your payment app. Enter the account name customers should check before paying. Never enter a UPI PIN, OTP or password here.</p><button class="primary">Save UPI details</button></form><p class="muted">SmartPrint generates an order-specific QR with your UPI ID and the exact amount. No payment gateway account is required. Check the credit in your own bank or UPI app before confirming payment. A customer’s reference or screenshot is not payment verification.</p></section>`, 'payments');
-  document.querySelector('#upi-settings').onsubmit = async event => { event.preventDefault(); const button = event.submitter; button.disabled = true; try { await api('/api/owner/payments', { method: 'PUT', body: Object.fromEntries(new FormData(event.target)) }); notify('UPI details saved. Existing orders keep their original payment account.'); await paymentsPage({ api, workspace, escape, notify }); } catch (error) { notify(error.message); } finally { button.disabled = false; } };
-}
 export async function printersPage(ctx) {
   return renderPrinterConnectPage(ctx);
 }
@@ -252,7 +247,7 @@ export async function securityPage({ api, mount, escape, notify, onVerified, onS
   }
 }
 
-export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode }) {
+export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode, openCheckout }) {
   if (!receipt) {
     mount(`<main class="customer-order-shell" style="max-width: 580px; margin: 40px auto; padding: 24px;">
       <div style="text-align: center; margin-bottom: 24px;">
@@ -325,54 +320,19 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
   }[order.refund_status];
   let payment = '';
   if (order.method === 'upi' && order.status === 'awaiting_payment') {
-    const upi = await api(`/api/orders/${receipt.id}/upi`, { token: receipt.token });
-    const formattedAmount = (order.amount / 100).toFixed(2);
-    payment = `<section class="panel upi-card">
-      <h2>Pay ${money(order.amount)} directly to the shop</h2>
-      <p class="muted">Pay using the shop’s dynamic UPI QR or choose your payment app below. The exact amount and order reference are prefilled.</p>
-      
-      <p>Pay to <strong>${escape(upi.payee)}</strong><br><span class="muted">${escape(upi.upi_id)}</span></p>
-      <div class="upi-qr-wrap"><img class="payment-qr" src="${upi.image}" alt="UPI payment QR for ${escape(upi.payee)}"></div>
-      
-      <div class="upi-app-selection">
-        <strong>Open directly in your payment app:</strong>
-        <div class="upi-app-grid">
-          <a class="upi-app-btn phonepe" href="${escape(upi.apps?.phonepe || upi.uri)}" target="_blank" rel="noopener">
-            📱 PhonePe
-          </a>
-          <a class="upi-app-btn gpay" href="${escape(upi.apps?.gpay || upi.uri)}" target="_blank" rel="noopener">
-            🌐 Google Pay
-          </a>
-          <a class="upi-app-btn paytm" href="${escape(upi.apps?.paytm || upi.uri)}" target="_blank" rel="noopener">
-            💳 Paytm
-          </a>
-          <a class="upi-app-btn bhim" href="${escape(upi.apps?.bhim || upi.uri)}" target="_blank" rel="noopener">
-            🏦 BHIM / UPI
-          </a>
-        </div>
-      </div>
-
-      <div class="copy-actions-row">
-        <button class="secondary small copy-upi-btn" data-copy="${escape(upi.upi_id)}">📋 Copy UPI ID</button>
-        <button class="secondary small copy-amount-btn" data-copy="${escape(formattedAmount)}">📋 Copy ₹${formattedAmount}</button>
-      </div>
-
-      <p class="muted small" style="margin-top: 14px;">Once payment is credited, the shop confirms it and printing starts immediately.</p>
-      <form id="upi-reference">
-        <label class="field">After paying, enter the 12-digit UPI reference number:
-          <input name="reference" inputmode="numeric" maxlength="12" pattern="[0-9]{12}" value="${escape(upi.reference || '')}" placeholder="e.g. 328901234567" required>
-        </label>
-        <button class="primary wide">Share payment reference →</button>
-      </form>
+    payment = `<section class="panel spaced">
+      <h2>Direct UPI order</h2>
+      <p class="muted">Contact the shop about this order. If you already paid, ask the shop to verify the credit before paying again.</p>
     </section>`;
   } else if (order.method === 'online' && order.status === 'awaiting_payment') {
     payment = `<section class="panel online-pay-card">
       ${paymentMode === 'test' ? '<span class="online-pay-badge">Razorpay Test Mode</span>' : ''}
-      <h2>Pay ${money(order.amount)} Online</h2>
-      <p class="muted">${paymentMode === 'test' ? 'Use Razorpay’s test payment details. No real money is charged.' : 'Your document enters the print queue after Razorpay captures the payment.'}</p>
-      <button id="pay-online-btn" class="primary wide" style="margin-top: 12px; font-size: 1.05rem;">
-        💳 Pay ${money(order.amount)} Online Now →
-      </button>
+      <h2>Razorpay Checkout</h2>
+      ${order.payment_attempt_failed ? '<p class="notice-inline" role="status">A payment attempt did not go through. You can retry here. If money was debited, check this receipt before paying again.</p>' : ''}
+      ${paymentMode === 'disabled'
+        ? '<p class="muted">Online checkout is currently unavailable. If you already paid, check this receipt again or contact the shop.</p>'
+        : `<p class="muted">${paymentMode === 'test' ? 'Use Razorpay’s test payment details. No real money is charged.' : 'Your order moves to the print queue as soon as Razorpay confirms payment.'}</p>
+           <button id="pay-online-btn" type="button" class="primary wide">Pay ${money(order.amount)} with Razorpay</button>`}
       <p class="inline-error" id="online-pay-error" role="alert"></p>
     </section>`;
   }
@@ -445,18 +405,6 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
   document.querySelector('#refresh').onclick = refresh;
   watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh);
 
-  document.querySelector('.copy-upi-btn')?.addEventListener('click', e => {
-    navigator.clipboard.writeText(e.target.dataset.copy);
-    e.target.textContent = '✓ UPI ID Copied!';
-    setTimeout(() => e.target.textContent = '📋 Copy UPI ID', 2000);
-  });
-
-  document.querySelector('.copy-amount-btn')?.addEventListener('click', e => {
-    navigator.clipboard.writeText(e.target.dataset.copy);
-    e.target.textContent = '✓ Amount Copied!';
-    setTimeout(() => e.target.textContent = `📋 Copy ₹${e.target.dataset.copy}`, 2000);
-  });
-
   const payOnlineBtn = document.querySelector('#pay-online-btn');
   if (payOnlineBtn) {
     const errorEl = document.querySelector('#online-pay-error');
@@ -485,7 +433,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
       payOnlineBtn.onclick = () => verifyPayment(body);
     }
 
-    payOnlineBtn.onclick = async () => {
+    const startCheckout = async () => {
       payOnlineBtn.disabled = true;
       payOnlineBtn.textContent = 'Loading checkout…';
       errorEl.textContent = '';
@@ -522,27 +470,16 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
             }
           }
         });
-        rzp.open();
+        if (payOnlineBtn.isConnected) rzp.open();
       } catch (err) {
         errorEl.textContent = err.message || 'Could not initiate online payment.';
         payOnlineBtn.disabled = false;
         payOnlineBtn.textContent = payLabel;
       }
     };
+    payOnlineBtn.onclick = startCheckout;
+    if (openCheckout) void startCheckout();
   }
-
-  document.querySelector('#upi-reference')?.addEventListener('submit', async event => {
-    event.preventDefault();
-    event.submitter.disabled = true;
-    try {
-      const result = await api(`/api/orders/${receipt.id}/upi`, { method: 'POST', token: receipt.token, body: { reference: new FormData(event.target).get('reference') } });
-      notify(result.message);
-    } catch(error) {
-      notify(error.message);
-    } finally {
-      event.submitter.disabled = false;
-    }
-  });
 }
 export async function accountPage({ api, workspace, notify, admin, onSignedOut, escape }) {
   const esc = escape || (v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])));

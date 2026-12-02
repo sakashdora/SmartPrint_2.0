@@ -157,6 +157,7 @@ export async function createApp({ database, seed = true } = {}) {
   const requireRole = role => (req, res, next) => !req.user ? next(fail(401, 'Please sign in.')) : req.user.mfaRequired ? next(fail(403, 'Set up your authenticator before using this workspace.')) : req.user.role !== role ? next(fail(403, 'This action is not available for your account.')) : next();
   const audit = (tx, actor, action, target) => tx.query('INSERT INTO audit (id,actor,action,target,created) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), actor, action, target, now()]);
   const finance = shopFinance({ db, config, audit });
+  const requireAutomaticPrinter = config.production || config.paymentMode === 'live' || config.route;
   const ownerShop = async req => { if (req._shop) return req._shop; const [shop] = await db.query('SELECT * FROM shops WHERE owner_id=$1', [req.user.id]); if (!shop) throw fail(404, 'Shop not found.'); req._shop = shop; return shop; };
   const ownerOrder = async req => { const shop = await ownerShop(req); const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]); if (!order) throw fail(404, 'Order not found.'); return order; };
   const bearer = req => req.headers.authorization?.replace(/^Bearer /, '') ?? '';
@@ -179,6 +180,7 @@ export async function createApp({ database, seed = true } = {}) {
     if (order.method === 'online') {
       await finance.flushSignals(tx, reference);
       await finance.captureReady(tx, order.id);
+      await finance.syncLedger(tx, order.id);
     }
   };
   app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res) => {
@@ -197,11 +199,24 @@ export async function createApp({ database, seed = true } = {}) {
     await db.transaction(async tx => {
       const inserted = await tx.query('INSERT INTO payment_events (id,created) VALUES ($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id', [eventId, now()]);
       if (!inserted.length) return;
-      if (event.event !== 'payment.captured') return finance.acceptEvent(tx, event, eventId);
+      if (event.event === 'payment.failed') {
+        if (payment?.status !== 'failed' || typeof payment.id !== 'string' || !/^pay_[a-zA-Z0-9_]+$/.test(payment.id)) return;
+        const [order] = await tx.query("SELECT id,status FROM orders WHERE provider_order=$1 AND method='online' AND payment='pending'", [payment.order_id ?? '']);
+        if (order) await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$3,$4,$5,$6,$7)',
+          [randomUUID(), order.id, order.status, 'gateway', 'payment.attempt_failed', payment.id, now()]);
+        return;
+      }
+      if (!['payment.captured','order.paid'].includes(event.event)) return finance.acceptEvent(tx, event, eventId);
+      if (event.event === 'order.paid') {
+        const provider = event.payload?.order?.entity;
+        if (!payment || provider?.status !== 'paid' || provider.id !== payment.order_id ||
+            provider.amount !== payment.amount || provider.currency !== 'INR') return;
+      }
       const [order] = await tx.query('SELECT * FROM orders WHERE provider_order=$1', [payment?.order_id ?? '']);
       if (!order) return;
       if (payment.status !== 'captured' || payment.currency !== 'INR' || payment.amount !== order.amount || order.method !== 'online' ||
           typeof payment.id !== 'string' || !/^pay_[a-zA-Z0-9_]+$/.test(payment.id)) throw fail(409, 'Payment does not match order.');
+      await tx.query('UPDATE orders SET id=id WHERE id=$1', [order.id]);
       const [prior] = await tx.query("SELECT reference FROM transactions WHERE order_id=$1 AND method='online'", [order.id]);
       if (prior && prior.reference !== payment.id) {
         await audit(tx, 'gateway', 'payment.additional_capture_requires_review', order.id);
@@ -258,7 +273,7 @@ export async function createApp({ database, seed = true } = {}) {
     const ready = devices.filter(d => evaluateDevice(d).claimable);
     const printersReady = ready.length;
     // colorAvailable / duplexAvailable: some connected printer CAN do it. colorReady / duplexReady: one that can is ready NOW.
-    const onlinePayments = await finance.allowCheckout(shop.id);
+    const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && await finance.allowCheckout(shop.id);
     res.json({ ...shop, onlinePayments, colorAvailable: devices.some(d => Number(d.color) === 1), duplexAvailable: devices.some(d => Number(d.duplex) === 1), colorReady: ready.some(d => Number(d.color) === 1), duplexReady: ready.some(d => Number(d.duplex) === 1), printerCount: devices.length, printersReady });
   });
   class ConcurrencyQueue {
@@ -350,7 +365,7 @@ export async function createApp({ database, seed = true } = {}) {
     if (!doc) throw fail(404, 'File has expired.'); sendPdf(req, res, decrypt(doc, key));
   });
   app.post('/api/orders', async (req, res) => {
-    if (!['cash', 'upi', 'online'].includes(req.body.method)) throw fail(400, 'Choose a payment method.');
+    if (!['cash', 'online'].includes(req.body.method)) throw fail(400, 'Choose Razorpay online checkout or cash at the counter.');
     if (req.body.method === 'online' && !config.payments) throw fail(503, 'Online payments are not configured. Please pay at the counter.');
     const quoteId = req.body.quoteId;
     if (!quoteId) throw fail(400, 'Missing quote identifier. Prepare a preview first.');
@@ -364,7 +379,9 @@ export async function createApp({ database, seed = true } = {}) {
       const [pending] = await db.query('SELECT shop_id, options FROM quotes WHERE id=$1 AND token=$2 AND used=0 AND expires>$3', [quoteId, digest(bearer(req)), now()]);
       if (pending) {
         const availability = await shopPrinterAvailability(db, pending.shop_id, JSON.parse(pending.options));
-        if (!availability.available) throw fail(409, availability.reason + ' Choose cash or UPI at the counter, or try again shortly. You have not been charged.');
+        if (!availability.available || (requireAutomaticPrinter && availability.manual)) {
+          throw fail(409, (availability.reason ?? 'This shop needs a connected printer for online checkout.') + ' Choose cash at the counter, or try again shortly. You have not been charged.');
+        }
       }
     }
     const receipt = token(), id = randomUUID();
@@ -382,7 +399,7 @@ export async function createApp({ database, seed = true } = {}) {
         }
         throw fail(409, 'This quote has already been ordered.');
       }
-      if (req.body.method === 'online' && !await finance.allowCheckout(quote.shop_id, tx)) {
+      if (req.body.method === 'online' && !await finance.allowCheckout(quote.shop_id, tx, quote.amount)) {
         throw fail(409, 'Online checkout is unavailable for this shop. Choose a counter payment.');
       }
       if (req.body.method === 'online' && quote.amount < 100) throw fail(409, 'Online checkout requires at least ₹1. Choose a counter payment.');
@@ -392,12 +409,8 @@ export async function createApp({ database, seed = true } = {}) {
       opts.file_name = fileName;
       opts.priority = 0;
       await tx.query('INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [id, quote.shop_id, quote.document_id, digest(receipt), JSON.stringify(opts), quote.pages, quote.sides, quote.sheets, quote.amount, req.body.method, now()]);
+      if (req.user?.role === 'customer') await tx.query('INSERT INTO shop_checkout_buyers (order_id,user_id) VALUES ($1,$2)', [id, req.user.id]);
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), id, 'created', 'awaiting_payment', 'customer', 'order.created', req.body.method, now()]);
-      if (req.body.method === 'upi') {
-        const [payee] = await tx.query('SELECT * FROM shop_payments WHERE shop_id=$1', [quote.shop_id]);
-        if (!payee) throw fail(409, 'This shop has not set up UPI. Choose cash.');
-        await tx.query('INSERT INTO upi_receipts (order_id,upi_id,payee) VALUES ($1,$2,$3)', [id, payee.upi_id, payee.payee]);
-      }
       const orderPayload = { id, token: receipt };
       if (idempKey) {
         await saveIdempotentResult(tx, idempKey, bearer(req) || req.ip, 'order.create', id, 201, orderPayload);
@@ -417,50 +430,55 @@ export async function createApp({ database, seed = true } = {}) {
   app.get('/api/orders/:id', async (req, res) => {
     const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(bearer(req))]);
     if (!order) throw fail(404, 'Order not found. Use your private receipt.');
-    const activeOrders = await db.query("SELECT id, options, created FROM orders WHERE shop_id=$1 AND status IN ('queued','printing')", [order.shop_id]);
-    const currentPriority = JSON.parse(order.options).priority || 0;
-    const queueAhead = (activeOrders || []).filter(o => {
-      const p = JSON.parse(o.options).priority || 0;
-      return p > currentPriority || (p === currentPriority && o.created <= order.created);
-    }).length;
+    let queuePosition = 1;
+    if (order.status === 'queued') {
+      const activeOrders = await db.query("SELECT id, options, created FROM orders WHERE shop_id=$1 AND status IN ('queued','printing')", [order.shop_id]);
+      const currentPriority = JSON.parse(order.options).priority || 0;
+      queuePosition = Math.max(1, activeOrders.filter(o => {
+        const p = JSON.parse(o.options).priority || 0;
+        return p > currentPriority || (p === currentPriority && o.created <= order.created);
+      }).length);
+    }
     const status = order.method === 'online' ? await finance.receiptStatus(order.id) : {};
-    res.json({ ...publicOrder(order), ...status, queue_position: Math.max(1, queueAhead) });
+    res.json({ ...publicOrder(order), ...status, queue_position: queuePosition });
   });
   app.post('/api/orders/:id/payment', async (req, res) => {
-    let [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2 AND payment='pending' AND status='awaiting_payment'", [req.params.id, digest(bearer(req))]);
+    const [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2 AND payment='pending' AND status='awaiting_payment'", [req.params.id, digest(bearer(req))]);
     if (!order) throw fail(404, 'Payable order not found.');
     const keyId = process.env.RAZORPAY_KEY_ID, secret = process.env.RAZORPAY_KEY_SECRET;
     if (!config.payments || !keyId || !secret) throw fail(503, 'Online payments are unavailable.');
+    if (order.method !== 'online') throw fail(409, 'This order uses counter payment. To pay online, choose Razorpay on your next order.');
     const [document] = await db.query('SELECT id FROM documents WHERE id=$1 AND expires>$2', [order.document_id, now()]);
     if (!document) throw fail(409, 'The print file expired. Upload it again before paying.');
     // A Razorpay order that already exists may still be paid (the customer was already sent to checkout), so the printer
     // check only guards the creation of a NEW payment attempt. A paid order is never un-paid because a printer fails later.
     if (!order.provider_order) {
       const availability = await shopPrinterAvailability(db, order.shop_id, JSON.parse(order.options));
-      if (!availability.available) throw fail(409, availability.reason + ' Choose cash or UPI at the counter, or try again shortly. You have not been charged.');
+      if (!availability.available || (requireAutomaticPrinter && availability.manual)) {
+        throw fail(409, (availability.reason ?? 'This shop needs a connected printer for online checkout.') + ' You have not been charged.');
+      }
     }
     if (!order.provider_order) {
       // Ambiguous provider failures require reconciliation, not a blind retry.
       const marker = `creating:${randomUUID()}`;
-      if (config.route && order.method !== 'online') throw fail(409, 'Choose online checkout on a new order.');
       const transfers = await finance.claimCheckout(order, marker);
       const response = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: order.amount, currency: 'INR', receipt: order.id, ...(transfers ? { transfers } : {}) }), signal: AbortSignal.timeout(15000) });
       if (!response.ok) throw fail(503, 'Payment setup needs reconciliation. Contact the shop; do not pay twice.');
       const provider = await response.json();
       if (typeof provider.id !== 'string' || !/^order_[a-zA-Z0-9_]+$/.test(provider.id) ||
-          (transfers && (provider.amount !== order.amount || provider.currency !== 'INR' || provider.receipt !== order.id))) {
+          provider.amount !== order.amount || provider.currency !== 'INR' || provider.receipt !== order.id) {
         throw fail(503, 'Payment setup could not be verified.');
       }
-      await db.query('UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order=$3', [provider.id, order.id, marker]); order.provider_order = provider.id;
+      await db.transaction(async tx => {
+        const saved = await tx.query('UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order=$3 RETURNING id', [provider.id, order.id, marker]);
+        if (!saved.length) throw fail(409, 'Payment setup changed. Refresh the receipt before paying.');
+        await tx.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2', [new Date(Date.now() + 60_000).toISOString(), order.id]);
+      });
+      order.provider_order = provider.id;
     }
     if (order.provider_order.startsWith('creating:')) throw fail(409, 'Payment setup needs reconciliation. Contact the shop.');
     const [gatewayOrder] = await db.query('SELECT mode FROM order_gateway_finance WHERE order_id=$1', [order.id]);
     if (gatewayOrder && gatewayOrder.mode !== config.paymentMode) throw fail(409, 'This checkout was opened in a different Razorpay mode. Contact the shop.');
-    // Switch the method only now: if online payment is unavailable the order must stay payable at the counter.
-    if (order.method !== 'online') {
-      const [converted] = await db.query("UPDATE orders SET method='online' WHERE id=$1 AND payment='pending' AND status='awaiting_payment' RETURNING id", [order.id]);
-      if (!converted) throw fail(409, 'This order is no longer awaiting an online payment.');
-    }
     res.json({ key: keyId, order_id: order.provider_order, amount: order.amount, currency: 'INR' });
   });
   app.post('/api/orders/:id/payment/verify', async (req, res) => {
@@ -655,6 +673,7 @@ export async function createApp({ database, seed = true } = {}) {
       await tx.query('DELETE FROM documents WHERE id=$1', [order.document_id]);
       await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
       await audit(tx, req.user.id, 'print.confirmed.file_deleted', order.id);
+      if (order.method === 'online') await finance.syncLedger(tx, order.id);
     });
     createNotification(db, {
       shopId: order.shop_id,
@@ -790,7 +809,11 @@ export async function createApp({ database, seed = true } = {}) {
     await tx.query('DELETE FROM notifications WHERE created<=$1', [new Date(Date.now() - 90 * 86400000).toISOString()]);
   });
   const maintain = async () => { await cleanup(); await sweepLeases(db); await sweepAttempts(db); await sweepReservations(db).catch(error => console.warn('[Offline] reservation sweep failed:', error.message)); await sweepObjectStore(db).catch(error => console.warn('[Storage] sweep failed:', error.message)); await runMonitoring(db).catch(error => console.warn('[Monitoring] run failed:', error.message)); await runDeliveries(db).catch(error => console.warn('[Webhooks] delivery run failed:', error.message)); await db.query('DELETE FROM sessions WHERE expires<=$1', [now()]); await db.query('DELETE FROM rate_limits WHERE expires<=$1', [now()]); await db.query("INSERT INTO worker_status (id,last_success) VALUES ('cleanup',$1) ON CONFLICT(id) DO UPDATE SET last_success=$1", [now()]); };
-  const reconcileFinance = () => finance.reconcileDue().catch(() => console.warn('[Payments] Reconciliation will retry on the next cycle.'));
+  const reconcileFinance = async () => {
+    await finance.reconcileDue(collect).catch(() => console.warn('[Payments] Reconciliation will retry on the next cycle.'));
+    await finance.processPayouts().catch(() => console.warn('[Payouts] The next maintenance cycle will check for work.'));
+    await finance.reconcileSettlements().catch(() => console.warn('[Payments] Settlement reporting will retry on the next cycle.'));
+  };
   app.get('/maintenance', async (req, res) => { if (!process.env.CRON_SECRET || digest(req.headers.authorization || '') !== digest(`Bearer ${process.env.CRON_SECRET}`)) return res.sendStatus(401); await maintain(); res.json({ ok: true }); });
   app.get('/readyz', async (req, res) => { const [row] = await db.query("SELECT last_success FROM worker_status WHERE id='cleanup'"); const ready = row && Date.now() - Date.parse(row.last_success) < 180000; res.status(ready ? 200 : 503).json({ ready: Boolean(ready) }); });
   app.use((error, req, res, next) => {
@@ -809,6 +832,7 @@ export async function createApp({ database, seed = true } = {}) {
   } else {
     await maintain();
   }
+  reconcileFinance();
   return { app, db, cleanup, close: async () => { clearInterval(timer); await db.close(); } };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -10,6 +10,7 @@ const time = value => new Date(value).toLocaleString('en-IN', { day: 'numeric', 
 const statusLabels = { awaiting_payment: 'Awaiting payment', queued: 'Ready', awaiting_confirmation: 'Check output', needs_review: 'Needs review', payment_review: 'Payment review', bw: 'B&W', upi: 'UPI', cash: 'Cash', pending: 'Pending Approval', active: 'Approved & Active', suspended: 'Suspended' };
 const badge = value => `<span class="badge ${escape(value)}">${escape(statusLabels[value] || value.replaceAll('_', ' '))}</span>`;
 let health, me, receipt, transactionOffset = 0, queueFilter = 'all', shopFilter = 'all';
+let checkoutOrderId;
 try { receipt = JSON.parse(sessionStorage.getItem('receipt') || 'null'); } catch { sessionStorage.removeItem('receipt'); }
 let noticeTimer;
 function notify(message) { document.querySelector('#notice').textContent = message; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => document.querySelector('#notice').textContent = '', 6500); }
@@ -106,11 +107,18 @@ function mount(content, { workspacePage = false } = {}) {
 async function busy(button, action) { button.disabled = true; try { await action(); } catch (error) { notify(error.message); } finally { button.disabled = false; } }
 async function customer() {
   const { renderCustomer } = await import('./customer.js');
-  return renderCustomer({ api, mount, money, escape, health, notify, onOrder: result => { receipt = result; sessionStorage.setItem('receipt', JSON.stringify(result)); location.hash = 'track'; } });
+  return renderCustomer({ api, mount, money, escape, health, notify, onOrder: (result, method) => {
+    receipt = result;
+    checkoutOrderId = method === 'online' ? result.id : undefined;
+    sessionStorage.setItem('receipt', JSON.stringify(result));
+    location.hash = 'track';
+  } });
 }
 async function tracking() {
   const { trackingPage } = await import('./workspaces.js');
-  return trackingPage({ api, mount, money, escape, receipt, notify, refresh: route, paymentMode: health?.paymentMode });
+  const openCheckout = Boolean(receipt && checkoutOrderId === receipt.id);
+  checkoutOrderId = undefined;
+  return trackingPage({ api, mount, money, escape, receipt, notify, refresh: route, paymentMode: health?.paymentMode, openCheckout });
 }
 // Page scroll plus scrolled tables/lists and open <details>, matched by position in the re-rendered
 // markup (a refresh renders the same structure with fresher data).
@@ -145,7 +153,6 @@ function workspace(content, active, admin = false) {
     ['queue', 'Print queue', 'file'],
     ['transactions', 'Transactions', 'list'],
     ['shop-finance', 'Online payments', 'wallet'],
-    ['payments', 'UPI payments', 'wallet'],
     ['printers', 'Printers', 'printer'],
     ['settings', 'Prices & QR', 'tag'],
     ['account', 'Account', 'user']
@@ -240,7 +247,7 @@ function workspace(content, active, admin = false) {
       <a href="#settings" class="mobile-nav-item mobile-nav-qr-btn ${active === 'settings' ? 'is-active' : ''}" aria-label="Shop QR">
         <span class="qr-btn-circle">${icon('qr')}</span>
       </a>
-      <a href="#payments" class="mobile-nav-item ${active === 'payments' ? 'is-active' : ''}">
+      <a href="#shop-finance" class="mobile-nav-item ${active === 'shop-finance' ? 'is-active' : ''}">
         ${icon('wallet')}
         <span>Payments</span>
       </a>
@@ -415,10 +422,7 @@ async function owner(view) {
     return financePage({ api, workspace, money, time, escape, notify, busy, admin: false });
   }
   
-  if (view === 'payments') {
-    const { paymentsPage } = await import('./workspaces.js');
-    return paymentsPage({ api, workspace, escape, notify });
-  }
+  if (view === 'payments') { location.hash = 'shop-finance'; return; }
   if (view === 'printers') {
     const { printersPage } = await import('./workspaces.js');
     return printersPage({ api, workspace, escape, notify });

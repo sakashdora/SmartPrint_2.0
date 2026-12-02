@@ -200,6 +200,33 @@ export const migrations = [
         await tx.query(`SELECT 1 FROM ${table} LIMIT 1`);
       }
     }
+  },
+  {
+    id: '0024_shop_payout_requests',
+    description: 'Shop payout requests, reserved orders, and per-shop fee settings',
+    async up(tx) {
+      await tx.query('SELECT fee_bps FROM shop_route_accounts LIMIT 1');
+      await tx.query('SELECT id FROM shop_payout_requests LIMIT 1');
+      await tx.query('SELECT order_id FROM shop_payout_items LIMIT 1');
+    }
+  },
+  {
+    id: '0025_shop_finance_journal',
+    description: 'Immutable shop journal, fee snapshots, bank review and reconciliation evidence',
+    async up(tx, { postgres }) {
+      if (postgres) {
+        await tx.query("CREATE OR REPLACE FUNCTION smartprint.shop_finance_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shop finance records are immutable'; END; $$");
+      }
+      for (const table of ['shop_finance_postings', 'shop_fee_rules', 'shop_fee_snapshots', 'shop_bank_settlement_evidence', 'shop_refund_amounts']) {
+        if (postgres) {
+          await tx.query(`DROP TRIGGER IF EXISTS shop_finance_immutable ON smartprint.${table}`);
+          await tx.query(`CREATE TRIGGER shop_finance_immutable BEFORE UPDATE OR DELETE ON smartprint.${table} FOR EACH ROW EXECUTE FUNCTION smartprint.shop_finance_immutable()`);
+        } else {
+          await tx.query(`CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT, 'shop finance records are immutable'); END`);
+          await tx.query(`CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT, 'shop finance records are immutable'); END`);
+        }
+      }
+    }
   }
 ];
 

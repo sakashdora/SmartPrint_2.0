@@ -891,7 +891,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         if (order.target_device_id && order.target_device_id !== req.device.id) continue;
         // An incompatible job stays queued for a capable printer; it is never "only job, print anyway".
         if (!printerSupports(device, options)) { skipped.push({ id: order.id, options }); continue; }
-        const changed = await tx.query("UPDATE orders SET status='printing' WHERE id=$1 AND status='queued' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$2) RETURNING id", [order.id, now()]);
+        const changed = await tx.query("UPDATE orders SET status='printing' WHERE id=$1 AND status='queued' AND payment='paid' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$2) RETURNING id", [order.id, now()]);
         if (!changed.length) continue; // taken by another printer or expired; try the next compatible job
         await tx.query("DELETE FROM print_leases WHERE order_id=$1", [order.id]);
         await tx.query("INSERT INTO print_leases (order_id,device_id,token,expires,state) VALUES ($1,$2,$3,$4,'claimed')", [order.id, req.device.id, digest(leaseToken), new Date(Date.now() + 180000).toISOString()]);
@@ -909,7 +909,13 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     alertUnroutableJobs(db, req.device.shop_id, skipped).catch(() => {});
   });
   const ownLease = async req => { const [row] = await db.query('SELECT o.*,l.state AS lease_state FROM print_leases l JOIN orders o ON o.id=l.order_id WHERE l.order_id=$1 AND l.device_id=$2 AND l.token=$3 AND l.expires>$4', [req.params.id, req.device.id, digest(req.headers['x-lease-token'] || ''), now()]); if (!row) throw fail(404, 'Print lease expired or does not belong to this device.'); return row; };
-  app.get('/api/device/jobs/:id/document', async (req, res) => { const order = await ownLease(req); if (order.lease_state !== 'claimed') throw fail(409, 'Document already submitted.'); const [doc] = await db.query('SELECT * FROM documents WHERE id=$1 AND expires>$2', [order.document_id, now()]); if (!doc) throw fail(404, 'Document expired.'); sendPdf(req, res, decrypt(doc, key)); });
+  app.get('/api/device/jobs/:id/document', async (req, res) => {
+    const order = await ownLease(req);
+    if (order.lease_state !== 'claimed' || order.payment !== 'paid' || order.status !== 'printing') throw fail(409, 'This order is no longer available to print.');
+    const [doc] = await db.query('SELECT * FROM documents WHERE id=$1 AND expires>$2', [order.document_id, now()]);
+    if (!doc) throw fail(404, 'Document expired.');
+    sendPdf(req, res, decrypt(doc, key));
+  });
   app.post('/api/device/jobs/:id/events', async (req, res) => {
     const order = await ownLease(req), event = req.body.event;
     if (!['submitted', 'awaiting_confirmation', 'failed'].includes(event)) throw fail(400, 'Unknown print event.');

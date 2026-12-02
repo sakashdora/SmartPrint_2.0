@@ -36,7 +36,7 @@ npm test
 
 ## 3. Register the shop
 
-Register shop name, location, owner email and a strong password. Complete production MFA on sign-in. The admin approves the shop in Shop approvals. The owner sets B&W/colour rates and their own UPI ID/account holder name. UPI payments go to that account; the platform does not hold or distribute funds.
+Register the shop name, location, owner email and a strong password. Complete production MFA on sign-in. The admin approves the shop in Shop approvals. The owner sets B&W and colour prices. To accept online payments, follow the [company Razorpay Route setup](shop-payments-and-settlements.md).
 
 Create a printer in Printers and check only capabilities supported by its actual Windows driver. Copy the one-time device token privately. The shop QR is generated from `PUBLIC_BASE_URL`; scan it on a phone and verify the destination/shop name.
 
@@ -77,7 +77,7 @@ No PowerShell or batch files are required. Printers are auto-discovered through 
 
 Use synthetic PDF/image/Office documents. Scan the QR on a phone, generate the preview, check every page and place a cash order. The owner collects cash; the connector claims/prints the paid job. Confirm physical output only after checking the paper. Verify the receipt says complete and the live PDF is absent.
 
-Then test UPI: verify the recipient in the payment app, pay the exact amount, share its reference, and have the owner independently check the actual credit before confirming. No gateway key is required; confirmation is manual. Refunds are returned by the shop and then recorded in SmartPrint.
+Then test Razorpay Checkout on a separate Test Mode deployment. After a verified capture, check that the order enters the shop’s print queue and has one transaction and journal entry set. Test refund and settlement handling using the [shop payments runbook](shop-payments-and-settlements.md).
 
 Test two-up, card front/back, grayscale, colour, multiple copies and duplex against the actual printer. Test disconnect/jam/restart before unattended use. If submission is uncertain, inspect the Windows queue and paper; never automatically resend. Follow the launch checklist in document 06.
 

@@ -1,0 +1,194 @@
+const statuses = {
+  requested: 'Awaiting approval', on_hold: 'On hold', declined: 'Declined', cancelled: 'Cancelled', reversed: 'Reversed', processing: 'Releasing transfers',
+  bank_pending: 'Bank settlement pending', partly_settled: 'Partly settled', settled: 'Settled', review: 'Needs review'
+};
+const itemStatuses = {
+  reserved: 'Held', sending: 'Checking release', released: 'Released', review: 'Needs review', declined: 'Reservation lifted'
+};
+
+export async function payoutPanel({ api, admin, data, money, time, escape, reload, busy, notify, payoutPage, payoutShop, pending }) {
+  const base = `/api/${admin ? 'admin' : 'owner'}/payout-requests`;
+  const result = await api(`${base}?${new URLSearchParams({ page: payoutPage, shop: payoutShop, pending })}`);
+  const status = (label, kind) => `<span class="finance-status" data-kind="${kind}">${escape(label)}</span>`;
+  const moneySummary = (gross, fee, net) => `<dl class="finance-breakdown">
+    <div><dt>Gross</dt><dd>${money(gross)}</dd></div>
+    <div><dt>Platform fee</dt><dd>${money(fee)}</dd></div>
+    <div><dt>Net to shop</dt><dd>${money(net)}</dd></div>
+  </dl>`;
+
+  const batches = result.available ?? [];
+  const available = batches.reduce((total, batch) => total + batch.availableNet, 0);
+  const requests = new Map();
+  const balance = !admin ? `<section class="panel finance-balance" aria-label="Available payout">
+    <header class="finance-heading"><div><h2>Available to request</h2><strong class="finance-total">${money(available)}</strong></div></header>
+    <p class="muted">${batches.length ? 'Completed prints with verified held transfers are ready to request.' :
+      'A paid order becomes available after the shop confirms the print and Razorpay verifies its held transfer.'}</p>
+    ${batches.map((batch, index) => `<div class="finance-batch">
+      <div><strong>${batch.orderIds.length} ${batch.orderIds.length === 1 ? 'order' : 'orders'}</strong>
+      <div class="muted small">Linked account ending ${escape(batch.accountId.slice(-6))}${batch.availableCount > batch.orderIds.length ? ` · ${batch.availableCount} eligible` : ''}</div></div>
+      ${moneySummary(batch.gross, batch.fee, batch.net)}
+      <button class="primary" type="button" data-payout-request="${index}">Request payout</button>
+    </div>`).join('')}
+  </section>` : '';
+  const filters = admin ? `<form id="payout-filters" class="finance-filters">
+    <label class="field">Shop<select name="shop"><option value="">All shops</option>
+    ${data.shops.map(shop => `<option value="${escape(shop.id)}" ${shop.id === payoutShop ? 'selected' : ''}>${escape(shop.name)}</option>`).join('')}</select></label>
+    <label class="field">Show<select name="show"><option value="all" ${pending ? '' : 'selected'}>All requests</option>
+    <option value="pending" ${pending ? 'selected' : ''}>Awaiting approval</option></select></label>
+    <button type="submit" class="secondary">Apply filters</button>
+  </form>` : '';
+  const overview = admin && data.mode !== 'disabled' ? `<dl class="finance-breakdown finance-summary" aria-label="Payout counts">
+    ${[['Awaiting approval','requested'], ['On hold','held'], ['Approved and pending','processing'],
+      ['Settled','settled'], ['Needs review','review']].map(([label,key]) => `<div><dt>${label}</dt><dd>${result.counts[key] ?? 0}</dd></div>`).join('')}
+    </dl>` : '';
+  const rows = result.rows.map(payout => `<tr role="row">
+    <td><strong>${admin ? escape(payout.shop_name) : `#${escape(payout.id.slice(0, 8).toUpperCase())}`}</strong>
+      <span class="finance-subline">${escape(time(payout.created))} · ${payout.mode === 'live' ? 'Live' : 'Test'}</span></td>
+    <td class="finance-number" data-label="Gross">${money(payout.gross)}</td>
+    <td class="finance-number" data-label="Fee">${money(payout.fee)}</td>
+    <td class="finance-number" data-label="Net"><strong>${money(payout.net)}</strong></td>
+    <td>${status(statuses[payout.status], payout.status)}
+      <span class="finance-subline">${payout.settledCount} of ${payout.orderCount} settled</span></td>
+    <td><button class="secondary small" type="button" data-payout-detail="${escape(payout.id)}">${admin && payout.decision === 'requested' ? 'Review' : 'Details'}</button></td>
+  </tr>`).join('');
+
+  const html = `${balance}<section class="panel finance-panel">
+    <div class="finance-heading"><h2>${admin ? 'Payout requests' : 'Payout history'}</h2></div>
+    ${overview}
+    ${filters}
+    ${rows ? `<div class="table-wrap"><table class="finance-table finance-payout-table" role="table">
+      <thead><tr><th scope="col">${admin ? 'Shop' : 'Request'}</th><th scope="col" class="finance-number">Gross</th><th scope="col" class="finance-number">Fee</th>
+      <th scope="col" class="finance-number">Net</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead><tbody role="rowgroup">${rows}</tbody>
+    </table></div>` : '<p class="finance-empty muted">No payout requests match this view.</p>'}
+    ${result.hasMore || payoutPage > 1 ? `<nav class="finance-page" aria-label="Payout pages">
+      <button id="payout-prev" class="secondary" ${payoutPage === 1 ? 'disabled' : ''}>Previous</button>
+      <span>Page ${payoutPage}</span><button id="payout-next" class="secondary" ${result.hasMore ? '' : 'disabled'}>Next</button>
+    </nav>` : ''}
+  </section>
+  <dialog id="payout-dialog" class="panel finance-dialog" aria-labelledby="payout-dialog-title"></dialog>`;
+
+  function bind() {
+    const dialog = document.querySelector('#payout-dialog');
+    function present(title, content) {
+      dialog.innerHTML = `<div class="finance-heading"><h2 id="payout-dialog-title">${escape(title)}</h2>
+        <form method="dialog"><button class="secondary small" type="submit" aria-label="Close payout details">Close</button></form></div>
+        ${content}<p id="payout-dialog-error" class="inline-error" role="alert" hidden></p>`;
+      dialog.showModal();
+    }
+    const dialogAction = (button, action) => busy(button, async () => {
+      const error = dialog.querySelector('#payout-dialog-error');
+      error.hidden = true;
+      try { await action(); } catch (failure) {
+        if (!dialog.open) throw failure;
+        error.textContent = failure.message;
+        error.hidden = false;
+      }
+    });
+    const form = document.querySelector('#payout-filters');
+    if (form) form.onsubmit = event => {
+      event.preventDefault();
+      const values = new FormData(form);
+      busy(event.submitter, () => reload({ payoutShop: String(values.get('shop')), pending: values.get('show') === 'pending', payoutPage: 1 }));
+    };
+    for (const [id, step] of [['payout-prev', -1], ['payout-next', 1]]) {
+      const button = document.getElementById(id);
+      if (button) button.onclick = () => busy(button, () => reload({ payoutPage: payoutPage + step }));
+    }
+    for (const button of document.querySelectorAll('[data-payout-request]')) {
+      button.onclick = () => {
+        const index = Number(button.dataset.payoutRequest), batch = batches[index];
+        const requestId = requests.get(index) ?? crypto.randomUUID();
+        requests.set(index, requestId);
+        present('Request payout', `<p class="muted">${batch.orderIds.length} completed ${batch.orderIds.length === 1 ? 'order' : 'orders'} will be submitted for review.</p>
+          ${moneySummary(batch.gross, batch.fee, batch.net)}
+          <button class="primary" id="payout-confirm-request">Submit request</button>`);
+        const submit = document.querySelector('#payout-confirm-request');
+        submit.onclick = () => dialogAction(submit, async () => {
+          await api(base, { method: 'POST', body: {
+            requestId, accountId: batch.accountId, orderIds: batch.orderIds, expectedGross: batch.gross,
+            expectedFee: batch.fee, expectedNet: batch.net
+          } });
+          dialog.close();
+          notify('Payout request sent for admin approval.');
+          await reload({ payoutPage: 1 });
+        });
+      };
+    }
+    for (const button of document.querySelectorAll('[data-payout-detail]')) {
+      button.onclick = () => busy(button, async () => {
+        const path = `${base}/${encodeURIComponent(button.dataset.payoutDetail)}`;
+        const payout = await api(path);
+        const canProcess = payout.mode === data.mode;
+        const controls = admin && payout.decision === 'requested'
+          ? `<div class="finance-actions">${canProcess && !payout.hold_reason ? '<button class="primary" type="button" id="payout-approve">Approve release</button>' : ''}
+            ${payout.hold_reason ? '<button type="button" id="payout-resume" class="secondary">Resume review</button>' : '<button type="button" id="payout-hold" class="secondary">Put on hold</button>'}
+            <button type="button" id="payout-decline" class="secondary">Decline</button></div>`
+          : admin && canProcess && payout.orders.some(order => order.state === 'review')
+          ? '<button class="secondary" id="payout-retry">Reconcile and retry releases</button>'
+          : !admin && payout.decision === 'requested' ? '<button class="secondary" id="payout-cancel">Cancel request</button>' : '';
+        present(admin ? payout.shop_name : `Payout #${payout.id.slice(0, 8).toUpperCase()}`, `
+          <p class="muted">${escape(time(payout.created))} · ${payout.mode === 'live' ? 'Live Mode' : 'Test Mode'} · Account ending ${escape(payout.account_id.slice(-6))}</p>
+          ${status(statuses[payout.status], payout.status)}
+          ${moneySummary(payout.gross, payout.fee, payout.net)}
+          ${payout.decision_reason ? `<p class="muted">${escape(payout.decision_reason)}</p>` : ''}
+          ${payout.hold_reason ? `<p class="muted">${escape(payout.hold_reason)}</p>` : ''}
+          <div class="table-wrap"><table class="finance-table"><thead><tr><th>Order</th><th class="finance-number">Net</th><th>Settlement</th></tr></thead>
+          <tbody>${payout.orders.map(order => `<tr><td>#${escape(order.order_id.slice(0, 8).toUpperCase())}</td>
+            <td class="finance-number">${money(order.net)}</td>
+            <td>${escape(order.settlement_id && order.settlement_state === 'settled' && order.state === 'released' ? 'Settled' : itemStatuses[order.state])}
+              ${order.settlement_id ? `<span class="finance-subline">${escape(order.settlement_id)}</span>` : ''}
+              ${order.error_message || order.review_reason ? `<span class="finance-subline">${escape(order.error_message || order.review_reason)}</span>` : ''}
+            </td></tr>`).join('')}</tbody></table></div>
+          ${controls}`);
+        const decide = async (decision, reason) => {
+          await api(`${path}/decision`, { method: 'POST', body: { decision, reason, confirmed: true, expectedNet: payout.net } });
+          dialog.close();
+          const messages = {
+            approve: 'Payout approved. Razorpay releases will be checked in the background.',
+            decline: 'Payout declined. Eligible orders are available again.',
+            hold: 'Payout put on hold.', resume: 'Payout review resumed.'
+          };
+          notify(messages[decision]);
+          await reload();
+        };
+        const approve = document.querySelector('#payout-approve');
+        if (approve) approve.onclick = () => dialogAction(approve, () => decide('approve'));
+        const hold = document.querySelector('#payout-hold');
+        if (hold) hold.onclick = () => {
+          const reason = prompt('Why are you placing this payout on hold?');
+          if (reason?.trim()) dialogAction(hold, () => decide('hold', reason));
+        };
+        const resume = document.querySelector('#payout-resume');
+        if (resume) resume.onclick = () => dialogAction(resume, () => decide('resume'));
+        const decline = document.querySelector('#payout-decline');
+        if (decline) decline.onclick = () => {
+          decline.parentElement.innerHTML = `<form id="payout-decline-form">
+            <label class="field">Reason shown to shop<input name="reason" required minlength="5" maxlength="300"></label>
+            <button class="danger" type="submit">Decline request</button>
+          </form>`;
+          const declineForm = document.querySelector('#payout-decline-form');
+          declineForm.onsubmit = event => {
+            event.preventDefault();
+            dialogAction(event.submitter, () => decide('decline', new FormData(declineForm).get('reason')));
+          };
+          declineForm.elements.reason.focus();
+        };
+        const retry = document.querySelector('#payout-retry');
+        if (retry) retry.onclick = () => dialogAction(retry, async () => {
+          await api(`${path}/retry`, { method: 'POST' });
+          dialog.close();
+          notify('Queued a provider check before retrying the release.');
+          await reload();
+        });
+        const cancel = document.querySelector('#payout-cancel');
+        if (cancel) cancel.onclick = () => dialogAction(cancel, async () => {
+          if (!confirm('Cancel this payout request and release its eligible orders?')) return;
+          await api(`${path}/cancel`, { method: 'POST', body: { confirmed: true } });
+          dialog.close();
+          await reload();
+        });
+      });
+    }
+  }
+  return { html, bind };
+}

@@ -68,17 +68,20 @@ export function configuration() {
   const settlement = process.env.PAYMENT_SETTLEMENT_MODE || 'single_merchant';
   const route = settlement === 'razorpay_route';
   const keyId = process.env.RAZORPAY_KEY_ID || '';
-  const isLiveKey = keyId.startsWith('rzp_live');
+  const keyMode = /^rzp_(live|test)_[a-zA-Z0-9_]+$/.exec(keyId)?.[1];
+  const isLiveKey = keyMode === 'live';
   const liveAuthorized = process.env.RAZORPAY_LIVE_ENABLED === 'true';
+  const hasWebhook = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET);
 
   if (isLiveKey && !liveAuthorized) {
     console.warn('[Payments Security] Razorpay live key detected but RAZORPAY_LIVE_ENABLED is not true. Live payments remain disabled.');
   }
 
   const paymentsEnabled = Boolean(
-    keyId &&
+    keyMode &&
     process.env.RAZORPAY_KEY_SECRET &&
-    (settlement === 'single_merchant' || (route && process.env.RAZORPAY_WEBHOOK_SECRET)) &&
+    (settlement === 'single_merchant' || route) &&
+    (!(production || isLiveKey || route) || hasWebhook) &&
     (!isLiveKey || liveAuthorized)
   );
 

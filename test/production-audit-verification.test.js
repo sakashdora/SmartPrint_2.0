@@ -116,13 +116,16 @@ test('Production Audit: Fast pricing, WhatsApp prevention, Online payment HMAC, 
     token: quoteRes.data.token,
     body: {
       quoteId: quoteRes.data.id,
-      method: 'upi',
+      method: 'cash',
       fileName: 'lecture_notes.pdf'
     }
   });
   assert.equal(orderRes.status, 201);
   const orderId = orderRes.data.id;
   const orderToken = orderRes.data.token;
+  // Keep this check for receipts issued before direct UPI was removed from checkout.
+  await db.query("UPDATE orders SET method='upi' WHERE id=$1", [orderId]);
+  await db.query("INSERT INTO upi_receipts (order_id,upi_id,payee) VALUES ($1,'shopowner@upi','SmartPrint Store')", [orderId]);
 
   const upiDetails = await call(`/api/orders/${orderId}/upi`, { token: orderToken });
   assert.equal(upiDetails.status, 200);

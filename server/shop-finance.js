@@ -1,3 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { shopPayouts } from './shop-payouts.js';
+import { shopLedger } from './shop-ledger.js';
+import { shopFinancePolicy } from './shop-finance-policy.js';
+import { shopFinanceReports } from './shop-finance-reports.js';
+import { shopSettlementRecon } from './shop-settlement-recon.js';
+
 const now = () => new Date().toISOString();
 const later = minutes => new Date(Date.now() + minutes * 60_000).toISOString();
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -9,6 +16,11 @@ const disputeEvents = new Set(['created', 'under_review', 'action_required', 'wo
 
 // This factory is for walk-in shop orders. Institution wallet payments have their own credentials and ledger.
 export function shopFinance({ db, config, audit }) {
+  const ledger = shopLedger({ db });
+  const policy = shopFinancePolicy({ db, config, audit });
+  const settlementRecon = shopSettlementRecon({ db, config, gateway });
+  const reports = shopFinanceReports({ db, config, audit, ledger, gateway, requireGateway, settlementRecon });
+  const payouts = shopPayouts({ db, config, audit, release, syncLedger: ledger.sync });
   function requireGateway() {
     if (!config.payments || !process.env.RAZORPAY_WEBHOOK_SECRET) throw fail(503, 'Configure Razorpay and its dedicated webhook secret first.');
   }
@@ -30,24 +42,40 @@ export function shopFinance({ db, config, audit }) {
 
   async function linkedAccount(shopId, q = db) {
     if (config.paymentMode === 'disabled') return null;
-    const [account] = await q.query('SELECT account_id, product_id, enabled, verified_at FROM shop_route_accounts WHERE shop_id=$1 AND mode=$2', [shopId, config.paymentMode]);
+    const [account] = await q.query('SELECT account_id, product_id, enabled, fee_bps, verified_at FROM shop_route_accounts WHERE shop_id=$1 AND mode=$2', [shopId, config.paymentMode]);
     return account ?? null;
   }
 
-  async function allowCheckout(shopId, q = db) {
-    return config.payments && (!config.route || Boolean((await linkedAccount(shopId, q))?.enabled));
+  async function allowCheckout(shopId, q = db, amount) {
+    if (!config.payments) return false;
+    if (config.paymentMode === 'live' && !config.route) return false;
+    if (!config.route) return true;
+    const account = await linkedAccount(shopId, q);
+    if (account?.enabled && amount !== undefined && (await policy.fee(q, shopId, amount, account.fee_bps)).net < 100) {
+      throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
+    }
+    return Boolean(account?.enabled);
   }
 
   async function claimCheckout(order, marker) {
+    if (config.paymentMode === 'live' && !config.route) throw fail(409, 'Company Razorpay Route must be enabled for new live checkouts.');
     return db.transaction(async tx => {
+      if (config.route) await tx.query('UPDATE shops SET id=id WHERE id=$1', [order.shop_id]);
       const [claimed] = await tx.query("UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order IS NULL AND payment='pending' AND status='awaiting_payment' RETURNING id", [marker, order.id]);
       if (!claimed) throw fail(409, 'Payment setup is in progress. Refresh shortly.');
       const account = config.route ? await linkedAccount(order.shop_id, tx) : null;
       if (config.route && !account?.enabled) throw fail(409, 'Online checkout is unavailable for this shop. Choose a counter payment.');
+      const snapshot = account ? await policy.fee(tx, order.shop_id, order.amount, account.fee_bps) : null;
+      const net = snapshot?.net ?? null;
+      if (account && net < 100) throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
       await tx.query('INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount) VALUES ($1,$2,$3,$4)', [
-        order.id, config.paymentMode, account?.account_id ?? null, account ? order.amount : null
+        order.id, config.paymentMode, account?.account_id ?? null, net
       ]);
-      return account ? [{ account: account.account_id, amount: order.amount, currency: 'INR', on_hold: true }] : null;
+      if (snapshot) {
+        await tx.query('INSERT INTO shop_fee_snapshots (order_id,rule_id,gross,fee,net,created) VALUES ($1,$2,$3,$4,$5,$6)',
+          [order.id, snapshot.ruleId, snapshot.gross, snapshot.fee, snapshot.net, now()]);
+      }
+      return account ? [{ account: account.account_id, amount: net, currency: 'INR', on_hold: true }] : null;
     });
   }
 
@@ -58,13 +86,16 @@ export function shopFinance({ db, config, audit }) {
   const entries = `SELECT o.id AS order_id,o.shop_id,s.name AS shop_name,o.amount,o.status AS order_status,o.payment,
     o.created,o.provider_order,t.reference AS payment_id,f.mode,f.route_account_id,f.transfer_id,f.transfer_amount,
     f.transfer_state,f.settlement_state,f.settlement_id,f.reversed_amount,f.review_reason,f.release_requested_at,f.checked_at,
+    (SELECT payout_id FROM shop_payout_items WHERE order_id=o.id AND state<>'declined') AS payout_id,
     r.state AS refund_state,r.reason AS refund_reason,r.provider_refund_id,COALESCE(rr.amount,0) AS refunded_amount,
+    ra.receipt AS refund_receipt,COALESCE(ra.amount,o.amount) AS refund_amount,COALESCE(ra.prior_amount,0) AS refund_prior_amount,
     CASE WHEN EXISTS (SELECT id FROM order_gateway_refunds gr WHERE gr.order_id=o.id AND gr.state='pending') THEN 1 ELSE 0 END AS refund_pending,
     CASE WHEN EXISTS (SELECT id FROM order_gateway_disputes d WHERE d.order_id=o.id AND d.state<>'won') THEN 1 ELSE 0 END AS disputed
     FROM orders o JOIN shops s ON s.id=o.shop_id
     LEFT JOIN transactions t ON t.order_id=o.id AND t.method='online'
     LEFT JOIN order_gateway_finance f ON f.order_id=o.id
     LEFT JOIN order_refund_requests r ON r.order_id=o.id
+    LEFT JOIN shop_refund_amounts ra ON ra.order_id=o.id
     LEFT JOIN refunds rr ON rr.order_id=o.id`;
 
   async function findOrder(q, id) {
@@ -120,7 +151,8 @@ export function shopFinance({ db, config, audit }) {
     const transferState = transferStates.has(state) ? state : 'pending';
     const onHold = transfer.on_hold === true || transfer.on_hold === 1;
     const settlement = transfer.settlement_status === 'settled' ? 'settled' :
-      onHold || transfer.settlement_status === 'on_hold' ? 'on_hold' : transfer.settlement_status === 'pending' ? 'pending' : null;
+      onHold ? 'on_hold' : (transfer.on_hold === false || transfer.on_hold === 0) && transferState === 'processed' ? 'pending' :
+      ['on_hold','pending'].includes(transfer.settlement_status) ? transfer.settlement_status : null;
     const settlementId = providerId(transfer.recipient_settlement_id, 'setl') ? transfer.recipient_settlement_id : null;
     const reversed = Number.isSafeInteger(transfer.amount_reversed) ? transfer.amount_reversed : 0;
     let review = null;
@@ -128,12 +160,16 @@ export function shopFinance({ db, config, audit }) {
     if (order.refunded_amount === order.amount && reversed < order.transfer_amount) {
       review = 'The customer refund is confirmed. Check the remaining shop transfer reversal.';
     }
-    await db.query(`UPDATE order_gateway_finance SET transfer_id=$2,transfer_state=$3,
+    await db.transaction(async tx => {
+      await tx.query('UPDATE orders SET id=id WHERE id=$1', [order.order_id]);
+      const changed = await tx.query(`UPDATE order_gateway_finance SET transfer_id=$2,transfer_state=$3,
       settlement_state=$4,settlement_id=COALESCE($5,settlement_id),reversed_amount=$6,checked_at=$7,next_check=$8,review_reason=$9
-      WHERE order_id=$1 AND (checked_at IS NULL OR checked_at<$7) AND (transfer_id IS NULL OR transfer_id=$2)`, [
-      order.order_id, transfer.id, transferState, settlement, settlementId, reversed, checked,
-      !review && (settlement === 'settled' || transferState === 'reversed') ? null : later(review ? 30 : 5), review
-    ]);
+      WHERE order_id=$1 AND (checked_at IS NULL OR checked_at<$7) AND (transfer_id IS NULL OR transfer_id=$2) RETURNING order_id`, [
+        order.order_id, transfer.id, transferState, settlement, settlementId, reversed, checked,
+        !review && ((settlement === 'settled' && settlementId) || transferState === 'reversed') ? null : later(review ? 30 : 5), review
+      ]);
+      if (changed.length) await ledger.sync(tx, order.order_id);
+    });
   }
 
   async function fetchTransfer(order) {
@@ -145,9 +181,13 @@ export function shopFinance({ db, config, audit }) {
     const transfer = items.length === 1 && matchesTransfer(items[0], order) &&
       (!order.transfer_id || items[0].id === order.transfer_id) ? items[0] : null;
     if (!transfer) {
-      await db.query(`UPDATE order_gateway_finance SET next_check=$1,review_reason=$2
-        WHERE order_id=$3 AND (checked_at IS NULL OR checked_at<$4)`,
-      [later(5), items.length ? 'Razorpay transfers differ from the expected shop or amount.' : 'Razorpay has not reported the expected transfer yet.', order.order_id, checked]);
+      await db.transaction(async tx => {
+        await tx.query('UPDATE orders SET id=id WHERE id=$1', [order.order_id]);
+        await tx.query(`UPDATE order_gateway_finance SET next_check=$1,review_reason=$2
+          WHERE order_id=$3 AND (checked_at IS NULL OR checked_at<$4)`,
+        [later(5), items.length ? 'Razorpay transfers differ from the expected shop or amount.' : 'Razorpay has not reported the expected transfer yet.', order.order_id, checked]);
+        await ledger.sync(tx, order.order_id);
+      });
       return null;
     }
     await recordTransfer(order, transfer, checked);
@@ -165,8 +205,7 @@ export function shopFinance({ db, config, audit }) {
     if (previous?.state === 'processed' || (previous?.state === 'failed' && refund.status === 'pending')) return true;
     await tx.query(`INSERT INTO order_gateway_refunds (id,order_id,amount,state,updated) VALUES ($1,$2,$3,$4,$5)
       ON CONFLICT(id) DO UPDATE SET state=excluded.state,updated=excluded.updated`, [refund.id, order.order_id, refund.amount, refund.status, now()]);
-    // SmartPrint uses the order UUID as the immutable provider receipt and full amount for its refund request.
-    if (refund.amount === order.amount && refund.receipt === order.order_id) {
+    if (refund.amount === Number(order.refund_amount) && refund.receipt === (order.refund_receipt ?? order.order_id)) {
       await tx.query(`UPDATE order_refund_requests SET state=$1,provider_refund_id=$2,updated=$3
         WHERE order_id=$4 AND state IN ('submitting','pending','review','failed') AND (provider_refund_id IS NULL OR provider_refund_id=$2)`,
       [refund.status, refund.id, now(), order.order_id]);
@@ -179,13 +218,21 @@ export function shopFinance({ db, config, audit }) {
         ON CONFLICT(order_id) DO UPDATE SET amount=excluded.amount,reference=excluded.reference`,
       [order.order_id, order.shop_id, refunded, refund.id, now()]);
       await tx.query(`UPDATE orders SET payment=CASE WHEN amount=$2 THEN 'refunded' ELSE payment END,
-        status=CASE WHEN status IN ('awaiting_payment','queued') THEN 'payment_review' ELSE status END WHERE id=$1`, [order.order_id, refunded]);
+        status=CASE WHEN status='awaiting_payment' THEN 'payment_review' ELSE status END WHERE id=$1`, [order.order_id, refunded]);
+      await holdUnsubmittedPrint(tx, order.order_id);
       await audit(tx, 'gateway', 'payment.refund_processed', order.order_id);
     } else if (refund.status === 'pending') {
-      await tx.query("UPDATE orders SET status='payment_review' WHERE id=$1 AND status='queued'", [order.order_id]);
+      await holdUnsubmittedPrint(tx, order.order_id);
     }
     await captureReady(tx, order.order_id);
+    await ledger.sync(tx, order.order_id);
     return true;
+  }
+
+  async function holdUnsubmittedPrint(tx, orderId) {
+    const changed = await tx.query(`UPDATE orders SET status='payment_review' WHERE id=$1 AND
+      (status='queued' OR (status='printing' AND EXISTS (SELECT order_id FROM print_leases WHERE order_id=$1 AND state='claimed'))) RETURNING id`, [orderId]);
+    if (changed.length) await tx.query("DELETE FROM print_leases WHERE order_id=$1 AND state='claimed'", [orderId]);
   }
 
   async function findPaymentOrder(q, paymentId) {
@@ -241,8 +288,9 @@ export function shopFinance({ db, config, audit }) {
       await tx.query(`INSERT INTO order_gateway_disputes (id,order_id,state,provider_timestamp) VALUES ($1,$2,$3,$4)
         ON CONFLICT(id) DO UPDATE SET state=excluded.state,provider_timestamp=excluded.provider_timestamp`,
       [dispute.id, order.order_id, state, event.created_at]);
-      if (state !== 'won') await tx.query("UPDATE orders SET status='payment_review' WHERE id=$1 AND status='queued'", [order.order_id]);
+      if (state !== 'won') await holdUnsubmittedPrint(tx, order.order_id);
       await audit(tx, 'gateway', `payment.dispute_${state}`, order.order_id);
+      await ledger.sync(tx, order.order_id);
       return;
     }
     if (['transfer.processed', 'transfer.failed', 'transfer.reversed'].includes(event.event)) {
@@ -310,9 +358,13 @@ export function shopFinance({ db, config, audit }) {
     return refresh(id);
   }
 
-  async function release(id, actor) {
+  async function release(id, actor, payoutId) {
     const initial = await findOrder(db, id);
     requireOrderMode(initial);
+    await payouts.assertApproved(db, id, payoutId);
+    const account = await linkedAccount(initial.shop_id);
+    if (!account?.enabled || account.account_id !== initial.route_account_id) throw fail(409, 'Verify the original bank destination before releasing this transfer.');
+    await verifyRouteProduct(account.account_id, account.product_id);
     const payment = await fetchPayment(initial);
     if (payment.status !== 'captured' || payment.amount_refunded !== 0) throw fail(409, 'This payment is no longer available in full for settlement.');
     if (!initial.route_account_id) throw fail(409, 'Only a Razorpay Route transfer can be released here.');
@@ -320,11 +372,12 @@ export function shopFinance({ db, config, audit }) {
     if (refunds.some(refund => refund.status !== 'failed')) throw fail(409, 'Razorpay reports a refund. This transfer requires review.');
     const transfer = await fetchTransfer(initial);
     if (!transfer || (transfer.transfer_status ?? transfer.status) !== 'processed' || transfer.amount_reversed !== 0 ||
-        (transfer.on_hold !== true && transfer.on_hold !== 1 && transfer.settlement_status !== 'pending' && transfer.settlement_status !== 'settled')) {
+        (![true, false, 0, 1].includes(transfer.on_hold) && transfer.settlement_status !== 'settled')) {
       throw fail(409, 'Wait for the verified shop transfer before releasing settlement.');
     }
     await db.transaction(async tx => {
       await tx.query('UPDATE orders SET id=id WHERE id=$1', [id]);
+      await payouts.assertApproved(tx, id, payoutId);
       const order = await findOrder(tx, id);
       if (order.order_status !== 'completed' || order.payment !== 'paid' || order.disputed || order.refunded_amount || order.refund_pending ||
           (order.refund_state && order.refund_state !== 'rejected')) throw fail(409, 'Settlement release requires a completed print with no refund or dispute.');
@@ -353,7 +406,10 @@ export function shopFinance({ db, config, audit }) {
           order.refunded_amount || order.refund_pending || order.disputed) throw fail(409, 'Only a paid, stopped order without a refund or dispute is eligible for a full refund here.');
       const inserted = await tx.query(`INSERT INTO order_refund_requests (order_id,requested_by,state,reason,created,updated)
         VALUES ($1,$2,'requested',$3,$4,$4) ON CONFLICT(order_id) DO NOTHING RETURNING order_id`, [orderId, actor, reason, now()]);
-      if (inserted.length) await audit(tx, actor, 'payment.refund_requested', orderId);
+      if (inserted.length) {
+        await audit(tx, actor, 'payment.refund_requested', orderId);
+        await ledger.sync(tx, orderId);
+      }
     });
   }
 
@@ -361,29 +417,34 @@ export function shopFinance({ db, config, audit }) {
     const order = await findOrder(db, id);
     requireOrderMode(order);
     if (['pending', 'processed'].includes(order.refund_state)) return refresh(id);
-    if (!['requested', 'submitting', 'review'].includes(order.refund_state)) throw fail(409, 'No refundable request is awaiting approval.');
+    if (!['requested', 'submitting', 'review'].includes(order.refund_state)) throw fail(409, 'No refund request is awaiting approval.');
+    const receipt = order.refund_receipt ?? id;
+    const amount = Number(order.refund_amount);
+    const priorAmount = Number(order.refund_prior_amount);
     const payment = await fetchPayment(order);
     const existing = await syncRefunds(order);
-    if (existing.some(refund => refund.status !== 'failed')) {
-      const current = await findOrder(db, id);
-      if (['pending', 'processed'].includes(current.refund_state)) return current;
-      throw fail(409, 'Razorpay already shows a refund for this payment. Review it before proceeding.');
+    const reconciled = await findOrder(db, id);
+    if (['pending', 'processed'].includes(reconciled.refund_state)) return reconciled;
+    const providerRefunded = existing.filter(refund => refund.status === 'processed').reduce((sum, refund) => sum + refund.amount, 0);
+    if (payment.status !== 'captured' || payment.amount_refunded !== priorAmount || providerRefunded !== priorAmount ||
+        existing.some(refund => refund.status === 'pending') || amount + priorAmount > order.amount) {
+      throw fail(409, 'Razorpay shows a different refundable balance. Review it before proceeding.');
     }
-    if (payment.status !== 'captured' || payment.amount_refunded !== 0) throw fail(409, 'The original payment is no longer available in full.');
     await db.transaction(async tx => {
       await tx.query('UPDATE orders SET id=id WHERE id=$1', [id]);
       const current = await findOrder(tx, id);
-      if (current.payment !== 'paid' || !refundable.has(current.order_status) || current.disputed || current.refunded_amount || current.refund_pending ||
-          !['requested', 'submitting', 'review'].includes(current.refund_state)) throw fail(409, 'This order is no longer eligible for a full refund.');
+      const eligibleStatus = refundable.has(current.order_status) || (current.refund_receipt && current.order_status === 'completed');
+      if (current.payment !== 'paid' || !eligibleStatus || current.disputed || current.refunded_amount !== priorAmount || current.refund_pending ||
+          !['requested', 'submitting', 'review'].includes(current.refund_state)) throw fail(409, 'This order is no longer eligible for this refund.');
       await tx.query("UPDATE order_refund_requests SET state='submitting',updated=$1 WHERE order_id=$2", [now(), id]);
       if (current.refund_state === 'requested') await audit(tx, actor, 'payment.refund_approved', id);
     });
     try {
       const refund = await gateway(`/v1/payments/${order.payment_id}/refund`, {
-        method: 'POST', headers: { 'X-Refund-Idempotency': id },
-        body: { amount: order.amount, receipt: id, ...(order.route_account_id ? { reverse_all: true } : {}) }
+        method: 'POST', headers: { 'X-Refund-Idempotency': receipt },
+        body: { amount, receipt, ...(order.route_account_id ? { reverse_all: true } : {}) }
       });
-      if (refund.receipt !== id || refund.amount !== order.amount || !await db.transaction(tx => recordRefund(tx, refund, order))) {
+      if (refund.receipt !== receipt || refund.amount !== amount || !await db.transaction(tx => recordRefund(tx, refund, order))) {
         throw fail(502, 'Razorpay returned an unexpected refund record. Reconcile before retrying.');
       }
     } catch (error) {
@@ -393,21 +454,65 @@ export function shopFinance({ db, config, audit }) {
     return findOrder(db, id);
   }
 
+  async function prepareAdminRefund(id, { amount, reason }, actor) {
+    reason = String(reason ?? '').trim();
+    if (!Number.isSafeInteger(amount) || amount <= 0 || reason.length < 5 || reason.length > 300) {
+      throw fail(400, 'Enter a refund amount in paise and a reason between 5 and 300 characters.');
+    }
+    const initial = await findOrder(db, id);
+    requireOrderMode(initial);
+    await refresh(id);
+    return db.transaction(async tx => {
+      await tx.query('UPDATE orders SET id=id WHERE id=$1', [id]);
+      const order = await findOrder(tx, id);
+      if (order.payment !== 'paid' || (!refundable.has(order.order_status) && order.order_status !== 'completed') ||
+          order.refund_state || order.refund_pending || order.disputed || amount > order.amount - order.refunded_amount) {
+        throw fail(409, 'This order has an active exception or insufficient refundable funds.');
+      }
+      await tx.query('INSERT INTO shop_refund_amounts (order_id,receipt,amount,prior_amount,created) VALUES ($1,$2,$3,$4,$5)',
+        [id, randomUUID(), amount, order.refunded_amount, now()]);
+      await tx.query(`INSERT INTO order_refund_requests (order_id,requested_by,state,reason,created,updated)
+        VALUES ($1,$2,'requested',$3,$4,$4)`, [id, actor, reason, now()]);
+      await audit(tx, actor, 'payment.refund_requested_by_admin', id);
+      await ledger.sync(tx, id);
+      return findOrder(tx, id);
+    });
+  }
+
   let polling = false;
-  async function reconcileDue() {
-    if (polling || !config.payments || !process.env.RAZORPAY_WEBHOOK_SECRET) return;
+  async function reconcileDue(collect) {
+    if (polling) return;
     polling = true;
     try {
+      await ledger.backfill().catch(() => console.warn('[Payments] Journal backfill needs review and will retry.'));
+      if (!config.payments || !process.env.RAZORPAY_WEBHOOK_SECRET) return;
       const signals = await db.query(`SELECT DISTINCT p.payment_id FROM order_gateway_signals p JOIN transactions t ON t.reference=p.payment_id
         WHERE t.method='online' LIMIT 16`);
       for (const signal of signals) await db.transaction(tx => flushSignals(tx, signal.payment_id));
       await db.query('DELETE FROM order_gateway_signals WHERE created<$1', [later(-10080)]);
-      const rows = await db.query('SELECT order_id FROM order_gateway_finance WHERE mode=$1 AND next_check<=$2 ORDER BY next_check LIMIT 6', [config.paymentMode, now()]);
+      const rows = await db.query(`SELECT f.order_id,f.route_account_id,o.payment,o.created
+        FROM order_gateway_finance f JOIN orders o ON o.id=f.order_id WHERE f.mode=$1 AND f.next_check<=$2
+        ORDER BY f.next_check LIMIT 6`, [config.paymentMode, now()]);
       await Promise.all(rows.map(async row => {
-        const claimed = await db.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2 AND next_check<=$3 RETURNING order_id', [later(5), row.order_id, now()]);
+        const nextCheck = later(row.payment === 'pending' && row.created <= later(-30) ? 30 : 5);
+        const claimed = await db.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2 AND next_check<=$3 RETURNING order_id', [nextCheck, row.order_id, now()]);
         if (!claimed.length) return;
-        try { await refresh(row.order_id); }
-        catch (error) { await db.query('UPDATE order_gateway_finance SET review_reason=$1 WHERE order_id=$2', [error.status ? error.message : 'Reconciliation needs another provider check.', row.order_id]); }
+        try {
+          if (row.payment === 'pending') {
+            if (row.created > later(-1440)) await reconcile(row.order_id, null, collect);
+            else await db.query('UPDATE order_gateway_finance SET next_check=NULL WHERE order_id=$1 AND next_check=$2', [row.order_id, nextCheck]);
+          } else {
+            await refresh(row.order_id);
+            if (!row.route_account_id) await db.query('UPDATE order_gateway_finance SET next_check=NULL WHERE order_id=$1 AND route_account_id IS NULL', [row.order_id]);
+          }
+        }
+        catch (error) {
+          await db.transaction(async tx => {
+            await tx.query('UPDATE orders SET id=id WHERE id=$1', [row.order_id]);
+            await tx.query('UPDATE order_gateway_finance SET review_reason=$1 WHERE order_id=$2', [error.status ? error.message : 'Reconciliation needs another provider check.', row.order_id]);
+            await ledger.sync(tx, row.order_id);
+          });
+        }
       }));
       const requests = await db.query(`SELECT r.order_id FROM order_refund_requests r
         LEFT JOIN order_gateway_finance f ON f.order_id=r.order_id
@@ -423,10 +528,15 @@ export function shopFinance({ db, config, audit }) {
   }
 
   function routes(app, { ownerShop, collect }) {
+    payouts.routes(app, { ownerShop });
+    policy.routes(app, { ownerShop });
+    reports.routes(app, { ownerShop });
     app.get('/api/owner/online-payments', async (req, res) => {
       const shop = await ownerShop(req);
       const account = await linkedAccount(shop.id);
-      res.json({ mode: config.paymentMode, route: config.route, connected: Boolean(account?.enabled), ...await statement(shop.id, req.query.q, false, req.query.page) });
+      const history = !req.query.section || req.query.section === 'transactions' ? await statement(shop.id, req.query.q, false, req.query.page) : {};
+      const balances = req.query.section === 'payouts' ? await ledger.summary(config.paymentMode, shop.id) : undefined;
+      res.json({ mode: config.paymentMode, route: config.route, connected: Boolean(account?.enabled), balances, ...history });
     });
     app.post('/api/owner/online-payments/:id/refund', async (req, res) => {
       const shop = await ownerShop(req);
@@ -434,9 +544,12 @@ export function shopFinance({ db, config, audit }) {
       res.json({ ok: true });
     });
     app.get('/api/admin/online-payments', async (req, res) => {
-      const shops = await db.query(`SELECT s.id,s.name,a.account_id,a.product_id,a.enabled,a.verified_at FROM shops s
-        LEFT JOIN shop_route_accounts a ON a.shop_id=s.id AND a.mode=$1 ORDER BY s.name`, [config.paymentMode]);
-      res.json({ mode: config.paymentMode, route: config.route, shops, ...await statement(null, req.query.q, req.query.attention === 'true', req.query.page) });
+      const shops = await db.query(`SELECT s.id,s.name,s.status,a.account_id,a.product_id,a.enabled,a.verified_at,a.fee_bps,b.id AS bank_review_id FROM shops s
+        LEFT JOIN shop_route_accounts a ON a.shop_id=s.id AND a.mode=$1
+        LEFT JOIN shop_bank_reviews b ON b.shop_id=s.id AND b.mode=$1 AND b.status='pending' ORDER BY s.name`, [config.paymentMode]);
+      const history = !req.query.section || req.query.section === 'transactions' ? await statement(null, req.query.q, req.query.attention === 'true', req.query.page) : {};
+      const balances = req.query.section === 'payouts' ? await ledger.summary(config.paymentMode) : undefined;
+      res.json({ mode: config.paymentMode, route: config.route, shops, balances, ...history });
     });
     app.put('/api/admin/online-payments/shops/:id', async (req, res) => {
       requireGateway();
@@ -444,21 +557,32 @@ export function shopFinance({ db, config, audit }) {
       const shopId = req.params.id;
       const [shop] = await db.query('SELECT id FROM shops WHERE id=$1', [shopId]);
       if (!shop) throw fail(404, 'Shop not found.');
-      const { enabled, accountId, productId } = req.body;
+      const { enabled, accountId, productId, feeBps } = req.body;
       if (typeof enabled !== 'boolean') throw fail(400, 'Choose whether to enable online checkout.');
       if (enabled) {
+        if (feeBps !== undefined && (!Number.isSafeInteger(feeBps) || feeBps < 0 || feeBps >= 10000)) throw fail(400, 'Enter a platform fee from 0% to 99.99%.');
         if (!providerId(accountId, 'acc') || !providerId(productId, 'acc_prd')) throw fail(400, 'Enter the linked account ID and Route product ID.');
-        const product = await gateway(`/v2/accounts/${accountId}/products/${productId}/`);
-        if (product.account_id !== accountId || product.id !== productId || product.product_name !== 'route' || product.activation_status !== 'activated') {
-          throw fail(409, 'Razorpay has not activated that Route product for this linked account.');
-        }
+        await verifyRouteProduct(accountId, productId);
       }
+      let reviewCompleted = false;
       try {
         await db.transaction(async tx => {
+          await tx.query('UPDATE shops SET id=id WHERE id=$1', [shopId]);
+          await policy.assertNoSendingPayout(tx, shopId);
           if (enabled) {
-            await tx.query(`INSERT INTO shop_route_accounts (shop_id,mode,account_id,product_id,enabled,verified_at)
-              VALUES ($1,$2,$3,$4,1,$5) ON CONFLICT(shop_id,mode) DO UPDATE SET account_id=excluded.account_id,
-              product_id=excluded.product_id,enabled=1,verified_at=excluded.verified_at`, [shopId, config.paymentMode, accountId, productId, now()]);
+            const [historical] = await tx.query(`SELECT o.id FROM order_gateway_finance f JOIN orders o ON o.id=f.order_id
+              WHERE f.mode=$1 AND f.route_account_id=$2 AND o.shop_id<>$3 LIMIT 1`, [config.paymentMode, accountId, shopId]);
+            if (historical) throw fail(409, 'That linked account has payment history with a different shop.');
+            const existing = await linkedAccount(shopId, tx);
+            const fee = feeBps ?? existing?.fee_bps ?? 0;
+            await tx.query(`INSERT INTO shop_route_accounts (shop_id,mode,account_id,product_id,enabled,verified_at,fee_bps)
+              VALUES ($1,$2,$3,$4,1,$5,$6) ON CONFLICT(shop_id,mode) DO UPDATE SET account_id=excluded.account_id,
+              product_id=excluded.product_id,enabled=1,verified_at=excluded.verified_at,fee_bps=excluded.fee_bps`, [shopId, config.paymentMode, accountId, productId, now(), fee]);
+            if (fee !== (existing?.fee_bps ?? 0)) await policy.appendFee(tx, {
+              shopId, percentageBps: fee, fixedPaise: 0, minPaise: 0, maxPaise: null, effectiveAt: now()
+            }, req.user.id);
+            const destinationChanged = existing?.account_id !== accountId || existing?.product_id !== productId;
+            reviewCompleted = await policy.bankReview(tx, shopId, { accountId, productId }, req.user.id, destinationChanged);
           } else await tx.query('UPDATE shop_route_accounts SET enabled=0 WHERE shop_id=$1 AND mode=$2', [shopId, config.paymentMode]);
           await audit(tx, req.user.id, enabled ? 'settlement.account_linked' : 'settlement.account_disabled', shopId);
         });
@@ -466,32 +590,45 @@ export function shopFinance({ db, config, audit }) {
         if (error.code === '23505' || error.message.includes('UNIQUE constraint')) throw fail(409, 'That linked account already belongs to another shop.');
         throw error;
       }
+      if (reviewCompleted) await policy.bankNotice(shopId, 'Bank verification complete', 'The admin verified your Razorpay destination. Eligible orders for that destination can be requested for payout.');
       res.json({ ok: true });
     });
     app.post('/api/admin/online-payments/:id/reconcile', async (req, res) => res.json(await reconcile(req.params.id, req.body.providerOrderId, collect)));
-    app.post('/api/admin/online-payments/:id/release', async (req, res) => {
-      if (req.body.confirmed !== true) throw fail(400, 'Confirm that you want to release this held settlement.');
-      res.json(await release(req.params.id, req.user.id));
+    app.post('/api/admin/online-payments/:id/release', async () => {
+      throw fail(409, 'Approve a shop payout request to queue this transfer for release.');
     });
     app.post('/api/admin/online-payments/:id/refund', async (req, res) => {
+      if (req.body.decision === 'request') return res.status(201).json(await prepareAdminRefund(req.params.id, req.body, req.user.id));
       if (req.body.decision === 'reject') {
         await db.transaction(async tx => {
+          await tx.query('UPDATE orders SET id=id WHERE id=$1', [req.params.id]);
           const rows = await tx.query("UPDATE order_refund_requests SET state='rejected',updated=$1 WHERE order_id=$2 AND state='requested' RETURNING order_id", [now(), req.params.id]);
           if (!rows.length) throw fail(409, 'Only a new refund request can be rejected.');
           await audit(tx, req.user.id, 'payment.refund_rejected', req.params.id);
+          await ledger.sync(tx, req.params.id);
         });
         return res.json({ ok: true });
       }
-      if (req.body.decision !== 'approve' || req.body.confirmed !== true) throw fail(400, 'Confirm that you want Razorpay to issue this full refund.');
+      if (req.body.decision !== 'approve' || req.body.confirmed !== true) throw fail(400, 'Confirm that you want Razorpay to issue the recorded refund amount.');
       res.json(await approveRefund(req.params.id, req.user.id));
     });
+  }
+
+  async function verifyRouteProduct(accountId, productId) {
+    const product = await gateway(`/v2/accounts/${accountId}/products/${productId}/`);
+    if (product.account_id !== accountId || product.id !== productId || product.product_name !== 'route' || product.activation_status !== 'activated') {
+      throw fail(409, 'Razorpay has not activated that Route product for this linked account.');
+    }
   }
 
   async function receiptStatus(id) {
     const [row] = await db.query(`SELECT r.state,COALESCE(rr.amount,0) AS refunded_amount
       FROM orders o LEFT JOIN order_refund_requests r ON r.order_id=o.id LEFT JOIN refunds rr ON rr.order_id=o.id WHERE o.id=$1`, [id]);
-    return { refund_status: row?.state ?? null, refunded_amount: row?.refunded_amount ?? 0 };
+    const [lastFailure] = await db.query(`SELECT id FROM order_history
+      WHERE order_id=$1 AND action='payment.attempt_failed' LIMIT 1`, [id]);
+    return { refund_status: row?.state ?? null, refunded_amount: row?.refunded_amount ?? 0, payment_attempt_failed: Boolean(lastFailure) };
   }
 
-  return { allowCheckout, claimCheckout, captureReady, acceptEvent, flushSignals, reconcileDue, routes, receiptStatus };
+  return { allowCheckout, claimCheckout, captureReady, acceptEvent, flushSignals, reconcileDue, processPayouts: payouts.processDue,
+    reconcileSettlements: settlementRecon.processDue, routes, receiptStatus, syncLedger: ledger.sync };
 }

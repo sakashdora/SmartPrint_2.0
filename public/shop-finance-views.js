@@ -1,0 +1,138 @@
+export function balanceCards(balances, money, { admin = false } = {}) {
+  if (!balances) return '';
+  const cards = [
+    ['Captured','captured'], [admin ? 'SmartPrint fees' : 'Platform fees','fee'], ['Pending','pending'],
+    ['Available in journal','available'], ['Reserved','reserved'], ['On hold','held'],
+    ['Settled','settled'], ['Refunded','refunds'], ['Recovery due','recovery']
+  ];
+  return `<section class="panel finance-panel" aria-label="Financial balances"><h2>Balances</h2>
+    <dl class="finance-breakdown finance-summary">${cards.map(([label,key]) =>
+      `<div><dt>${label}</dt><dd>${money(balances[key])}</dd></div>`).join('')}</dl></section>`;
+}
+
+export async function financeSupplement({ api, base, section, page, data, money, time, escape, reload, notify, busy, admin, selectedMode: mode }) {
+  const validSection = ['ledger','reconcile','bank','fees'];
+  if (!validSection.includes(section)) return null;
+  if (section === 'ledger') {
+    const journal = await api(`${base}/ledger?page=${page}&mode=${mode}`);
+    return { html: `${balanceCards(journal.balances, money, { admin })}
+      <section class="panel finance-panel"><div class="finance-heading"><h2>Journal</h2>
+      <a class="secondary small" href="${base}/ledger?page=${page}&amp;mode=${mode}&amp;format=csv">Download this page</a></div>
+      ${journal.rows.length ? `<div class="table-wrap"><table class="finance-table"><thead>
+        <tr><th>Order</th><th>Debit</th><th>Credit</th><th>Amount</th><th>Evidence</th></tr></thead><tbody>
+        ${journal.rows.map(row => `<tr><td>${escape(row.order_id)}<span class="finance-subline">${escape(time(row.created))}</span></td>
+          <td>${escape(row.debit.replaceAll('_',' '))}</td><td>${escape(row.credit.replaceAll('_',' '))}</td>
+          <td>${money(Number(row.amount))}</td><td>${escape(row.source)}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="muted">No posted entries in this mode.</p>'}
+      ${journal.hasMore || page > 1 ? `<div class="row spaced"><button id="finance-prev" class="secondary" ${page === 1 ? 'disabled' : ''}>Previous</button><span>Page ${page}</span>
+        <button id="finance-next" class="secondary" ${journal.hasMore ? '' : 'disabled'}>Next</button></div>` : ''}</section>` };
+  }
+  if (section === 'bank') {
+    const result = await api(base + '/bank');
+    return {
+      html: `<section class="panel finance-panel"><h2>Bank &amp; payout settings</h2>
+        <p>${result.destination?.enabled ? 'Verified Razorpay destination' : 'Bank verification required'}
+          ${result.destination ? `· Linked account ending ${escape(result.destination.account_id.slice(-6))}` : ''}</p>
+        <p class="muted">Complete bank onboarding or update your bank details in Razorpay. Request verification before changing your destination. New online checkout and payout releases pause while the admin reviews the change.</p>
+        ${data.route && data.mode !== 'disabled' && !result.reviews.some(review => review.status === 'pending')
+          ? '<button id="finance-bank-review" type="button" class="primary">Request bank verification</button>' : ''}
+        ${result.reviews.map(review => `<div class="finance-batch"><strong>${escape(review.status)}</strong>
+          <span>${escape(time(review.requested_at))}</span><span>${escape(review.reason ?? '')}</span></div>`).join('')}
+        </section>`,
+      bind() {
+        const button = document.querySelector('#finance-bank-review');
+        if (button) button.onclick = () => busy(button, async () => {
+          if (!confirm('Pause online checkout and payout releases while the admin verifies your bank destination?')) return;
+          await api(base + '/bank', { method: 'POST', body: {} });
+          notify('Bank verification requested.');
+          await reload();
+        });
+      }
+    };
+  }
+  if (section === 'fees') {
+    const result = await api(base + '/fee-rules');
+    return {
+      html: `<section class="panel finance-panel"><h2>Platform fee rules</h2>
+        <p class="muted">A shop rule overrides the company rule. Once a Razorpay order is created, its fee is fixed.</p>
+        ${data.route && data.mode !== 'disabled' ? `<form id="finance-fee-rule"><div class="fields">
+          <label class="field">Scope<select name="shopId"><option value="">Company default</option>
+            ${data.shops.map(shop => `<option value="${escape(shop.id)}">${escape(shop.name)}</option>`).join('')}</select></label>
+          <label class="field">Percentage<input name="percentage" type="number" min="0" max="99.99" step="0.01" value="0" required></label>
+          <label class="field">Fixed fee (₹)<input name="fixed" type="number" min="0" step="0.01" value="0" required></label>
+          <label class="field">Minimum fee (₹)<input name="min" type="number" min="0" step="0.01" value="0" required></label>
+          <label class="field">Maximum fee (₹)<input name="max" type="number" min="0" step="0.01"></label>
+          <label class="field">Effective time<input name="effective" type="datetime-local"></label>
+          </div><button class="primary" type="submit">Publish rule</button></form>` : ''}
+        ${result.rules.length ? `<div class="table-wrap"><table class="finance-table"><thead><tr>
+          <th>Scope</th><th>Percentage</th><th>Fixed</th><th>Minimum</th><th>Maximum</th><th>Effective</th>
+          </tr></thead><tbody>${result.rules.map(rule => `<tr>
+          <td>${escape(data.shops.find(shop => shop.id === rule.shop_id)?.name ?? 'Company')}</td>
+          <td>${rule.percentage_bps / 100}%</td><td>${money(rule.fixed_paise)}</td><td>${money(rule.min_paise)}</td>
+          <td>${rule.max_paise === null ? '—' : money(rule.max_paise)}</td><td>${escape(time(rule.effective_at))}</td>
+          </tr>`).join('')}</tbody></table></div>` : '<p class="muted">No fee rules published for this mode.</p>'}</section>`,
+      bind() {
+        const form = document.querySelector('#finance-fee-rule');
+        if (!form) return;
+        form.onsubmit = event => {
+          event.preventDefault();
+          const fields = new FormData(form);
+          const getPaise = name => Math.round(Number(fields.get(name)) * 100);
+          busy(event.submitter, async () => {
+            await api(base + '/fee-rules', { method: 'POST', body: {
+              shopId: fields.get('shopId'), percentageBps: getPaise('percentage'), fixedPaise: getPaise('fixed'),
+              minPaise: getPaise('min'), maxPaise: fields.get('max') ? getPaise('max') : null,
+              effectiveAt: fields.get('effective') ? new Date(fields.get('effective')).toISOString() : null
+            } });
+            notify('Fee rule published.');
+            await reload();
+          });
+        };
+      }
+    };
+  }
+  const result = await api(`${base}/reconciliation?mode=${mode}`);
+  const company = result.company;
+  return {
+    html: `<section class="panel finance-panel"><h2>Reconciliation</h2>
+      <p class="muted">Review mismatches and match processed Razorpay settlements to verified bank credits.</p>
+      ${data.mode === mode ? `<form id="finance-settlement-evidence"><div class="fields">
+        <label class="field">Account<select name="scope"><option value="company">Company bank</option><option value="shop">Linked shop bank</option></select></label>
+        <label class="field">Settlement ID<input name="settlementId" required placeholder="setl_…" maxlength="72"></label>
+        <label class="field">Bank UTR<input name="utr" required maxlength="80"></label>
+        <label class="field">Amount credited (₹)<input name="amount" type="number" min="0.01" step="0.01" required></label>
+        <label class="field">Bank credit date<input name="creditedOn" type="date" required></label>
+        </div><label><input type="checkbox" required> I checked the bank statement</label>
+        <button class="primary" type="submit">Match bank credit</button></form>` : ''}
+      ${result.cases.length ? `<div class="table-wrap"><table class="finance-table"><thead>
+        <tr><th>Shop and order</th><th>Provider references</th><th>Review</th></tr></thead><tbody>
+        ${result.cases.map(item => `<tr><td><strong>${escape(item.shop_name)}</strong><span class="finance-subline">${escape(item.id)}</span></td>
+          <td>${[item.payment_id,item.transfer_id,item.settlement_id].filter(Boolean).map(id => `<span class="finance-subline">${escape(id)}</span>`).join('')}</td>
+          <td>${item.issues.map(issue => `<div>${escape(issue)}</div>`).join('')}</td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="muted">No open reconciliation cases in this mode.</p>'}</section>
+      <section class="panel finance-panel"><h2>Company settlement report</h2>
+        ${company.run ? `<p>${escape(company.run.day)} · ${company.run.completed_at ? 'Provider import complete' : 'Import pending'}
+          ${company.run.error ? `· ${escape(company.run.error)}` : ''}</p>` : '<p class="muted">No provider settlement report has been imported.</p>'}
+        ${company.unmatched.length ? `<div class="table-wrap"><table class="finance-table"><thead>
+          <tr><th>Provider record</th><th>Settlement</th><th>Amount</th><th>Razorpay fee and tax</th><th>Review</th></tr></thead><tbody>
+          ${company.unmatched.map(row => `<tr><td>${escape(row.provider_id)}</td><td>${escape(row.settlement_id)}</td>
+            <td>${money(Number(row.amount))}</td><td>${money(Number(row.fee))} and ${money(Number(row.tax))}</td>
+            <td>${row.recorded_amount === null ? 'Check unmatched provider record' : Number(row.recorded_amount) !== Number(row.amount) ? 'Amount differs' : 'Bank credit needs matching'}</td></tr>`).join('')}
+          </tbody></table></div>` : ''}</section>`,
+    bind() {
+      const form = document.querySelector('#finance-settlement-evidence');
+      if (!form) return;
+      form.onsubmit = event => {
+        event.preventDefault();
+        const fields = Object.fromEntries(new FormData(form));
+        busy(event.submitter, async () => {
+          await api(base + '/settlement-evidence', { method: 'POST', body: {
+            ...fields, amount: Math.round(Number(fields.amount) * 100), confirmed: true
+          } });
+          notify('Bank credit matched.');
+          await reload();
+        });
+      };
+    }
+  };
+}
