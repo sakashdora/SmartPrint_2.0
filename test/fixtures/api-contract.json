@@ -132,6 +132,7 @@
   "POST /api/device/preparations/:id/result",
   "POST /api/device/preparations/claim",
   "POST /api/device/printers/scanned",
+  "POST /api/device/release",
   "POST /api/orders",
   "POST /api/orders/:id/payment",
   "POST /api/orders/:id/payment/verify",

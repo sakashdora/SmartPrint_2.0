@@ -21,7 +21,7 @@ const logFile = join(root, 'connector.log');
 export function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}`;
   console.log(line);
-  try { appendFileSync(logFile, line + '\n', 'utf8'); } catch {}
+  try { appendFileSync(logFile, line + '\n', 'utf8'); } catch { }
 }
 
 process.on('uncaughtException', err => { log(`[UncaughtException] ${err.stack || err.message}`); });
@@ -37,7 +37,7 @@ for (const envDir of [process.cwd(), resolve(process.cwd(), '..'), root]) {
         const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)?\s*$/);
         if (match && !process.env[match[1]]) process.env[match[1]] = (match[2] || '').trim().replace(/^['"](.*)['"]$/, '$1');
       }
-    } catch {}
+    } catch { }
     break;
   }
 }
@@ -57,12 +57,12 @@ export function loadConfig() {
 const saveConfig = cfg => writeFile(settingsPath, JSON.stringify(cfg, null, 2), 'utf8');
 
 let config = normalizeConfig(loadConfig());
-const CONNECTOR_VERSION = '3.1.0';
+const CONNECTOR_VERSION = '3.1.1';
 const machineName = hostname();
 const machineId = createHash('sha256').update(`${machineName}|${process.platform}|${process.arch}`).digest('hex').slice(0, 24);
 if (!config.ConnectorId) {
   config = { ...config, ConnectorId: randomUUID() };
-  await saveConfig(config).catch(() => {});
+  await saveConfig(config).catch(() => { });
 }
 const connectorId = config.ConnectorId;
 let shopId = config.ShopId || null;
@@ -82,19 +82,19 @@ if (process.env.SMARTPRINT_DEVICE_TOKEN && !config.Printers.length) {
 
 // Record process PID for single-instance connector management
 const pidPath = join(root, 'connector.pid');
-try { await writeFile(pidPath, String(process.pid), 'utf8'); } catch {}
-const cleanupPid = () => { try { unlink(pidPath).catch(() => {}); } catch {} };
+try { await writeFile(pidPath, String(process.pid), 'utf8'); } catch { }
+const cleanupPid = () => { try { unlink(pidPath).catch(() => { }); } catch { } };
 
 async function checkPrinterExists(name) {
   if (process.platform !== 'win32' || !name) return false;
   try {
     const { stdout } = await run('reg.exe', ['query', `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`], { timeout: 1500, windowsHide: true });
     if (stdout) return true;
-  } catch {}
+  } catch { }
   try {
     const { stdout } = await run('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices', '/v', name], { timeout: 1500, windowsHide: true });
     if (stdout) return true;
-  } catch {}
+  } catch { }
   return false;
 }
 
@@ -115,11 +115,12 @@ function makeWorker(name, token) {
     getHealth: () => worker.health ?? null,
     refreshToken: () => tokenFromSettings(name),
     onHeartbeat: res => {
+      if (workers.get(keyOf(name)) !== worker) return;
       if (res?.shopId && (res.shopId !== shopId || res.shopName !== shopName)) {
         shopId = res.shopId;
         shopName = res.shopName || shopName;
         const cur = normalizeConfig(loadConfig());
-        saveConfig({ ...cur, ShopId: shopId, ShopName: shopName }).catch(() => {});
+        saveConfig({ ...cur, ShopId: shopId, ShopName: shopName }).catch(() => { });
       }
     }
   });
@@ -147,7 +148,7 @@ async function resolveConfiguredPrinters() {
     } else if (name && !(await checkPrinterExists(name))) log(`[Printer] WARNING: Could not list Windows printers and "${name}" was not found in the registry.`);
     if (!name) { log('[Printer] WARNING: No Windows printer detected. Install the printer driver and print a Windows test page.'); continue; }
     if (workers.has(keyOf(name))) { log(`[Printer] "${name}" is linked twice; the duplicate is ignored.`); continue; }
-    if (name !== entry.Name) { config = renamePrinter(config, entry.Name, name); await saveConfig(config).catch(() => {}); }
+    if (name !== entry.Name) { config = renamePrinter(config, entry.Name, name); await saveConfig(config).catch(() => { }); }
     workers.set(keyOf(name), makeWorker(name, entry.Token));
   }
 }
@@ -223,7 +224,7 @@ async function registryPrinters() {
     const { stdout: defOut } = await run('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', '/v', 'Device'], { timeout: 3000, windowsHide: true });
     const defMatch = defOut.match(/Device\s+REG_SZ\s+([^,]+)/i);
     if (defMatch) defPrinter = defMatch[1].trim();
-  } catch {}
+  } catch { }
   const { stdout } = await run('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'], { timeout: 3000, windowsHide: true });
   if (stdout && stdout.trim()) {
     for (const line of stdout.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('HKEY_'))) {
@@ -236,7 +237,7 @@ async function registryPrinters() {
         const { stdout: portOut } = await run('reg.exe', ['query', `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`, '/v', 'Port'], { timeout: 1500, windowsHide: true });
         const portMatch = portOut.match(/Port\s+REG_SZ\s+(.*)/i);
         if (portMatch) port = portMatch[1].trim();
-      } catch {}
+      } catch { }
       if (!port && parts[1]) port = (parts[1].split(',')[1] || '').trim();
       const { connectionType: connType, isWifi, isWired } = classifyConnection({ name, port });
       printers.push({ name, portName: port, driverName: name, manufacturer: detectManufacturer(name), connectionType: connType, isWifi, isWired, isDefault: Boolean(defPrinter && keyOf(name) === keyOf(defPrinter)), status: 'Ready', ...guessCapabilities(name) });
@@ -264,7 +265,7 @@ async function scanAndReportLocalPrinters() {
     for (const p of printers) Object.assign(p, capabilities.get(p.name) || {});
     let first = true;
     for (const worker of linked) {
-      if (worker.authFailed) continue;
+      if (!worker.running || worker.authFailed || workers.get(keyOf(worker.name)) !== worker) continue;
       const own = rawWindows.find(p => p?.Name && keyOf(p.Name) === keyOf(worker.name));
       const code = own ? (own.PrinterStatus ?? null) : null; // null = Windows could not tell us
       const usbPresent = typeof own?.UsbPresent === 'boolean' ? own.UsbPresent : null, workOffline = own?.WorkOffline === true;
@@ -288,10 +289,10 @@ async function scanAndReportLocalPrinters() {
           ...(printerInfo ? { printerInfo } : {}),
           ...(caps ? { capabilities: caps } : {})
         }
-      }).catch(() => {});
+      }).catch(() => { });
       first = false;
     }
-  } catch {}
+  } catch { }
 }
 
 let driverCache = { at: 0, list: [] };
@@ -299,7 +300,7 @@ let driverCache = { at: 0, list: [] };
 // ---- dashboard link (this PC only) ---------------------------------------------------------------------------------
 // Links ONE printer to the server. The key is checked with the server before anything is saved; printers that are
 // already linked keep working. Linking to a different server replaces them, because they belonged to the old one.
-async function pair({ url, token, printer: chosen, shopId: reqShopId = null, shopName: reqShopName = null }) {
+async function pair({ url, token, printer: chosen, shopId: reqShopId = null, shopName: reqShopName = null, replace = false }) {
   const target = url.replace(/\/+$/, '');
   const check = await fetch(new URL('/api/device/heartbeat', target), {
     method: 'POST',
@@ -319,11 +320,22 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
     if (exact) name = exact.Name;
     else if (installed.length) throw Object.assign(new Error(`"${name}" is not installed in Windows on this PC. Install its driver, then click Scan again.`), { status: 400 });
   }
-  config = upsertPrinter(loadConfig(), { url: target, name, token, shopId: resolvedShopId, shopName: resolvedShopName });
+  const prevConfig = loadConfig();
+  const prevShopId = prevConfig.ShopId || shopId;
+  config = upsertPrinter(prevConfig, { url: target, name, token, shopId: resolvedShopId, shopName: resolvedShopName, replace });
   await saveConfig(config);
-  if (target !== base || (shopId && resolvedShopId && shopId !== resolvedShopId)) {
-    for (const w of workers.values()) await w.stop();
+  const keepKeys = new Set(config.Printers.map(p => keyOf(p.Name)));
+  if (replace || target !== base || (prevShopId && resolvedShopId && prevShopId !== resolvedShopId)) {
+    const oldWorkers = [...workers.values()];
     workers.clear();
+    for (const w of oldWorkers) await w.stop();
+  } else {
+    for (const [k, w] of [...workers.entries()]) {
+      if (!keepKeys.has(k)) {
+        workers.delete(k);
+        await w.stop();
+      }
+    }
   }
   base = target;
   shopId = resolvedShopId;
@@ -336,22 +348,31 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
   worker.start();
   lastScan.at = 0;
   log(`[Connector] Linked "${name}" from the dashboard to ${target}${shopName ? ` (${shopName})` : ''}. Printers on this PC: ${workers.size}.`);
-  scanAndReportLocalPrinters().catch(() => {});
+  scanAndReportLocalPrinters().catch(() => { });
   return { printer: name, shopId, shopName };
 }
 
 async function unpair({ printer: name }) {
   const worker = workers.get(keyOf(name));
-  if (worker) { await worker.stop(); workers.delete(keyOf(name)); }
+  if (worker) { workers.delete(keyOf(name)); await worker.stop(); }
   config = removePrinter(loadConfig(), name);
+  if (!config.Printers.length) {
+    shopId = null;
+    shopName = null;
+  }
   await saveConfig(config);
   log(`[Connector] Disconnected "${name}" from this PC's connector. Printers left: ${workers.size}.`);
   return { printer: name, remaining: workers.size };
 }
 
 async function release() {
-  for (const w of workers.values()) await w.stop();
+  const prevWorkers = [...workers.values()];
   workers.clear();
+  const activeWorker = prevWorkers.find(w => !w.authFailed);
+  if (activeWorker) {
+    await activeWorker.request('/api/device/release', { method: 'POST', body: { connectorId } }).catch(() => { });
+  }
+  for (const w of prevWorkers) await w.stop();
   const prevShop = shopName || base;
   shopId = null;
   shopName = null;
@@ -362,7 +383,7 @@ async function release() {
 }
 
 log('============================================================');
-log('       SmartPrint Windows Shop Connector · v3.0            ');
+log(`       SmartPrint Windows Shop Connector · v${CONNECTOR_VERSION}          `);
 log('============================================================');
 log(`  Server URL  : ${base}`);
 log(`  Printers    : ${workers.size ? [...workers.values()].map(w => w.name).join(', ') : '(none linked yet)'}`);
@@ -395,12 +416,12 @@ try {
     setDefault: async ({ printer }) => {
       await setDefaultWindowsPrinter(printer);
       lastScan.at = 0;
-      await scanAndReportLocalPrinters().catch(() => {});
+      await scanAndReportLocalPrinters().catch(() => { });
     },
     refresh: async () => {
       lastScan.at = 0;
       const list = await collectLocalPrinters({ maxAge: 0 });
-      await scanAndReportLocalPrinters().catch(() => {});
+      await scanAndReportLocalPrinters().catch(() => { });
       return { printers: list, lastScanAt: lastScan.at ? new Date(lastScan.at).toISOString() : null };
     },
     // Installed drivers with their maker, cached for a minute (listing them takes a second or two).
@@ -434,7 +455,7 @@ for (const name of await readdir(root)) {
   try {
     const info = await stat(path);
     if (info.isFile() && Date.now() - info.mtimeMs > 600000) await unlink(path);
-  } catch {}
+  } catch { }
 }
 
 async function prepareJob(job, worker) {
@@ -488,7 +509,7 @@ async function preparationLoop() {
         idleStreak = 0;
         try { await prepareJob(preparation, worker); }
         catch {
-          await worker.request(`/api/device/preparations/${preparation.id}/fail`, { method: 'POST', body: { error: 'The shop computer could not convert this file. Please export it as PDF and retry.' } }).catch(() => {});
+          await worker.request(`/api/device/preparations/${preparation.id}/fail`, { method: 'POST', body: { error: 'The shop computer could not convert this file. Please export it as PDF and retry.' } }).catch(() => { });
         }
         continue;
       }

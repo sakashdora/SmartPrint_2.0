@@ -44,6 +44,39 @@ export async function queuePreparation(req, db, shop) {
 
 export const shopScannedPrinters = new Map();
 const MAX_SCANNED_PRINTERS = 50;
+function getScannedPrinters(shopId) {
+  const entry = shopScannedPrinters.get(shopId);
+  if (!entry) return [];
+  if (Array.isArray(entry)) return entry;
+  const merged = new Map();
+  for (const list of entry.values()) {
+    for (const p of list) {
+      if (p && p.name && !merged.has(p.name)) merged.set(p.name, p);
+    }
+  }
+  return Array.from(merged.values()).slice(0, MAX_SCANNED_PRINTERS);
+}
+function setScannedPrinters(shopId, sourceKey, list) {
+  let entry = shopScannedPrinters.get(shopId);
+  if (!(entry instanceof Map)) {
+    entry = new Map(Array.isArray(entry) && entry.length ? [['default', entry]] : []);
+    shopScannedPrinters.set(shopId, entry);
+  }
+  entry.set(sourceKey || 'default', list);
+}
+function clearScannedPrinters(shopId, sourceKey = null) {
+  if (!sourceKey) {
+    shopScannedPrinters.delete(shopId);
+    return;
+  }
+  const entry = shopScannedPrinters.get(shopId);
+  if (entry instanceof Map) {
+    entry.delete(sourceKey);
+    if (!entry.size) shopScannedPrinters.delete(shopId);
+  } else {
+    shopScannedPrinters.delete(shopId);
+  }
+}
 // Scanned printer reports are client-supplied and kept in memory, so keep only bounded primitive fields.
 export function cleanPrinterList(list) {
   const result = [];
@@ -231,7 +264,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (process.platform === 'win32' && isLocalRequest(req)) {
       localList = await scanWindowsPrinters();
     }
-    const connectorList = shopScannedPrinters.get(shop.id) || [];
+    const connectorList = getScannedPrinters(shop.id);
     const merged = new Map();
     for (const p of [...localList, ...connectorList]) {
       if (p && p.name && !merged.has(p.name)) {
@@ -247,13 +280,13 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (!isLocalRequest(req)) return res.json({ ok: true, count: 0 });
     const list = cleanPrinterList(req.body.printers);
     if (list.length) {
-      const existing = shopScannedPrinters.get(shop.id) || [];
+      const existing = getScannedPrinters(shop.id);
       const map = new Map();
       for (const p of [...list, ...existing]) {
         if (!map.has(p.name)) map.set(p.name, p);
       }
       // Newest report first so the bound drops stale names, not fresh ones.
-      shopScannedPrinters.set(shop.id, Array.from(map.values()).slice(0, MAX_SCANNED_PRINTERS));
+      setScannedPrinters(shop.id, 'local', Array.from(map.values()).slice(0, MAX_SCANNED_PRINTERS));
     }
     res.json({ ok: true, count: list.length });
   });
@@ -261,7 +294,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   app.get('/api/local/printers', owner, async (req, res) => {
     let printers = [];
     if (process.platform === 'win32' && isLocalRequest(req)) {
-      try { printers = await scanWindowsPrinters(); } catch {}
+      try { printers = await scanWindowsPrinters(); } catch { }
     }
     res.json({ ok: true, platform: process.platform, printers });
   });
@@ -284,6 +317,17 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       'SELECT id, shop_id, machine_id, machine_name, version, status, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, last_heartbeat DESC NULLS LAST, created DESC',
       [shop.id]
     ).catch(() => db.query('SELECT id, shop_id, machine_id, machine_name, version, status, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, created DESC', [shop.id]));
+    const checkId = req.query.connectorId ? String(req.query.connectorId).trim().slice(0, 100) : '';
+    let conflict = null;
+    if (checkId) {
+      const [other] = await db.query(
+        "SELECT c.id, c.shop_id, c.status, s.name AS shop_name FROM connectors c LEFT JOIN shops s ON s.id=c.shop_id WHERE c.id=$1 AND c.shop_id<>$2 AND c.status='active'",
+        [checkId, shop.id]
+      );
+      if (other) {
+        conflict = { connectorId: other.id, ownerShopName: other.shop_name || 'Another shop' };
+      }
+    }
     const nowMs = Date.now();
     res.json({
       shop: { id: shop.id, name: shop.name, slug: shop.slug },
@@ -291,7 +335,8 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         const beat = c.last_heartbeat ? Date.parse(c.last_heartbeat) : NaN;
         const online = c.status === 'active' && Number.isFinite(beat) && nowMs - beat <= 180000;
         return { ...c, online };
-      })
+      }),
+      ...(checkId ? { conflict } : {})
     });
   });
 
@@ -315,35 +360,62 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const machineName = req.body.machineName ? String(req.body.machineName).trim().slice(0, 100) : null;
     const version = req.body.version ? String(req.body.version).trim().slice(0, 40) : null;
     const pairingToken = req.body.pairingToken ? String(req.body.pairingToken).trim() : null;
+    const transfer = req.body.transfer === true;
 
-    await db.transaction(async tx => {
-      if (pairingToken) {
-        const [p] = await tx.query('SELECT * FROM connector_pairings WHERE token_hash=$1 AND shop_id=$2 AND used_at IS NULL AND expires>$3', [digest(pairingToken), shop.id, now()]);
-        if (!p) throw fail(400, 'Pairing token is invalid or expired.');
-        await tx.query('UPDATE connector_pairings SET used_at=$1 WHERE id=$2', [now(), p.id]);
-      }
-      const [existing] = await tx.query('SELECT c.*, s.name AS shop_name FROM connectors c LEFT JOIN shops s ON s.id=c.shop_id WHERE c.id=$1', [connectorId]);
-      if (existing && existing.shop_id !== shop.id && existing.status === 'active') {
-        throw Object.assign(new Error(`This connector is already registered to "${existing.shop_name || 'another shop'}". Release or transfer it before pairing with "${shop.name}".`), {
-          status: 409,
-          code: 'ownership_conflict',
-          ownerShopName: existing.shop_name || 'Another shop'
+    let releasedShopId = null;
+    try {
+      await db.transaction(async tx => {
+        if (transfer && !pairingToken) {
+          throw fail(400, 'A pairing token is required to transfer a connector.');
+        }
+        if (pairingToken) {
+          const [p] = await tx.query('SELECT * FROM connector_pairings WHERE token_hash=$1 AND shop_id=$2 AND used_at IS NULL AND expires>$3', [digest(pairingToken), shop.id, now()]);
+          if (!p) throw fail(400, 'Pairing token is invalid or expired.');
+          await tx.query('UPDATE connector_pairings SET used_at=$1 WHERE id=$2', [now(), p.id]);
+        }
+        const [existing] = await tx.query('SELECT c.*, s.name AS shop_name FROM connectors c LEFT JOIN shops s ON s.id=c.shop_id WHERE c.id=$1', [connectorId]);
+        if (existing && existing.shop_id !== shop.id) {
+          if (existing.status === 'active' && !transfer) {
+            throw Object.assign(new Error(`This connector is already registered to "${existing.shop_name || 'another shop'}". Release or transfer it before pairing with "${shop.name}".`), {
+              status: 409,
+              code: 'connector.ownership_conflict',
+              ownerShopName: existing.shop_name || 'Another shop'
+            });
+          }
+          releasedShopId = existing.shop_id;
+          await tx.query('UPDATE devices SET active=0 WHERE shop_id=$1 AND connector_id=$2 AND active=1', [existing.shop_id, connectorId]);
+          if (existing.status === 'active') {
+            await audit(tx, req.user.id, 'connector.transferred', `${connectorId}:${existing.shop_id}->${shop.id}`);
+          }
+        }
+        if (!existing) {
+          await tx.query(
+            'INSERT INTO connectors (id, shop_id, machine_id, machine_name, version, status, created) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+            [connectorId, shop.id, machineId, machineName, version, 'active', now()]
+          );
+        } else {
+          const changedShop = existing.shop_id !== shop.id;
+          await tx.query(
+            `UPDATE connectors SET shop_id=$1, machine_id=COALESCE($2,machine_id), machine_name=COALESCE($3,machine_name), version=COALESCE($4,version), status=$5, revoked_at=NULL${changedShop ? ', last_heartbeat=NULL, last_scan=NULL' : ''} WHERE id=$6`,
+            [shop.id, machineId, machineName, version, 'active', connectorId]
+          );
+        }
+        await audit(tx, req.user.id, 'connector.paired', connectorId);
+      });
+    } catch (err) {
+      if (err.code === 'connector.ownership_conflict') {
+        return res.status(409).json({
+          error: err.message,
+          code: err.code,
+          ownerShopName: err.ownerShopName
         });
       }
-      if (!existing) {
-        await tx.query(
-          'INSERT INTO connectors (id, shop_id, machine_id, machine_name, version, status, created) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-          [connectorId, shop.id, machineId, machineName, version, 'active', now()]
-        );
-      } else {
-        await tx.query(
-          'UPDATE connectors SET shop_id=$1, machine_id=COALESCE($2,machine_id), machine_name=COALESCE($3,machine_name), version=COALESCE($4,version), status=$5, revoked_at=NULL WHERE id=$6',
-          [shop.id, machineId, machineName, version, 'active', connectorId]
-        );
-      }
-      await audit(tx, req.user.id, 'connector.paired', connectorId);
-    });
-    res.json({ ok: true, connectorId, shopId: shop.id, shopName: shop.name });
+      throw err;
+    }
+    if (releasedShopId) {
+      clearScannedPrinters(releasedShopId, connectorId);
+    }
+    res.json({ ok: true, connectorId, shopId: shop.id, shopName: shop.name, transferred: Boolean(releasedShopId) });
   });
 
   app.post('/api/owner/connectors/release', owner, async (req, res) => {
@@ -357,6 +429,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await tx.query('UPDATE devices SET active=0 WHERE shop_id=$1 AND connector_id=$2', [shop.id, connectorId]);
       await audit(tx, req.user.id, 'connector.released', connectorId);
     });
+    clearScannedPrinters(shop.id, connectorId);
     res.json({ ok: true, connectorId });
   });
 
@@ -365,10 +438,6 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const printerName = String(req.body.name || '').trim().slice(0, 100);
     if (!printerName) throw fail(400, 'Choose a printer.');
 
-    let [device] = await db.query(
-      'SELECT id, name, active, color, duplex, cap_source FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) ORDER BY active DESC LIMIT 1',
-      [shop.id, printerName]
-    );
     const capability = flag => typeof req.body[flag] === 'boolean' ? (req.body[flag] ? 1 : 0) : undefined;
     const manual = req.body.manual === true && capability('color') !== undefined && capability('duplex') !== undefined;
     const portName = req.body.portName ? String(req.body.portName).trim().slice(0, 120) : null;
@@ -380,6 +449,36 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const machineName = req.body.machineName ? String(req.body.machineName).trim().slice(0, 100) : null;
     const connectorId = req.body.connectorId ? String(req.body.connectorId).trim().slice(0, 100) : null;
     const connectorVersion = req.body.connectorVersion ? String(req.body.connectorVersion).trim().slice(0, 40) : null;
+    const replaceDeviceId = req.body.replaceDeviceId ? String(req.body.replaceDeviceId).trim().slice(0, 100) : null;
+
+    if (replaceDeviceId) {
+      let retiredConnId = null;
+      await db.transaction(async tx => {
+        const [oldDev] = await tx.query('SELECT id, connector_id FROM devices WHERE id=$1 AND shop_id=$2', [replaceDeviceId, shop.id]);
+        if (oldDev) {
+          await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2', [oldDev.id, shop.id]);
+          if (oldDev.connector_id && oldDev.connector_id !== connectorId) {
+            const [remaining] = await tx.query('SELECT id FROM devices WHERE shop_id=$1 AND connector_id=$2 AND active=1 LIMIT 1', [shop.id, oldDev.connector_id]);
+            if (!remaining) {
+              await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3 AND status='active'", [now(), oldDev.connector_id, shop.id]);
+              retiredConnId = oldDev.connector_id;
+            }
+          }
+          await audit(tx, req.user.id, 'device.switched_system', oldDev.id);
+        }
+      });
+      if (retiredConnId) clearScannedPrinters(shop.id, retiredConnId);
+    }
+
+    let [device] = connectorId
+      ? await db.query(
+          "SELECT id, name, active, color, duplex, cap_source FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) AND (connector_id = $3 OR connector_id IS NULL) ORDER BY CASE WHEN connector_id = $3 THEN 0 ELSE 1 END, active DESC LIMIT 1",
+          [shop.id, printerName, connectorId]
+        )
+      : await db.query(
+          'SELECT id, name, active, color, duplex, cap_source FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) ORDER BY active DESC LIMIT 1',
+          [shop.id, printerName]
+        );
     const secret = token();
     if (!device) {
       const id = randomUUID();
@@ -400,7 +499,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       // if already active, keep the current key working via pendingKeys until the connector checks in.
       if (Number(device.active) === 0) {
         await db.query(
-          'UPDATE devices SET name=$1, token=$2, active=1, color=$3, duplex=$4, cap_source=$5, port_name=COALESCE($6,port_name), driver_name=COALESCE($7,driver_name), connection_type=COALESCE($8,connection_type), is_default=$9, paper_sizes=COALESCE($10,paper_sizes), resolution_dpi=COALESCE($11,resolution_dpi), machine_name=COALESCE($12,machine_name), connector_id=COALESCE($13,connector_id), connector_version=COALESCE($14,connector_version) WHERE id=$15',
+          'UPDATE devices SET name=$1, token=$2, active=1, heartbeat=NULL, health=NULL, health_detail=NULL, health_checked=NULL, health_source=NULL, color=$3, duplex=$4, cap_source=$5, port_name=COALESCE($6,port_name), driver_name=COALESCE($7,driver_name), connection_type=COALESCE($8,connection_type), is_default=$9, paper_sizes=COALESCE($10,paper_sizes), resolution_dpi=COALESCE($11,resolution_dpi), machine_name=COALESCE($12,machine_name), connector_id=COALESCE($13,connector_id), connector_version=COALESCE($14,connector_version) WHERE id=$15',
           [printerName, digest(secret), color, duplex, manual || keep ? 'manual' : 'driver', portName, driverName, connectionType, isDefault, paperSizes, resolutionDpi, machineName, connectorId, connectorVersion, device.id]
         );
       } else {
@@ -431,7 +530,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       const { paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s, det_color: _dc, det_duplex: _dd, det_at: _da, paper_sizes, ...d } = row;
       const health = evaluateDevice(row);
       let parsedPapers = [];
-      try { parsedPapers = JSON.parse(paper_sizes || '[]'); } catch {}
+      try { parsedPapers = JSON.parse(paper_sizes || '[]'); } catch { }
       return {
         ...d,
         paper_sizes: Array.isArray(parsedPapers) ? parsedPapers : [],
@@ -509,7 +608,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       [device.id]
     );
     let parsedPapers = [];
-    try { parsedPapers = JSON.parse(device.paper_sizes || '[]'); } catch {}
+    try { parsedPapers = JSON.parse(device.paper_sizes || '[]'); } catch { }
     res.json({
       id: device.id,
       name: device.name,
@@ -561,11 +660,11 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (!order) throw fail(404, 'Test print job not found.');
     const stage = order.status === 'completed' ? 'completed'
       : order.status === 'failed' || order.status === 'needs_review' ? 'failed'
-      : order.status === 'awaiting_confirmation' || order.lease_state === 'awaiting_confirmation' ? 'spooler_accepted'
-      : order.lease_state === 'submitted' ? 'spooler_submitting'
-      : order.lease_state === 'claimed' ? 'claimed_by_connector'
-      : order.status === 'cancelled' ? 'cancelled'
-      : 'queued';
+        : order.status === 'awaiting_confirmation' || order.lease_state === 'awaiting_confirmation' ? 'spooler_accepted'
+          : order.lease_state === 'submitted' ? 'spooler_submitting'
+            : order.lease_state === 'claimed' ? 'claimed_by_connector'
+              : order.status === 'cancelled' ? 'cancelled'
+                : 'queued';
     res.json({
       orderId: order.id,
       status: order.status,
@@ -578,7 +677,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   app.post('/api/owner/print-job', owner, async (req, res) => {
     const shop = await ownerShop(req);
     const onlineDevices = await db.query(
-      'SELECT id, name, color, duplex FROM devices WHERE shop_id=$1 AND active=1 AND heartbeat>$2 ORDER BY (heartbeat) DESC',
+      'SELECT id, name, color, duplex FROM devices WHERE shop_id=$1 AND active=1 AND heartbeat>$2 ORDER BY is_default DESC, (heartbeat) DESC',
       [shop.id, new Date(Date.now() - 180000).toISOString()]
     );
     if (!onlineDevices.length) {
@@ -715,7 +814,27 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     });
     res.json({ ok: true, message: 'Print job re-queued for your shop printer.' });
   });
-  app.delete('/api/owner/devices/:id', owner, async (req, res) => { const shop = await ownerShop(req); const changed = await db.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2 RETURNING id', [req.params.id, shop.id]); if (!changed.length) throw fail(404, 'Device not found.'); await audit(db, req.user.id, 'device.revoked', req.params.id); res.json({ ok: true }); });
+  app.delete('/api/owner/devices/:id', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    let retiredConnId = null;
+    await db.transaction(async tx => {
+      const changed = await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2 RETURNING id, connector_id', [req.params.id, shop.id]);
+      if (!changed.length) throw fail(404, 'Device not found.');
+      const connId = changed[0].connector_id;
+      if (connId) {
+        const [remaining] = await tx.query('SELECT id FROM devices WHERE shop_id=$1 AND connector_id=$2 AND active=1 LIMIT 1', [shop.id, connId]);
+        if (!remaining) {
+          await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3 AND status='active'", [now(), connId, shop.id]);
+          retiredConnId = connId;
+        }
+      }
+      await audit(tx, req.user.id, 'device.revoked', req.params.id);
+    });
+    if (retiredConnId) clearScannedPrinters(shop.id, retiredConnId);
+    const [otherActive] = await db.query('SELECT id FROM devices WHERE shop_id=$1 AND active=1 LIMIT 1', [shop.id]);
+    if (!otherActive) clearScannedPrinters(shop.id);
+    res.json({ ok: true });
+  });
   app.get('/api/preparations/:id', async (req, res) => {
     const [prep] = await db.query('SELECT * FROM preparations WHERE id=$1 AND token=$2 AND expires>$3', [req.params.id, digest(req.headers.authorization?.replace(/^Bearer /, '') || ''), now()]);
     if (!prep) throw fail(404, 'Preview preparation expired. Try again.');
@@ -744,21 +863,38 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await db.query(
         'UPDATE connectors SET last_heartbeat=$1, machine_name=COALESCE($2,machine_name), version=COALESCE($3,version) WHERE id=$4 AND shop_id=$5 AND status=$6',
         [now(), req.body?.machineName || null, req.body?.version || null, String(connId).slice(0, 100), req.device.shop_id, 'active']
-      ).catch(() => {});
+      ).catch(() => { });
     }
     // Respond immediately so device heartbeats are fast (<5ms) and never timeout
     res.json({ ok: true, shopId: req.device.shop_id, shopName: shop?.name || null });
     // Run cleanup asynchronously in background if overdue
     db.query("SELECT last_success FROM worker_status WHERE id='cleanup'").then(([worker]) => {
       if (!worker || Date.now() - Date.parse(worker.last_success) > 60000) {
-        maintenance().catch(() => {});
+        maintenance().catch(() => { });
       }
-    }).catch(() => {});
+    }).catch(() => { });
+  });
+  app.post('/api/device/release', async (req, res) => {
+    const connId = req.body?.connectorId ? String(req.body.connectorId).trim().slice(0, 100) : req.device.connector_id;
+    await db.transaction(async tx => {
+      if (connId) {
+        await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3", [now(), connId, req.device.shop_id]);
+        await tx.query('UPDATE devices SET active=0 WHERE shop_id=$1 AND (connector_id=$2 OR id=$3)', [req.device.shop_id, connId, req.device.id]);
+      } else {
+        await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2', [req.device.id, req.device.shop_id]);
+      }
+      await audit(tx, req.device.id, 'connector.released_by_device', connId || req.device.id);
+    });
+    if (connId) clearScannedPrinters(req.device.shop_id, connId);
+    const [otherActive] = await db.query('SELECT id FROM devices WHERE shop_id=$1 AND active=1 LIMIT 1', [req.device.shop_id]);
+    if (!otherActive) clearScannedPrinters(req.device.shop_id);
+    res.json({ ok: true });
   });
   app.post('/api/device/printers/scanned', async (req, res) => {
     const list = cleanPrinterList(req.body.printers);
     if (list.length) {
-      shopScannedPrinters.set(req.device.shop_id, list);
+      const sourceKey = req.body.connector?.id ? String(req.body.connector.id).slice(0, 100) : (req.device.connector_id || req.device.id);
+      setScannedPrinters(req.device.shop_id, sourceKey, list);
     }
     // The connector reports the driver-verified capabilities of the printer it prints to. Only this
     // device's own row is updated, and only from explicit booleans.
@@ -792,12 +928,12 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
           await db.query(
             'INSERT INTO connectors (id, shop_id, machine_id, machine_name, version, status, last_heartbeat, last_scan, created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
             [String(conn.id).slice(0, 100), req.device.shop_id, conn.machineId ? String(conn.machineId).slice(0, 120) : null, conn.machineName ? String(conn.machineName).slice(0, 100) : null, conn.version ? String(conn.version).slice(0, 40) : null, 'active', now(), now(), now()]
-          ).catch(() => {});
+          ).catch(() => { });
         } else if (existingConn.shop_id === req.device.shop_id) {
           await db.query(
-            'UPDATE connectors SET last_scan=$1, last_heartbeat=$1, machine_name=COALESCE($2,machine_name), version=COALESCE($3,version) WHERE id=$4 AND shop_id=$5',
-            [now(), conn.machineName ? String(conn.machineName).slice(0, 100) : null, conn.version ? String(conn.version).slice(0, 40) : null, existingConn.id, req.device.shop_id]
-          ).catch(() => {});
+            'UPDATE connectors SET last_scan=$1, last_heartbeat=$1, machine_name=COALESCE($2,machine_name), version=COALESCE($3,version) WHERE id=$4 AND shop_id=$5 AND status=$6',
+            [now(), conn.machineName ? String(conn.machineName).slice(0, 100) : null, conn.version ? String(conn.version).slice(0, 40) : null, existingConn.id, req.device.shop_id, 'active']
+          ).catch(() => { });
         }
       }
     }
@@ -816,7 +952,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
           title: `${req.device.name}: ${verdict.label}`,
           body: `Windows reports this printer as "${verdict.label}". New orders will wait until it is fixed, and online payment is paused for shops with no other ready printer.`,
           data: { deviceId: req.device.id, state: verdict.state }
-        }).catch(() => {});
+        }).catch(() => { });
       }
     }
     res.json({ ok: true, count: list.length });
@@ -824,7 +960,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   app.post('/api/device/preparations/claim', async (req, res) => {
     const result = await db.transaction(async tx => {
       let [prep] = await tx.query("SELECT * FROM preparations WHERE shop_id=$1 AND device_id=$2 AND state='processing' AND expires>$3 ORDER BY created LIMIT 1", [req.device.shop_id, req.device.id, now()]);
-      if (!prep) { const [next] = await tx.query("SELECT * FROM preparations WHERE shop_id=$1 AND state='queued' AND expires>$2 ORDER BY created LIMIT 1", [req.device.shop_id, now()]); if (!next) return null; [prep] = await tx.query("UPDATE preparations SET state='processing',device_id=$1 WHERE id=$2 AND state='queued' RETURNING *", [req.device.id, next.id]); }
+      if (!prep) { const [next] = await tx.query("SELECT * FROM preparations WHERE shop_id=$1 AND state='queued' AND expires>$2 ORDER BY created LIMIT 1", [req.device.shop_id, now()]); if (!next) return null;[prep] = await tx.query("UPDATE preparations SET state='processing',device_id=$1 WHERE id=$2 AND state='queued' RETURNING *", [req.device.id, next.id]); }
       if (!prep) return null;
       const files = []; for (const id of JSON.parse(prep.files)) { const [file] = await tx.query('SELECT id,name,size FROM uploads WHERE id=$1', [id]); if (!file) throw fail(409, 'An input file expired.'); files.push(file); }
       return { id: prep.id, options: JSON.parse(prep.options), files };
@@ -874,7 +1010,8 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const result = await db.transaction(async tx => {
       // Serialize claims from duplicated connector processes using the same credential, and read the
       // device's capabilities under that lock so a capability report mid-request is respected.
-      const [device] = await tx.query('UPDATE devices SET heartbeat=$1, active=1 WHERE id=$2 RETURNING *', [now(), req.device.id]);
+      const [device] = await tx.query('UPDATE devices SET heartbeat=$1 WHERE id=$2 AND active=1 RETURNING *', [now(), req.device.id]);
+      if (!device) return null;
       if (Number(device.paused)) return null;
       // A printer Windows reports as jammed, out of paper, offline, ... is not offered work: the job stays queued
       // (and paid) instead of being sent to a printer that cannot print it.
@@ -906,7 +1043,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     });
     res.json(result);
     // Diagnostics run after the response and outside the claim transaction.
-    alertUnroutableJobs(db, req.device.shop_id, skipped).catch(() => {});
+    alertUnroutableJobs(db, req.device.shop_id, skipped).catch(() => { });
   });
   const ownLease = async req => { const [row] = await db.query('SELECT o.*,l.state AS lease_state FROM print_leases l JOIN orders o ON o.id=l.order_id WHERE l.order_id=$1 AND l.device_id=$2 AND l.token=$3 AND l.expires>$4', [req.params.id, req.device.id, digest(req.headers['x-lease-token'] || ''), now()]); if (!row) throw fail(404, 'Print lease expired or does not belong to this device.'); return row; };
   app.get('/api/device/jobs/:id/document', async (req, res) => {

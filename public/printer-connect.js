@@ -16,6 +16,9 @@ let uiState = {
   autoRefresh: true,
   freshScan: false,
   scanning: false,
+  busy: false,
+  replaceConfirmedFor: null,
+  lastShopId: null,
   scanError: '',
   showNetworkModal: false,
   configPrinter: null,
@@ -80,27 +83,60 @@ function resolvePrinterStatus(scanned, device, hasConflict) {
 }
 
 function buildUnifiedPrinters(pc, devices, reported) {
-  const byKey = new Map();
+  const items = new Map();
   const keyOf = n => String(n || '').trim().toLowerCase();
+  const matchedDeviceIds = new Set();
+
+  const pickLocalDevice = name => {
+    const candidates = (devices || []).filter(d => sameName(d.name, name));
+    if (!candidates.length) return null;
+    if (pc?.connectorId) {
+      const exactConn = candidates
+        .filter(d => d.connector_id === pc.connectorId)
+        .sort((a, b) => Number(b.active) - Number(a.active))[0];
+      if (exactConn) return exactConn;
+      const legacy = candidates
+        .filter(d => !d.connector_id)
+        .sort((a, b) => Number(b.active) - Number(a.active))[0];
+      if (legacy) return legacy;
+      return null;
+    }
+    return candidates.sort((a, b) => Number(b.active) - Number(a.active))[0];
+  };
 
   for (const s of (pc?.printers || [])) {
-    byKey.set(keyOf(s.name), { name: s.name, scanned: s, device: null, link: null });
-  }
-  for (const r of (reported || [])) {
-    const k = keyOf(r.name);
-    if (!byKey.has(k)) byKey.set(k, { name: r.name, scanned: r, device: null, link: null });
-  }
-  for (const d of (devices || [])) {
-    const k = keyOf(d.name);
-    const existing = byKey.get(k);
-    if (existing) existing.device = d;
-    else if (d.active) byKey.set(k, { name: d.name, scanned: null, device: d, link: null });
-  }
-  for (const item of byKey.values()) {
-    item.link = (pc?.linkedPrinters || []).find(l => sameName(l.name, item.name)) || null;
+    const k = `local:${keyOf(s.name)}`;
+    const matched = pickLocalDevice(s.name);
+    if (matched) matchedDeviceIds.add(matched.id);
+    const otherPcDevice = (!matched || !matched.active)
+      ? (devices || []).find(d => d.active && sameName(d.name, s.name) && (!matched || d.id !== matched.id)) || null
+      : null;
+    const link = (pc?.linkedPrinters || []).find(l => sameName(l.name, s.name)) || null;
+    items.set(k, { key: k, name: s.name, scanned: s, device: matched, otherPcDevice, link, isLocal: true, isRemotePc: false });
   }
 
-  return Array.from(byKey.values()).sort((a, b) => {
+  if (!pc) {
+    for (const r of (reported || [])) {
+      const k = `remote:${keyOf(r.name)}`;
+      if (!items.has(k)) {
+        const matched = (devices || []).filter(d => sameName(d.name, r.name)).sort((a, b) => Number(b.active) - Number(a.active))[0] || null;
+        if (matched) matchedDeviceIds.add(matched.id);
+        items.set(k, { key: k, name: r.name, scanned: r, device: matched, otherPcDevice: null, link: null, isLocal: false, isRemotePc: false });
+      }
+    }
+  }
+
+  for (const d of (devices || [])) {
+    if (matchedDeviceIds.has(d.id) || !d.active) continue;
+    const k = `device:${d.id}`;
+    const isRemotePc = Boolean(pc?.connectorId && d.connector_id && d.connector_id !== pc.connectorId);
+    const link = !isRemotePc ? ((pc?.linkedPrinters || []).find(l => sameName(l.name, d.name)) || null) : null;
+    items.set(k, { key: k, name: d.name, scanned: null, device: d, otherPcDevice: null, link, isLocal: false, isRemotePc });
+  }
+
+  return Array.from(items.values()).sort((a, b) => {
+    const aLocal = a.isLocal ? 1 : 0, bLocal = b.isLocal ? 1 : 0;
+    if (aLocal !== bLocal) return bLocal - aLocal;
     const aConn = a.device?.active ? 1 : 0, bConn = b.device?.active ? 1 : 0;
     if (aConn !== bConn) return bConn - aConn;
     const aDef = (a.device?.is_default || a.scanned?.isDefault) ? 1 : 0;
@@ -113,15 +149,19 @@ function buildUnifiedPrinters(pc, devices, reported) {
 function evaluateConnectorPanel(pc, connectorsData, connectedDevices) {
   const shop = connectorsData?.shop || null;
   const shopConnectors = connectorsData?.connectors || [];
-  const differentServer = Boolean(pc && pc.linked && !pc.linkedHere);
-  const differentShop = Boolean(pc && pc.linked && pc.shopId && shop?.id && pc.shopId !== shop.id);
+  const serverConflict = connectorsData?.conflict || null;
+  const differentServer = Boolean(pc && pc.linked && !pc.linkedHere && uiState.replaceConfirmedFor !== (pc.server || 'other'));
+  const differentShop = Boolean(pc && (pc.linked || pc.needsRelink) && pc.shopId && shop?.id && pc.shopId !== shop.id) || Boolean(serverConflict);
   const hasConflict = differentServer || differentShop;
 
   const matchingDbConn = pc?.connectorId ? shopConnectors.find(c => c.id === pc.connectorId) : null;
-  const latestDeviceBeat = connectedDevices.map(i => i.device?.heartbeat).filter(Boolean).sort().pop();
+  const ownDevices = connectedDevices.filter(i => !pc?.connectorId || !i.device?.connector_id || i.device.connector_id === pc.connectorId);
+  const latestDeviceBeat = ownDevices.map(i => i.device?.heartbeat).filter(Boolean).sort().pop();
   const latestBeat = matchingDbConn?.last_heartbeat || latestDeviceBeat || (pc && !hasConflict ? pc.lastHeartbeatAt : null);
   const beatAge = latestBeat ? Date.now() - Date.parse(latestBeat) : Infinity;
   const heartbeatFresh = Number.isFinite(beatAge) && beatAge <= 180000;
+  const activeShopConnectors = shopConnectors.filter(c => c.status === 'active');
+  const otherShopConnectors = activeShopConnectors.filter(c => !pc?.connectorId || c.id !== pc.connectorId);
 
   let statusLabel = 'Not detected on this PC';
   let statusTone = 'neutral';
@@ -147,7 +187,7 @@ function evaluateConnectorPanel(pc, connectorsData, connectedDevices) {
     }
   }
 
-  return { shop, hasConflict, differentServer, differentShop, statusLabel, statusTone, latestBeat, heartbeatFresh };
+  return { shop, hasConflict, differentServer, differentShop, serverConflict, statusLabel, statusTone, latestBeat, heartbeatFresh, activeShopConnectors, otherShopConnectors };
 }
 
 function renderOverview(items, pc, connEval, escape) {
@@ -174,7 +214,7 @@ function renderOverview(items, pc, connEval, escape) {
           <strong>${escape(connEval.statusLabel)}</strong>
         </div>
         <small class="muted pc-truncate" title="${escape(pc?.machineName || '')}">
-          ${pc ? `${escape(pc.machineName || 'Windows PC')} · v${escape(pc.connectorVersion || '3.1.0')}` : 'Run start-connector.bat'}
+          ${pc ? `${escape(pc.machineName || 'Windows PC')} · v${escape(pc.connectorVersion || '3.1.1')}` : 'Run start-connector.bat'}
           · ${connEval.latestBeat ? `Heartbeat ${fmtTime(connEval.latestBeat)}` : 'No authenticated heartbeat yet'}
         </small>
       </div>
@@ -207,7 +247,7 @@ function renderConnectorBanner(pc, connEval, escape) {
     `;
   }
   if (connEval.hasConflict) {
-    const ownerLabel = pc.shopName ? `${pc.shopName} (${pc.server})` : pc.server;
+    const ownerLabel = connEval.serverConflict?.ownerShopName || (pc.shopName ? (pc.server ? `${pc.shopName} (${pc.server})` : pc.shopName) : (pc.server || 'another shop'));
     return `
       <div class="pc-banner pc-banner-warn">
         ${icon('alert')}
@@ -260,8 +300,42 @@ function renderDiscoveryBar(pc, items, escape) {
   `;
 }
 
+function renderShopConnectors(pc, connEval, devices, escape) {
+  const list = connEval.activeShopConnectors || [];
+  if (!list.length || (!connEval.otherShopConnectors?.length && list.length <= 1)) return '';
+  return `
+    <section class="panel" style="margin-bottom:18px;padding:14px 18px;" aria-label="Connected shop computers">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <strong style="font-size:14px;">Connected Shop Systems (${list.length})</strong>
+          <p class="small muted" style="margin:2px 0 0;">Each Windows PC runs independently so your shop can scale across counters. Remove an old PC if you replaced it.</p>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
+        ${list.map(c => {
+          const isThisPc = Boolean(pc?.connectorId && c.id === pc.connectorId);
+          const count = (devices || []).filter(d => d.active && d.connector_id === c.id).length;
+          return `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line,#e2e8f0);border-radius:10px;background:#f8fafc;">
+              <div style="min-width:0;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong style="font-size:13px;" class="pc-truncate">${escape(c.machine_name || 'Windows PC')}</strong>
+                  ${isThisPc ? '<span class="pc-badge pc-badge-info">This PC</span>' : ''}
+                  <span class="pc-badge ${c.online ? 'pc-badge-connected' : 'pc-badge-neutral'}">${c.online ? 'Online' : 'Offline'}</span>
+                </div>
+                <small class="muted">${count} ${count === 1 ? 'printer' : 'printers'} · ${c.last_heartbeat ? `Seen ${escape(fmtTime(c.last_heartbeat))}` : 'No heartbeat yet'}</small>
+              </div>
+              ${!isThisPc ? `<button type="button" class="danger small" data-pc-release-conn="${escape(c.id)}" data-machine-name="${escape(c.machine_name || 'Windows PC')}">Remove PC</button>` : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </section>
+  `;
+}
+
 function renderPrinterCard(item, pc, connEval, escape) {
-  const { name, scanned, device, link } = item;
+  const { key, name, scanned, device, otherPcDevice, link, isRemotePc } = item;
   const st = resolvePrinterStatus(scanned, device, connEval.hasConflict);
   const connected = Boolean(device?.active);
   const isDefault = Boolean(device?.is_default || scanned?.isDefault);
@@ -273,6 +347,7 @@ function renderPrinterCard(item, pc, connEval, escape) {
   const duplexCap = device ? Number(device.duplex) === 1 : Boolean(scanned?.duplex);
   const papers = (scanned?.paperSizes?.length ? scanned.paperSizes : device?.paper_sizes) || [];
   const tp = device ? uiState.testPrints.get(device.id) : null;
+  const showPcTag = Boolean(connected && (isRemotePc || (connEval.activeShopConnectors?.length > 1 && device?.machine_name)));
 
   return `
     <article class="pc-card pc-card-${st.tone}" data-printer="${escape(name)}">
@@ -283,6 +358,7 @@ function renderPrinterCard(item, pc, connEval, escape) {
           <div class="pc-card-badges">
             ${isDefault ? '<span class="pc-badge pc-badge-default">Default</span>' : ''}
             <span class="pc-badge pc-badge-${connected ? 'connected' : 'neutral'}">${connected ? 'Connected' : 'Not connected'}</span>
+            ${showPcTag ? `<span class="pc-badge pc-badge-info">${isRemotePc ? escape(device.machine_name || 'Other PC') : 'This PC'}</span>` : ''}
           </div>
         </div>
         <span class="pc-status-pill pc-status-${st.tone}">${escape(st.label)}</span>
@@ -301,18 +377,24 @@ function renderPrinterCard(item, pc, connEval, escape) {
         ${papers.length ? `<span class="pc-cap-chip" title="${escape(papers.join(', '))}">${escape(papers.slice(0, 2).join(', '))}${papers.length > 2 ? ` +${papers.length - 2}` : ''}</span>` : ''}
       </div>
 
+      ${!connected && otherPcDevice ? `<p class="pc-card-alert pc-alert-warn">${icon('info')} Connected on <strong>${escape(otherPcDevice.machine_name || 'another PC')}</strong>. Switch to move it here, or connect on this PC to run both.</p>` : ''}
       ${device?.abilities?.has_mismatch ? `<p class="pc-card-alert pc-alert-warn">${icon('alert')} Settings differ from driver. <button type="button" class="link-btn" data-use-detected="${device.id}">Sync</button></p>` : ''}
       ${tp ? `<div class="pc-test-status pc-test-${tp.stage === 'failed' ? 'err' : tp.stage === 'spooler_accepted' || tp.stage === 'completed' ? 'ok' : 'info'}">
         <span>${escape(tp.label)}</span>${tp.detail ? `<small>${escape(tp.detail)}</small>` : ''}
       </div>` : ''}
 
       <div class="pc-card-actions">
-        ${!connected ? `
-          <button type="button" class="primary small" data-pc-connect="${escape(name)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>${link?.authFailed ? 'Reconnect' : 'Connect'}</button>
-          <button type="button" class="secondary small" data-pc-config="${escape(name)}">${icon('sliders')} Details</button>
+        ${!connected ? (otherPcDevice ? `
+          <button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" data-replace-device="${escape(otherPcDevice.id)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>Switch to This PC</button>
+          <button type="button" class="secondary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>Connect on This PC</button>
+          <button type="button" class="secondary small" data-pc-config="${escape(key)}">${icon('sliders')} Details</button>
         ` : `
+          <button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>${link?.authFailed ? 'Reconnect' : 'Connect'}</button>
+          <button type="button" class="secondary small" data-pc-config="${escape(key)}">${icon('sliders')} Details</button>
+        `) : `
+          ${pc && !isRemotePc && !connEval.hasConflict && (link?.authFailed || (item.scanned && !link && (!isOnline(device) || !device.connector_id || device.connector_id === pc.connectorId))) ? `<button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}">Reconnect</button>` : ''}
           <button type="button" class="secondary small" data-pc-test="${device.id}" ${isOnline(device) && !st.blocking ? '' : 'disabled title="Printer must be online and ready"'}>${icon('printer')} Test Print</button>
-          <button type="button" class="secondary small" data-pc-config="${escape(name)}">${icon('sliders')} Details</button>
+          <button type="button" class="secondary small" data-pc-config="${escape(key)}">${icon('sliders')} Details</button>
           <button type="button" class="secondary small" data-pc-diag="${device.id}" title="Diagnostics">${icon('info')}</button>
           <button type="button" class="danger small" data-pc-disconnect="${device.id}" data-printer-name="${escape(name)}">Disconnect</button>
         `}
@@ -321,10 +403,9 @@ function renderPrinterCard(item, pc, connEval, escape) {
   `;
 }
 
-function renderConfigModal(pc, devices, reported, escape) {
+function renderConfigModal(allItems, escape) {
   if (!uiState.configPrinter) return '';
-  const items = buildUnifiedPrinters(pc, devices, reported);
-  const item = items.find(i => sameName(i.name, uiState.configPrinter));
+  const item = allItems.find(i => i.key === uiState.configPrinter || sameName(i.name, uiState.configPrinter));
   if (!item) return '';
   const { name, scanned, device } = item;
   const driverColor = scanned?.verified ? Boolean(scanned.color) : (device?.abilities?.detected ? Boolean(device.abilities.detected.colour) : null);
@@ -474,6 +555,15 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
         return null;
       })
     ]);
+    const currentShopId = connectorsData?.shop?.id || null;
+    if (uiState.lastShopId && currentShopId && uiState.lastShopId !== currentShopId) {
+      uiState.replaceConfirmedFor = null;
+    }
+    uiState.lastShopId = currentShopId;
+    if (pc?.connectorId && connectorsData && !connectorsData.connectors?.some(c => c.id === pc.connectorId && c.status === 'active')) {
+      const checked = await api(`/api/owner/connectors?connectorId=${encodeURIComponent(pc.connectorId)}`).catch(() => null);
+      if (checked) connectorsData = checked;
+    }
   } catch (err) {
     uiState.scanError = err.message || 'Failed to load printer data.';
   } finally {
@@ -509,13 +599,14 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     </div>
     ${renderOverview(allItems, pc, connEval, escape)}
     ${renderConnectorBanner(pc, connEval, escape)}
+    ${renderShopConnectors(pc, connEval, devices, escape)}
     ${renderDiscoveryBar(pc, allItems, escape)}
     <section class="pc-cards-section">
       ${filtered.length
-        ? `<div class="pc-cards-grid">${filtered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
-        : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`}
+      ? `<div class="pc-cards-grid">${filtered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
+      : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`}
     </section>
-    ${renderConfigModal(pc, devices, reported, escape)}
+    ${renderConfigModal(allItems, escape)}
     ${renderNetworkModal(pc, escape)}
     ${renderDiagnosticsModal(diagData, escape)}
   `, 'printers');
@@ -552,40 +643,103 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
   // Release & transfer ownership
   document.querySelector('#pc-release-transfer')?.addEventListener('click', async e => {
     const btn = e.currentTarget;
-    if (!confirm(`Release this PC's connector from ${pc.shopName || pc.server} and pair it to ${connEval.shop?.name || 'this shop'}?`)) return;
+    const conflictTarget = connEval.serverConflict?.ownerShopName || pc.shopName || pc.server || 'the previous shop';
+    if (!confirm(`Release this PC's connector from ${conflictTarget} and pair it to ${connEval.shop?.name || 'this shop'}?`)) return;
     btn.disabled = true; btn.textContent = 'Releasing…';
+    uiState.busy = true;
     try {
-      if (pc.connectorId) {
-        await api('/api/owner/connectors/release', { method: 'POST', body: { connectorId: pc.connectorId } }).catch(() => {});
-      }
-      await connectorCall('/release', { method: 'POST' });
       if (pc.connectorId) {
         const pt = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
         await api('/api/owner/connectors/pair', {
           method: 'POST',
-          body: { connectorId: pc.connectorId, machineId: pc.machineId, machineName: pc.machineName, version: pc.connectorVersion, pairingToken: pt.pairingToken }
+          body: {
+            connectorId: pc.connectorId,
+            machineId: pc.machineId,
+            machineName: pc.machineName,
+            version: pc.connectorVersion,
+            pairingToken: pt.pairingToken,
+            transfer: true
+          }
         });
       }
+      await connectorCall('/release', { method: 'POST' }).catch(err => {
+        if (err.status !== 404) throw err;
+        uiState.replaceConfirmedFor = pc.server || 'other';
+      });
       notify(`Connector paired to ${connEval.shop?.name || 'this shop'}. You can now connect printers.`);
     } catch (err) {
       notify(err.message);
+    } finally {
+      uiState.busy = false;
     }
-    rerender();
+    await rerender();
+  });
+
+  // Remove / release an old or remote PC connector from this shop
+  document.querySelectorAll('[data-pc-release-conn]').forEach(btn => btn.onclick = async () => {
+    const connId = btn.dataset.pcReleaseConn;
+    const machine = btn.dataset.machineName || 'that PC';
+    if (!confirm(`Disconnect "${machine}" and its printers from ${connEval.shop?.name || 'this shop'}?`)) return;
+    btn.disabled = true; btn.textContent = 'Removing…';
+    uiState.busy = true;
+    try {
+      await api('/api/owner/connectors/release', { method: 'POST', body: { connectorId: connId } });
+      notify(`Removed ${machine} from ${connEval.shop?.name || 'this shop'}.`);
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      uiState.busy = false;
+    }
+    await rerender();
   });
 
   // 1-Click Connect Printer
   document.querySelectorAll('[data-pc-connect]').forEach(btn => btn.onclick = async () => {
     const name = btn.dataset.pcConnect;
-    const item = allItems.find(i => sameName(i.name, name));
+    const itemKey = btn.dataset.pcKey;
+    const replaceDeviceId = btn.dataset.replaceDevice || null;
+    const item = allItems.find(i => (itemKey ? i.key === itemKey : sameName(i.name, name)));
     const s = item?.scanned;
+    const wasActive = Boolean(item?.device?.active);
     btn.disabled = true; btn.textContent = 'Connecting…';
+    uiState.busy = true;
     try {
+      let transferConfirmed = Boolean(uiState.replaceConfirmedFor);
       if (pc?.connectorId) {
-        const pt = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
-        await api('/api/owner/connectors/pair', {
-          method: 'POST',
-          body: { connectorId: pc.connectorId, machineId: pc.machineId, machineName: pc.machineName, version: pc.connectorVersion, pairingToken: pt.pairingToken }
-        });
+        const pairConnector = async (transfer = false) => {
+          const pt = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
+          return api('/api/owner/connectors/pair', {
+            method: 'POST',
+            body: {
+              connectorId: pc.connectorId,
+              machineId: pc.machineId,
+              machineName: pc.machineName,
+              version: pc.connectorVersion,
+              pairingToken: pt.pairingToken,
+              ...(transfer ? { transfer: true } : {})
+            }
+          });
+        };
+        try {
+          await pairConnector(false);
+        } catch (pairErr) {
+          const isOwnershipConflict = pairErr.status === 409 && (
+            pairErr.details?.code === 'connector.ownership_conflict' ||
+            pairErr.details?.code === 'ownership_conflict' ||
+            /already registered to/i.test(pairErr.message || '')
+          );
+          if (isOwnershipConflict) {
+            const prevShop = pairErr.details?.ownerShopName || 'another shop';
+            if (!confirm(`This PC's connector is currently registered to "${prevShop}". Release it from "${prevShop}" and connect "${name}" to ${connEval.shop?.name || 'this shop'}?`)) {
+              throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
+            }
+            await pairConnector(true);
+            await connectorCall('/release', { method: 'POST' }).catch(() => { });
+            transferConfirmed = true;
+          } else {
+            throw pairErr;
+          }
+        }
       }
       const linked = await api('/api/owner/printers/autoconnect', {
         method: 'POST',
@@ -602,23 +756,64 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
           resolutionDpi: s?.resolutionDpi,
           machineName: pc?.machineName,
           connectorId: pc?.connectorId,
-          connectorVersion: pc?.connectorVersion
+          connectorVersion: pc?.connectorVersion,
+          ...(replaceDeviceId ? { replaceDeviceId } : {})
         }
       });
-      await connectorCall('/pair', {
-        method: 'POST',
-        body: { url: location.origin, token: linked.token, printer: name, shopId: connEval.shop?.id, shopName: connEval.shop?.name }
-      });
+      try {
+        try {
+          await connectorCall('/pair', {
+            method: 'POST',
+            body: {
+              url: location.origin,
+              token: linked.token,
+              printer: name,
+              shopId: connEval.shop?.id,
+              shopName: connEval.shop?.name,
+              ...(transferConfirmed ? { replace: true } : {})
+            }
+          });
+        } catch (bridgeErr) {
+          if (bridgeErr.status === 409 && bridgeErr.data?.error === 'linked-elsewhere') {
+            const prevOwner = bridgeErr.data.shopName || bridgeErr.data.server || 'another shop';
+            if (!confirm(`This PC's connector is currently linked to ${prevOwner}. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"?`)) {
+              throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
+            }
+            await connectorCall('/pair', {
+              method: 'POST',
+              body: {
+                url: location.origin,
+                token: linked.token,
+                printer: name,
+                shopId: connEval.shop?.id,
+                shopName: connEval.shop?.name,
+                replace: true
+              }
+            });
+          } else {
+            throw bridgeErr;
+          }
+        }
+      } catch (bridgeErr) {
+        if (!wasActive && linked?.id) {
+          await api(`/api/owner/devices/${linked.id}`, { method: 'DELETE' }).catch(() => { });
+        }
+        throw bridgeErr;
+      }
+      uiState.replaceConfirmedFor = null;
+      let verified = false;
       for (let i = 0; i < 10; i++) {
         await sleep(800);
-        const latest = (await api('/api/owner/devices')).find(d => d.id === linked.id);
-        if (isOnline(latest)) break;
+        const latest = (await api('/api/owner/devices').catch(() => [])).find(d => d.id === linked.id);
+        if (isOnline(latest)) { verified = true; break; }
       }
-      notify(`${name} connected and verified.`);
+      notify(verified ? `${name} connected and verified.` : `${name} connected. Waiting for first connector heartbeat…`);
     } catch (err) {
-      notify(err.message);
+      if (!err?.cancelled) notify(err.message);
+    } finally {
+      uiState.busy = false;
     }
-    rerender();
+    await rerender();
   });
 
   // Disconnect Printer
@@ -628,10 +823,10 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     btn.disabled = true;
     try {
       await api(`/api/owner/devices/${id}`, { method: 'DELETE' });
-      if (pc) await connectorCall('/unpair', { method: 'POST', body: { printer: name } }).catch(() => {});
+      if (pc) await connectorCall('/unpair', { method: 'POST', body: { printer: name } }).catch(() => { });
       notify(`${name} disconnected.`);
     } catch (err) { notify(err.message); }
-    rerender();
+    await rerender();
   });
 
   // Genuine Test Print with live stage polling
@@ -684,13 +879,13 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
 
   const cfgForm = document.querySelector('#pc-config-form');
   if (cfgForm) {
-    const item = allItems.find(i => sameName(i.name, uiState.configPrinter));
+    const item = allItems.find(i => i.key === uiState.configPrinter || sameName(i.name, uiState.configPrinter));
     const dev = item?.device;
     document.querySelector('#pc-cfg-default')?.addEventListener('click', async e => {
       const { id, name } = e.currentTarget.dataset;
       try {
         await api(`/api/owner/devices/${id}/default`, { method: 'POST' });
-        if (pc) await connectorCall('/set-default', { method: 'POST', body: { printer: name } }).catch(() => {});
+        if (pc) await connectorCall('/set-default', { method: 'POST', body: { printer: name } }).catch(() => { });
         notify(`${name} set as default printer.`);
         uiState.configPrinter = null; rerender();
       } catch (err) { notify(err.message); }
@@ -764,7 +959,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       ]),
       [devices, reported, pcSnapshot],
       () => {
-        if (!uiState.autoRefresh || uiState.scanning || uiState.configPrinter || uiState.diagDeviceId || uiState.showNetworkModal) return;
+        if (!uiState.autoRefresh || uiState.scanning || uiState.busy || uiState.configPrinter || uiState.diagDeviceId || uiState.showNetworkModal) return;
         if (document.activeElement?.id === 'pc-search') return;
         rerender();
       },
