@@ -71,7 +71,7 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
           app: 'smartprint-connector',
           version: 3,
           connectorId: s.connectorId || null,
-          connectorVersion: s.connectorVersion || '3.1.0',
+          connectorVersion: s.connectorVersion || '3.1.1',
           machineId: s.machineId || null,
           machineName: s.machineName || null,
           shopId: s.shopId || null,
@@ -105,7 +105,7 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
         if ((differentServer || differentShop) && body.replace !== true) {
           return send(409, { error: 'linked-elsewhere', server: originOf(s.base), shopId: s.shopId || null, shopName: s.shopName || null });
         }
-        const result = await connector.pair({ url: origin, token, printer, ...(shopId ? { shopId } : {}), ...(shopName ? { shopName } : {}) });
+        const result = await connector.pair({ url: origin, token, printer, ...(shopId ? { shopId } : {}), ...(shopName ? { shopName } : {}), ...(body.replace === true ? { replace: true } : {}) });
         return send(200, { ok: true, printer: result.printer, shopId: result.shopId || shopId, shopName: result.shopName || shopName });
       }
       if (req.method === 'POST' && path === '/release' && connector.release) {

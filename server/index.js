@@ -239,7 +239,7 @@ export async function createApp({ database, seed = true } = {}) {
     office: Boolean(process.env.PROCESSOR_URL) || process.env.CONNECTOR_PROCESSING === 'true',
     demo: !process.env.DATABASE_URL && !config.production,
     commit: (process.env.RENDER_GIT_COMMIT || process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 7) || null,
-    version: '1.0.1',
+    version: '1.0.2',
     timestamp: new Date().toISOString()
   }));
   authRoutes(app, db, key, config);

@@ -43,8 +43,14 @@ test('settings: several printers, relinking, removing, and older tools still see
   assert.deepEqual([cfg.Printers, cfg.Token, cfg.Printer], [[], '', ''], 'removing the last printer leaves nothing linked (the old key does not come back)');
   assert.deepEqual(normalizeConfig(cfg).Printers, []);
   // another SmartPrint server: the old printers belonged to the old server
-  const moved = upsertPrinter({ Url: 'https://old.example', Printers: [{ Name: 'A', Token: '1' }, { Name: 'B', Token: '2' }] }, { url: 'https://new.example', name: 'C', token: '3' });
-  assert.deepEqual([moved.Url, moved.Printers.map(p => p.Name)], ['https://new.example', ['C']]);
+  const moved = upsertPrinter({ Url: 'https://old.example', ShopId: 'shop-old', ShopName: 'Old Shop', Printers: [{ Name: 'A', Token: '1' }, { Name: 'B', Token: '2' }] }, { url: 'https://new.example', name: 'C', token: '3' });
+  assert.deepEqual([moved.Url, moved.ShopId, moved.ShopName, moved.Printers.map(p => p.Name)], ['https://new.example', null, null, ['C']]);
+  // explicit replace drops old printers even when ShopId was previously missing
+  const replaced = upsertPrinter({ Url: 'https://same.example', Printers: [{ Name: 'OldShopPrinter', Token: '1' }] }, { url: 'https://same.example', name: 'NewShopPrinter', token: '2', shopId: 'shop-b', shopName: 'Shop B', replace: true });
+  assert.deepEqual([replaced.ShopId, replaced.ShopName, replaced.Printers], ['shop-b', 'Shop B', [{ Name: 'NewShopPrinter', Token: '2' }]]);
+  // removing the last printer clears ShopId and ShopName
+  const emptied = removePrinter(replaced, 'NewShopPrinter');
+  assert.deepEqual([emptied.ShopId, emptied.ShopName, emptied.Printers], [null, null, []]);
   assert.throws(() => upsertPrinter({}, { url: 'https://x', name: '', token: 't' }));
 });
 

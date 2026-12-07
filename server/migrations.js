@@ -227,6 +227,18 @@ export const migrations = [
         }
       }
     }
+  },
+  {
+    id: '0026_multi_pc_printers',
+    description: 'Scope active printer name uniqueness per shop connector so multiple PCs can scale independently',
+    async up(tx, { postgres }) {
+      if (postgres) {
+        await tx.query('DROP INDEX IF EXISTS smartprint.devices_shop_active_name');
+      } else {
+        await tx.query('DROP INDEX IF EXISTS devices_shop_active_name');
+      }
+      await tx.query("CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1");
+    }
   }
 ];
 
