@@ -48,8 +48,12 @@ export function shopFinance({ db, config, audit }) {
 
   async function allowCheckout(shopId, q = db, amount) {
     if (!config.payments) return false;
-    if (config.paymentMode === 'live' && !config.route) return false;
-    if (!config.route) return true;
+    if (!config.route) {
+      if (amount !== undefined && (await policy.fee(q, shopId, amount, 0)).net <= 0) {
+        throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
+      }
+      return true;
+    }
     const account = await linkedAccount(shopId, q);
     if (account?.enabled && amount !== undefined && (await policy.fee(q, shopId, amount, account.fee_bps)).net < 100) {
       throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
@@ -58,29 +62,55 @@ export function shopFinance({ db, config, audit }) {
   }
 
   async function claimCheckout(order, marker) {
-    if (config.paymentMode === 'live' && !config.route) throw fail(409, 'Company Razorpay Route must be enabled for new live checkouts.');
     return db.transaction(async tx => {
       if (config.route) await tx.query('UPDATE shops SET id=id WHERE id=$1', [order.shop_id]);
       const [claimed] = await tx.query("UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order IS NULL AND payment='pending' AND status='awaiting_payment' RETURNING id", [marker, order.id]);
       if (!claimed) throw fail(409, 'Payment setup is in progress. Refresh shortly.');
       const account = config.route ? await linkedAccount(order.shop_id, tx) : null;
       if (config.route && !account?.enabled) throw fail(409, 'Online checkout is unavailable for this shop. Choose a counter payment.');
-      const snapshot = account ? await policy.fee(tx, order.shop_id, order.amount, account.fee_bps) : null;
-      const net = snapshot?.net ?? null;
-      if (account && net < 100) throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
+      const snapshot = await policy.fee(tx, order.shop_id, order.amount, account?.fee_bps ?? 0);
+      const net = snapshot.net;
+      if ((account && net < 100) || net <= 0) throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
       await tx.query('INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount) VALUES ($1,$2,$3,$4)', [
         order.id, config.paymentMode, account?.account_id ?? null, net
       ]);
-      if (snapshot) {
-        await tx.query('INSERT INTO shop_fee_snapshots (order_id,rule_id,gross,fee,net,created) VALUES ($1,$2,$3,$4,$5,$6)',
-          [order.id, snapshot.ruleId, snapshot.gross, snapshot.fee, snapshot.net, now()]);
-      }
+      await tx.query('INSERT INTO shop_fee_snapshots (order_id,rule_id,gross,fee,net,created) VALUES ($1,$2,$3,$4,$5,$6)',
+        [order.id, snapshot.ruleId, snapshot.gross, snapshot.fee, snapshot.net, now()]);
       return account ? [{ account: account.account_id, amount: net, currency: 'INR', on_hold: true }] : null;
     });
   }
 
   async function captureReady(tx, orderId) {
-    await tx.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2 AND route_account_id IS NOT NULL', [now(), orderId]);
+    const [fin] = await tx.query('SELECT order_id, route_account_id FROM order_gateway_finance WHERE order_id=$1', [orderId]);
+    if (!fin) {
+      const [ord] = await tx.query("SELECT id, shop_id, amount FROM orders WHERE id=$1 AND method='online'", [orderId]);
+      if (ord && ord.amount > 0 && config.paymentMode !== 'disabled') {
+        const snapshot = await policy.fee(tx, ord.shop_id, ord.amount, 0);
+        if (snapshot.net > 0) {
+          await tx.query(
+            `INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount,transfer_state,settlement_state)
+             VALUES ($1,$2,NULL,$3,'processed','on_hold') ON CONFLICT(order_id) DO NOTHING`,
+            [ord.id, config.paymentMode, snapshot.net]
+          );
+          await tx.query(
+            `INSERT INTO shop_fee_snapshots (order_id,rule_id,gross,fee,net,created)
+             VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(order_id) DO NOTHING`,
+            [ord.id, snapshot.ruleId, snapshot.gross, snapshot.fee, snapshot.net, now()]
+          );
+        }
+      }
+      return;
+    }
+    if (fin.route_account_id) {
+      await tx.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2 AND route_account_id IS NOT NULL', [now(), orderId]);
+    } else {
+      await tx.query(
+        `UPDATE order_gateway_finance
+         SET transfer_state='processed', settlement_state=COALESCE(settlement_state, 'on_hold'), next_check=NULL
+         WHERE order_id=$1 AND route_account_id IS NULL`,
+        [orderId]
+      );
+    }
   }
 
   const entries = `SELECT o.id AS order_id,o.shop_id,s.name AS shop_name,o.amount,o.status AS order_status,o.payment,
@@ -534,9 +564,18 @@ export function shopFinance({ db, config, audit }) {
     app.get('/api/owner/online-payments', async (req, res) => {
       const shop = await ownerShop(req);
       const account = await linkedAccount(shop.id);
+      const [payoutDest] = !config.route ? await db.query('SELECT method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id]) : [];
+      const [fallback] = !config.route && !payoutDest ? await db.query("SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1 AND COALESCE(upi_id,'')<>''", [shop.id]) : [];
       const history = !req.query.section || req.query.section === 'transactions' ? await statement(shop.id, req.query.q, false, req.query.page) : {};
       const balances = req.query.section === 'payouts' ? await ledger.summary(config.paymentMode, shop.id) : undefined;
-      res.json({ mode: config.paymentMode, route: config.route, connected: Boolean(account?.enabled), balances, ...history });
+      res.json({
+        mode: config.paymentMode,
+        route: config.route,
+        connected: Boolean(account?.enabled),
+        payoutConfigured: config.route ? Boolean(account?.enabled) : Boolean(payoutDest || fallback),
+        balances,
+        ...history
+      });
     });
     app.post('/api/owner/online-payments/:id/refund', async (req, res) => {
       const shop = await ownerShop(req);
@@ -544,9 +583,22 @@ export function shopFinance({ db, config, audit }) {
       res.json({ ok: true });
     });
     app.get('/api/admin/online-payments', async (req, res) => {
-      const shops = await db.query(`SELECT s.id,s.name,s.status,a.account_id,a.product_id,a.enabled,a.verified_at,a.fee_bps,b.id AS bank_review_id FROM shops s
+      const shopRows = await db.query(`SELECT s.id,s.name,s.status,a.account_id,a.product_id,a.enabled,a.verified_at,a.fee_bps,b.id AS bank_review_id,
+        COALESCE(pd.method, CASE WHEN COALESCE(sp.upi_id,'')<>'' THEN 'upi' ELSE NULL END) AS payout_method,
+        COALESCE(pd.upi_id, sp.upi_id) AS payout_upi_id,
+        pd.bank_name AS payout_bank_name,
+        pd.ifsc AS payout_ifsc,
+        pd.account_number AS _payout_account_number
+        FROM shops s
         LEFT JOIN shop_route_accounts a ON a.shop_id=s.id AND a.mode=$1
-        LEFT JOIN shop_bank_reviews b ON b.shop_id=s.id AND b.mode=$1 AND b.status='pending' ORDER BY s.name`, [config.paymentMode]);
+        LEFT JOIN shop_bank_reviews b ON b.shop_id=s.id AND b.mode=$1 AND b.status='pending'
+        LEFT JOIN shop_payout_destinations pd ON pd.shop_id=s.id
+        LEFT JOIN shop_payments sp ON sp.shop_id=s.id
+        ORDER BY s.name`, [config.paymentMode]);
+      const shops = shopRows.map(({ _payout_account_number, ...rest }) => ({
+        ...rest,
+        payout_account_last4: _payout_account_number ? String(_payout_account_number).slice(-4) : null
+      }));
       const history = !req.query.section || req.query.section === 'transactions' ? await statement(null, req.query.q, req.query.attention === 'true', req.query.page) : {};
       const balances = req.query.section === 'payouts' ? await ledger.summary(config.paymentMode) : undefined;
       res.json({ mode: config.paymentMode, route: config.route, shops, balances, ...history });

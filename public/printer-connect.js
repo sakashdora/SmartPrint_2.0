@@ -303,13 +303,15 @@ function renderDiscoveryBar(pc, items, escape) {
 function renderShopConnectors(pc, connEval, devices, escape) {
   const list = connEval.activeShopConnectors || [];
   if (!list.length || (!connEval.otherShopConnectors?.length && list.length <= 1)) return '';
+  const offlineOthers = list.filter(c => !(pc?.connectorId && c.id === pc.connectorId) && !c.online);
   return `
     <section class="panel" style="margin-bottom:18px;padding:14px 18px;" aria-label="Connected shop computers">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
           <strong style="font-size:14px;">Connected Shop Systems (${list.length})</strong>
-          <p class="small muted" style="margin:2px 0 0;">Each Windows PC runs independently so your shop can scale across counters. Remove an old PC if you replaced it.</p>
+          <p class="small muted" style="margin:2px 0 0;">Each Windows PC runs independently so your shop can scale across counters. Remove an offline or replaced PC if you switched hardware.</p>
         </div>
+        ${offlineOthers.length ? `<button type="button" class="danger small" id="pc-retire-offline-pcs">Remove All Offline PCs (${offlineOthers.length})</button>` : ''}
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;">
         ${list.map(c => {
@@ -325,7 +327,7 @@ function renderShopConnectors(pc, connEval, devices, escape) {
                 </div>
                 <small class="muted">${count} ${count === 1 ? 'printer' : 'printers'} · ${c.last_heartbeat ? `Seen ${escape(fmtTime(c.last_heartbeat))}` : 'No heartbeat yet'}</small>
               </div>
-              ${!isThisPc ? `<button type="button" class="danger small" data-pc-release-conn="${escape(c.id)}" data-machine-name="${escape(c.machine_name || 'Windows PC')}">Remove PC</button>` : ''}
+              ${!isThisPc ? `<button type="button" class="danger small" data-pc-release-conn="${escape(c.id)}" data-machine-name="${escape(c.machine_name || 'Windows PC')}">${c.online ? 'Remove PC' : 'Remove Dead PC'}</button>` : ''}
             </div>
           `;
         }).join('')}
@@ -676,6 +678,26 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
   });
 
   // Remove / release an old or remote PC connector from this shop
+  const retireOfflineBtn = document.querySelector('#pc-retire-offline-pcs');
+  if (retireOfflineBtn) retireOfflineBtn.onclick = async () => {
+    const offlineOthers = (connEval.activeShopConnectors || []).filter(c => !(pc?.connectorId && c.id === pc.connectorId) && !c.online);
+    if (!offlineOthers.length) return;
+    if (!confirm(`Disconnect ${offlineOthers.length} offline PC${offlineOthers.length === 1 ? '' : 's'} and its stale printers from ${connEval.shop?.name || 'this shop'}?`)) return;
+    retireOfflineBtn.disabled = true; retireOfflineBtn.textContent = 'Removing…';
+    uiState.busy = true;
+    try {
+      for (const c of offlineOthers) {
+        await api('/api/owner/connectors/release', { method: 'POST', body: { connectorId: c.id } });
+      }
+      notify(`Removed ${offlineOthers.length} offline PC${offlineOthers.length === 1 ? '' : 's'} from ${connEval.shop?.name || 'this shop'}.`);
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      uiState.busy = false;
+    }
+    await rerender();
+  };
+
   document.querySelectorAll('[data-pc-release-conn]').forEach(btn => btn.onclick = async () => {
     const connId = btn.dataset.pcReleaseConn;
     const machine = btn.dataset.machineName || 'that PC';

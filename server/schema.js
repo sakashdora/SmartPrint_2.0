@@ -57,7 +57,18 @@ CREATE TABLE IF NOT EXISTS shop_payout_requests (
   account_id TEXT NOT NULL, requested_by TEXT NOT NULL REFERENCES users(id), decided_by TEXT REFERENCES users(id),
   decision TEXT NOT NULL DEFAULT 'requested' CHECK(decision IN ('requested','approved','declined')),
   gross BIGINT NOT NULL CHECK(gross>0), fee BIGINT NOT NULL CHECK(fee>=0), net BIGINT NOT NULL CHECK(net>0 AND net=gross-fee),
-  created TEXT NOT NULL, decided_at TEXT, decision_reason TEXT
+  created TEXT NOT NULL, decided_at TEXT, decision_reason TEXT,
+  transfer_reference TEXT, transferred_at TEXT, transferred_by TEXT REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS shop_payout_destinations (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  method TEXT NOT NULL CHECK(method IN ('upi','bank')),
+  upi_id TEXT,
+  account_holder TEXT,
+  bank_name TEXT,
+  account_number TEXT,
+  ifsc TEXT,
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS shop_payout_items (
   payout_id TEXT NOT NULL REFERENCES shop_payout_requests(id), order_id TEXT NOT NULL REFERENCES orders(id),

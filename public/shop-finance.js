@@ -32,9 +32,9 @@ export async function financePage({ api, workspace, money, time, escape, notify,
     const clean = !order.disputed && !order.refund_pending && !order.refunded_amount;
     let settlement = order.payment === 'pending' ? 'Awaiting capture' :
       order.route_account_id ? 'Awaiting transfer confirmation' : 'Company merchant account';
-    if (order.settlement_state === 'settled') settlement = 'Settled by Razorpay';
+    if (order.settlement_state === 'settled') settlement = order.route_account_id ? 'Settled by Razorpay' : 'Transferred to shop';
     else if (order.settlement_state === 'pending') settlement = 'Settlement pending';
-    else if (hold) settlement = order.payout_id ? 'In payout request' : order.release_requested_at ? 'Release needs confirmation' : 'Held';
+    else if (hold) settlement = order.payout_id ? 'In payout request' : order.release_requested_at ? 'Release needs confirmation' : 'Ready for payout';
     if (order.transfer_state === 'failed') settlement = 'Transfer failed';
     if (order.transfer_state === 'reversed') settlement = 'Transfer reversed';
     if (order.transfer_state === 'partially_reversed') settlement = 'Transfer partly reversed';
@@ -94,14 +94,20 @@ export async function financePage({ api, workspace, money, time, escape, notify,
   </section>` : '';
   const accountStatus = data.route
     ? (admin ? 'Route settlement' : data.connected ? 'Shop settlement account linked' : 'Awaiting a linked Razorpay account')
-    : 'Company merchant checkout';
+    : (admin ? 'Company merchant settlement' : data.payoutConfigured ? 'UPI / bank payout ready' : 'Add UPI or bank details under Bank settings');
   const listedShops = section === 'shops' ? `<section class="panel finance-panel">
     <div class="finance-heading"><h2>Listed shops</h2></div>
     <div class="table-wrap"><table class="finance-table">
-      <thead><tr><th>Shop</th><th>Shop status</th><th>Razorpay account</th>${canLink ? '<th>Actions</th>' : ''}</tr></thead>
+      <thead><tr><th>Shop</th><th>Shop status</th><th>${data.route ? 'Razorpay account' : 'Payout destination'}</th>${canLink ? '<th>Actions</th>' : ''}</tr></thead>
       <tbody>${data.shops.map(shop => `<tr><td><strong>${escape(shop.name)}</strong></td><td>${escape(shop.status)}</td>
-        <td>${shop.bank_review_id ? 'Bank verification pending' : shop.enabled ? 'Verified' : shop.account_id ? 'Disabled' : 'Awaiting setup'}
-          ${shop.account_id ? `<span class="finance-subline">Ending ${escape(shop.account_id.slice(-6))}</span>` : ''}
+        <td>${data.route
+          ? `${shop.bank_review_id ? 'Bank verification pending' : shop.enabled ? 'Verified' : shop.account_id ? 'Disabled' : 'Awaiting setup'}
+             ${shop.account_id ? `<span class="finance-subline">Ending ${escape(shop.account_id.slice(-6))}</span>` : ''}`
+          : `${shop.payout_method === 'bank'
+            ? `Bank account${shop.payout_account_last4 ? ` ••••${escape(shop.payout_account_last4)}` : ''}${shop.payout_bank_name ? ` (${escape(shop.payout_bank_name)})` : ''}`
+            : shop.payout_upi_id
+            ? `UPI · ${escape(shop.payout_upi_id)}`
+            : 'Not set'}`}
         </td>
         ${canLink ? `<td><button class="secondary small" data-edit-finance-shop="${escape(shop.id)}">${shop.enabled ? 'Edit settings' : 'Verify account'}</button>
           ${shop.bank_review_id ? `<button class="secondary small" data-bank-decline="${escape(shop.bank_review_id)}">Decline bank review</button>` : ''}</td>` : ''}

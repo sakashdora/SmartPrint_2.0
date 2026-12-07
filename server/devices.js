@@ -472,11 +472,11 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
 
     let [device] = connectorId
       ? await db.query(
-          "SELECT id, name, active, color, duplex, cap_source FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) AND (connector_id = $3 OR connector_id IS NULL) ORDER BY CASE WHEN connector_id = $3 THEN 0 ELSE 1 END, active DESC LIMIT 1",
+          "SELECT id, name, active, color, duplex, cap_source, heartbeat, connector_id FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) AND (connector_id = $3 OR connector_id IS NULL) ORDER BY CASE WHEN connector_id = $3 THEN 0 ELSE 1 END, active DESC LIMIT 1",
           [shop.id, printerName, connectorId]
         )
       : await db.query(
-          'SELECT id, name, active, color, duplex, cap_source FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) ORDER BY active DESC LIMIT 1',
+          'SELECT id, name, active, color, duplex, cap_source, heartbeat, connector_id FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) ORDER BY active DESC LIMIT 1',
           [shop.id, printerName]
         );
     const secret = token();
@@ -495,9 +495,11 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     } else {
       const keep = device.cap_source === 'manual' && !manual;
       const color = keep ? device.color : capability('color') ?? device.color, duplex = keep ? device.duplex : capability('duplex') ?? device.duplex;
-      // If previously disconnected (active=0), reactivate immediately and set the new token;
-      // if already active, keep the current key working via pendingKeys until the connector checks in.
-      if (Number(device.active) === 0) {
+      const beatMs = device.heartbeat ? Date.parse(device.heartbeat) : NaN;
+      const isOnlineSameConn = Number(device.active) === 1 && (!connectorId || device.connector_id === connectorId) && Number.isFinite(beatMs) && Date.now() - beatMs <= 180000;
+      // Rotate token immediately when reactivating, adopting an old system's dead/offline printer, or changing connectors;
+      // only defer to pendingKeys when an actively online connector on the same PC is refreshing.
+      if (!isOnlineSameConn) {
         await db.query(
           'UPDATE devices SET name=$1, token=$2, active=1, heartbeat=NULL, health=NULL, health_detail=NULL, health_checked=NULL, health_source=NULL, color=$3, duplex=$4, cap_source=$5, port_name=COALESCE($6,port_name), driver_name=COALESCE($7,driver_name), connection_type=COALESCE($8,connection_type), is_default=$9, paper_sizes=COALESCE($10,paper_sizes), resolution_dpi=COALESCE($11,resolution_dpi), machine_name=COALESCE($12,machine_name), connector_id=COALESCE($13,connector_id), connector_version=COALESCE($14,connector_version) WHERE id=$15',
           [printerName, digest(secret), color, duplex, manual || keep ? 'manual' : 'driver', portName, driverName, connectionType, isDefault, paperSizes, resolutionDpi, machineName, connectorId, connectorVersion, device.id]

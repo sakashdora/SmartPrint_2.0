@@ -621,8 +621,6 @@ export function adminDashboard({ view, shops, events, stats, filter, escape, bad
   const suspendedShopsCount = stats?.shops?.suspended ?? suspended.length;
   const ordersTotal = stats?.orders?.total ?? 0;
   const ordersToday = stats?.orders?.today ?? 0;
-  const devicesOnline = stats?.devices?.online ?? 0;
-  const devicesTotal = stats?.devices?.total ?? 0;
 
   return `
     <div class="admin-header-wrapper">
@@ -657,7 +655,7 @@ export function adminDashboard({ view, shops, events, stats, filter, escape, bad
           <div class="metric-card-icon-wrap icon-blue">
             ${icon('users')}
           </div>
-          <span class="trend-badge trend-blue">${devicesOnline} / ${devicesTotal} devices online</span>
+          <span class="trend-badge trend-blue">${totalShopsCount ? `${activeShopsCount} / ${totalShopsCount} live` : 'Online'}</span>
         </div>
         <span class="metric-card-label">Active shops</span>
         <strong class="metric-card-value">${activeShopsCount}</strong>

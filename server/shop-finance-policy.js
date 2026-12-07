@@ -26,6 +26,10 @@ export function shopFinancePolicy({ db, config, audit }) {
   }
 
   function requireMode() {
+    if (!config.payments) throw fail(409, 'Configure Razorpay payments before changing these settings.');
+  }
+
+  function requireRouteMode() {
     if (!config.payments || !config.route) throw fail(409, 'Configure company Razorpay Route before changing these settings.');
   }
 
@@ -77,11 +81,66 @@ export function shopFinancePolicy({ db, config, audit }) {
     app.get('/api/owner/online-payments/bank', async (req, res) => {
       const shop = await ownerShop(req);
       const [destination] = await db.query('SELECT account_id,enabled,verified_at FROM shop_route_accounts WHERE shop_id=$1 AND mode=$2', [shop.id, config.paymentMode]);
+      const [payoutDest] = await db.query('SELECT shop_id,method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id]);
+      const [fallbackPayment] = !payoutDest ? await db.query('SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1', [shop.id]) : [];
       const reviews = await db.query('SELECT id,status,account_id,requested_at,reviewed_at,reason FROM shop_bank_reviews WHERE shop_id=$1 AND mode=$2 ORDER BY requested_at DESC,id DESC LIMIT 25', [shop.id, config.paymentMode]);
-      res.json({ destination: destination ?? null, reviews });
+      const effectiveDest = payoutDest ? {
+        method: payoutDest.method,
+        upi_id: payoutDest.upi_id || null,
+        account_holder: payoutDest.account_holder || null,
+        bank_name: payoutDest.bank_name || null,
+        account_number_last4: payoutDest.account_number ? String(payoutDest.account_number).slice(-4) : null,
+        ifsc: payoutDest.ifsc || null,
+        updated_at: payoutDest.updated_at
+      } : fallbackPayment?.upi_id ? {
+        method: 'upi',
+        upi_id: fallbackPayment.upi_id,
+        account_holder: fallbackPayment.payee || null,
+        bank_name: null,
+        account_number_last4: null,
+        ifsc: null,
+        inherited: true
+      } : null;
+      res.json({ destination: destination ?? null, payoutDestination: effectiveDest, route: config.route, reviews });
     });
     app.post('/api/owner/online-payments/bank', async (req, res) => {
-      requireMode();
+      if (!config.route) {
+        const shop = await ownerShop(req);
+        const method = req.body.method === 'bank' ? 'bank' : 'upi';
+        const upiId = method === 'upi' ? String(req.body.upiId ?? req.body.upi_id ?? '').trim() : null;
+        const accountHolder = String(req.body.accountHolder ?? req.body.account_holder ?? '').trim();
+        const bankName = String(req.body.bankName ?? req.body.bank_name ?? '').trim();
+        const accountNumber = method === 'bank' ? String(req.body.accountNumber ?? req.body.account_number ?? '').replace(/\s+/g, '') : null;
+        const ifsc = method === 'bank' ? String(req.body.ifsc ?? '').trim().toUpperCase() : null;
+        if (method === 'upi' && !/^[a-zA-Z0-9._-]{2,80}@[a-zA-Z0-9]{2,40}$/.test(upiId)) {
+          throw fail(400, 'Enter a valid UPI ID (example: shop@okaxis).');
+        }
+        if (method === 'bank' && (accountHolder.length < 2 || accountHolder.length > 100 || !/^[0-9]{6,22}$/.test(accountNumber) || !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc))) {
+          throw fail(400, 'Enter valid account holder name, 6-22 digit account number, and 11-character IFSC.');
+        }
+        const savedAt = now();
+        await db.transaction(async tx => {
+          await tx.query(`INSERT INTO shop_payout_destinations (shop_id,method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+            ON CONFLICT(shop_id) DO UPDATE SET method=excluded.method,upi_id=excluded.upi_id,account_holder=excluded.account_holder,
+            bank_name=excluded.bank_name,account_number=excluded.account_number,ifsc=excluded.ifsc,updated_at=excluded.updated_at`,
+          [shop.id, method, upiId, accountHolder || null, bankName || null, accountNumber, ifsc, savedAt]);
+          await audit(tx, req.user.id, 'payout_destination.updated', shop.id);
+        });
+        return res.json({
+          ok: true,
+          payoutDestination: {
+            method,
+            upi_id: upiId,
+            account_holder: accountHolder || null,
+            bank_name: bankName || null,
+            account_number_last4: accountNumber ? accountNumber.slice(-4) : null,
+            ifsc,
+            updated_at: savedAt
+          }
+        });
+      }
+      requireRouteMode();
       const shop = await ownerShop(req);
       const id = randomUUID();
       await db.transaction(async tx => {
@@ -100,7 +159,7 @@ export function shopFinancePolicy({ db, config, audit }) {
       res.status(201).json({ id });
     });
     app.post('/api/admin/online-payments/bank/:id/decline', async (req, res) => {
-      requireMode();
+      requireRouteMode();
       const reason = String(req.body.reason ?? '').trim();
       if (reason.length < 5 || reason.length > 300) throw fail(400, 'Enter a reason between 5 and 300 characters.');
       const shopId = await db.transaction(async tx => {
