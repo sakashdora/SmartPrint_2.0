@@ -136,7 +136,10 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['devices', 'connector_version', 'TEXT'],
             ['devices', 'queue_jobs', 'INTEGER DEFAULT 0'],
             ['orders', 'target_device_id', 'TEXT'],
-            ['shop_route_accounts', 'fee_bps', 'INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000)']
+            ['shop_route_accounts', 'fee_bps', 'INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000)'],
+            ['shop_payout_requests', 'transfer_reference', 'TEXT'],
+            ['shop_payout_requests', 'transferred_at', 'TEXT'],
+            ['shop_payout_requests', 'transferred_by', 'TEXT']
           ]) {
             try {
               await client.query(`SAVEPOINT sp_${table}_${column}`);
@@ -216,6 +219,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE orders ADD COLUMN target_device_id TEXT;"); } catch {}
       try { sqlite.exec("DROP INDEX IF EXISTS devices_shop_active_name;"); } catch {}
       try { sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1;"); } catch {}
+      try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transfer_reference TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transferred_at TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transferred_by TEXT;"); } catch {}
     }),
     close: () => sqlite.close(),
     transaction: fn => serial(async () => {

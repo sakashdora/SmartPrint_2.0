@@ -29,6 +29,64 @@ export async function financeSupplement({ api, base, section, page, data, money,
   }
   if (section === 'bank') {
     const result = await api(base + '/bank');
+    if (!result.route && !data.route) {
+      const pd = result.payoutDestination;
+      const activeMethod = pd?.method === 'bank' ? 'bank' : 'upi';
+      return {
+        html: `<section class="panel finance-panel"><h2>Bank &amp; UPI payout settings</h2>
+          <p class="muted">Online customer payments are collected by SmartPrint via Razorpay and transferred to your saved UPI ID or bank account after you submit a payout request.</p>
+          ${pd ? `<div class="notice-inline" style="margin-bottom:14px;">
+            <strong>Current payout destination:</strong>
+            ${pd.method === 'bank'
+              ? `${escape(pd.account_holder || '')} · ${escape(pd.bank_name || 'Bank')} · Ending ••••${escape(pd.account_number_last4 || '')} · IFSC ${escape(pd.ifsc || '')}`
+              : `UPI ID <code>${escape(pd.upi_id || '')}</code>${pd.inherited ? ' (from shop payment settings — click Save to confirm)' : ''}`}
+          </div>` : ''}
+          <form id="finance-payout-dest-form">
+            <div class="fields">
+              <label class="field">Transfer method
+                <select name="method" id="payout-dest-method">
+                  <option value="upi" ${activeMethod === 'upi' ? 'selected' : ''}>UPI ID (GPay, PhonePe, Paytm, BHIM)</option>
+                  <option value="bank" ${activeMethod === 'bank' ? 'selected' : ''}>Bank Account (NEFT / IMPS)</option>
+                </select>
+              </label>
+              <label class="field" data-dest-field="upi">UPI ID<input name="upiId" value="${escape(pd?.upi_id || '')}" placeholder="shop@okaxis" maxlength="120"></label>
+              <label class="field" data-dest-field="bank">Account holder name<input name="accountHolder" value="${escape(pd?.account_holder || '')}" maxlength="100"></label>
+              <label class="field" data-dest-field="bank">Bank name<input name="bankName" value="${escape(pd?.bank_name || '')}" maxlength="100"></label>
+              <label class="field" data-dest-field="bank">Account number<input name="accountNumber" placeholder="${pd?.account_number_last4 ? `••••${escape(pd.account_number_last4)} (enter full number to update)` : 'Enter account number'}" maxlength="22" autocomplete="off"></label>
+              <label class="field" data-dest-field="bank">IFSC code<input name="ifsc" value="${escape(pd?.ifsc || '')}" placeholder="SBIN0001234" maxlength="11" style="text-transform:uppercase"></label>
+            </div>
+            <button type="submit" class="primary">Save payout destination</button>
+          </form>
+        </section>`,
+        bind() {
+          const form = document.querySelector('#finance-payout-dest-form');
+          const methodSel = document.querySelector('#payout-dest-method');
+          const syncFields = () => {
+            const isBank = methodSel.value === 'bank';
+            form.querySelectorAll('[data-dest-field="upi"]').forEach(el => { el.hidden = isBank; });
+            form.querySelectorAll('[data-dest-field="bank"]').forEach(el => { el.hidden = !isBank; });
+          };
+          methodSel.onchange = syncFields;
+          syncFields();
+          form.onsubmit = event => {
+            event.preventDefault();
+            const fd = new FormData(form);
+            busy(event.submitter, async () => {
+              await api(base + '/bank', { method: 'POST', body: {
+                method: fd.get('method'),
+                upiId: fd.get('upiId'),
+                accountHolder: fd.get('accountHolder'),
+                bankName: fd.get('bankName'),
+                accountNumber: fd.get('accountNumber'),
+                ifsc: fd.get('ifsc')
+              } });
+              notify('Payout destination saved.');
+              await reload();
+            });
+          };
+        }
+      };
+    }
     return {
       html: `<section class="panel finance-panel"><h2>Bank &amp; payout settings</h2>
         <p>${result.destination?.enabled ? 'Verified Razorpay destination' : 'Bank verification required'}
@@ -55,7 +113,7 @@ export async function financeSupplement({ api, base, section, page, data, money,
     return {
       html: `<section class="panel finance-panel"><h2>Platform fee rules</h2>
         <p class="muted">A shop rule overrides the company rule. Once a Razorpay order is created, its fee is fixed.</p>
-        ${data.route && data.mode !== 'disabled' ? `<form id="finance-fee-rule"><div class="fields">
+        ${data.mode !== 'disabled' ? `<form id="finance-fee-rule"><div class="fields">
           <label class="field">Scope<select name="shopId"><option value="">Company default</option>
             ${data.shops.map(shop => `<option value="${escape(shop.id)}">${escape(shop.name)}</option>`).join('')}</select></label>
           <label class="field">Percentage<input name="percentage" type="number" min="0" max="99.99" step="0.01" value="0" required></label>

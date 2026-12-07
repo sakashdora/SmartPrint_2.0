@@ -23,10 +23,11 @@ export function shopLedger({ db }) {
     if (!order) return;
 
     const gross = Number(order.amount);
-    const net = order.route_account_id ? Number(order.transfer_amount) : 0;
-    const fee = order.route_account_id ? gross - net : 0;
+    const hasSplit = Boolean(order.route_account_id || (order.transfer_amount !== null && order.transfer_amount !== undefined && Number(order.transfer_amount) > 0));
+    const net = hasSplit ? Number(order.transfer_amount) : 0;
+    const fee = hasSplit ? gross - net : 0;
     if (!Number.isSafeInteger(gross) || gross <= 0 || !Number.isSafeInteger(net) || net < 0 || net > gross ||
-        (order.route_account_id && net === 0)) throw new Error('Invalid captured shop financial amounts.');
+        (hasSplit && net === 0)) throw new Error('Invalid captured shop financial amounts.');
 
     const balances = new Map();
     const adjust = (account, delta) => balances.set(account, (balances.get(account) ?? 0) + delta);
@@ -51,7 +52,7 @@ export function shopLedger({ db }) {
     }
 
     if (!entries.length) {
-      if (order.route_account_id) {
+      if (hasSplit) {
         await post('capture:shop', 'gateway_clearing', 'shop_pending', net, order.payment_id);
         await post('capture:fee', 'gateway_clearing', 'platform_fee', fee, order.payment_id);
       } else {
@@ -74,7 +75,7 @@ export function shopLedger({ db }) {
     if (refunded > previousRefund) {
       const delta = refunded - previousRefund;
       const source = order.refund_reference ?? order.payment_id;
-      if (!order.route_account_id) {
+      if (!hasSplit) {
         await post(`refund:${refunded}:merchant`, 'merchant_collections', 'gateway_clearing', delta, source);
       } else {
         const feeDelta = ratio(refunded, fee, gross) - ratio(previousRefund, fee, gross);
@@ -92,7 +93,7 @@ export function shopLedger({ db }) {
     const recoveryDelta = Math.min(Math.max(0, Number(order.reversed_amount) - previousRecovery), Math.max(0, -(balances.get('shop_recovery') ?? 0)));
     await post(`recovery:${previousRecovery + recoveryDelta}`, 'gateway_clearing', 'shop_recovery', recoveryDelta, order.settlement_id ?? order.payment_id);
 
-    if (!order.route_account_id) return;
+    if (!hasSplit) return;
     const held = order.payout_hold || order.payout_state === 'review' || order.disputed || order.refund_pending ||
       order.refund_state && order.refund_state !== 'rejected' || refunded || Number(order.reversed_amount) ||
       order.review_reason || !['awaiting_payment','queued','printing','awaiting_confirmation','completed'].includes(order.status) ||

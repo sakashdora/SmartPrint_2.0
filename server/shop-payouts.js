@@ -1,37 +1,58 @@
+import { createNotification } from './notifications.js';
+
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const now = () => new Date().toISOString();
 const retryAfter = () => new Date(Date.now() + 120_000).toISOString();
 const batchLimit = 25;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const isRouteAccount = id => /^acc_[A-Za-z0-9_]{1,64}$/.test(String(id || ''));
 
 const cleanOrder = `o.status='completed' AND o.payment='paid' AND f.transfer_state='processed'
   AND f.reversed_amount=0 AND f.review_reason IS NULL
   AND EXISTS (SELECT id FROM transactions WHERE order_id=o.id AND shop_id=o.shop_id AND method='online' AND amount=o.amount)
-  AND EXISTS (SELECT account_id FROM shop_route_accounts WHERE shop_id=o.shop_id AND mode=f.mode AND enabled=1 AND account_id=f.route_account_id)
+  AND (f.route_account_id IS NULL OR EXISTS (SELECT account_id FROM shop_route_accounts WHERE shop_id=o.shop_id AND mode=f.mode AND enabled=1 AND account_id=f.route_account_id))
   AND NOT EXISTS (SELECT order_id FROM order_refund_requests WHERE order_id=o.id AND state<>'rejected')
   AND NOT EXISTS (SELECT id FROM order_gateway_refunds WHERE order_id=o.id AND state IN ('pending','processed'))
   AND NOT EXISTS (SELECT id FROM order_gateway_disputes WHERE order_id=o.id AND state<>'won')`;
 const availableOrder = `${cleanOrder} AND f.settlement_state='on_hold' AND f.release_requested_at IS NULL
-  AND f.route_account_id IS NOT NULL AND f.transfer_amount>0
+  AND f.transfer_amount>0
   AND NOT EXISTS (SELECT order_id FROM shop_payout_items WHERE order_id=o.id AND state<>'declined')`;
 const amounts = rows => rows.reduce((total, row) => ({
   gross: total.gross + row.gross, fee: total.fee + row.gross - row.net, net: total.net + row.net
 }), { gross: 0, fee: 0, net: 0 });
 
 export function shopPayouts({ db, config, audit, release, syncLedger }) {
-  const configured = () => config.payments && Boolean(process.env.RAZORPAY_WEBHOOK_SECRET);
+  const configured = () => config.payments && (config.route ? Boolean(process.env.RAZORPAY_WEBHOOK_SECRET) : true);
   function requireMode(mode = config.paymentMode) {
-    if (!configured()) throw fail(503, 'Configure Razorpay checkout and its webhook before processing payouts.');
+    if (!configured()) throw fail(503, 'Configure Razorpay checkout before processing payouts.');
     if (mode !== config.paymentMode) throw fail(409, 'Use the Razorpay mode shown on this payout to process it.');
+  }
+
+  async function payoutDestinationOf(q, shopId, { maskAccount = false } = {}) {
+    const [dest] = await q.query('SELECT method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shopId]);
+    if (dest) {
+      return {
+        method: dest.method,
+        upi_id: dest.upi_id || null,
+        account_holder: dest.account_holder || null,
+        bank_name: dest.bank_name || null,
+        account_number: dest.account_number ? (maskAccount ? `••••${String(dest.account_number).slice(-4)}` : dest.account_number) : null,
+        ifsc: dest.ifsc || null,
+        updated_at: dest.updated_at
+      };
+    }
+    const [fallback] = await q.query("SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1 AND COALESCE(upi_id,'')<>''", [shopId]);
+    if (!fallback) return null;
+    return { method: 'upi', upi_id: fallback.upi_id, account_holder: fallback.payee || null, bank_name: null, account_number: null, ifsc: null, inherited: true };
   }
 
   async function available(shopId) {
     if (!configured()) return [];
     const rows = await db.query(`SELECT b.* FROM (
-      SELECT f.route_account_id AS account_id,o.id AS order_id,o.amount AS gross,f.transfer_amount AS net,
-        SUM(f.transfer_amount) OVER (PARTITION BY f.route_account_id) AS available_net,
-        COUNT(*) OVER (PARTITION BY f.route_account_id) AS available_count,
-        ROW_NUMBER() OVER (PARTITION BY f.route_account_id ORDER BY o.created,o.id) AS row_number
+      SELECT COALESCE(f.route_account_id, 'merchant:' || o.shop_id) AS account_id,o.id AS order_id,o.amount AS gross,f.transfer_amount AS net,
+        SUM(f.transfer_amount) OVER (PARTITION BY COALESCE(f.route_account_id, 'merchant:' || o.shop_id)) AS available_net,
+        COUNT(*) OVER (PARTITION BY COALESCE(f.route_account_id, 'merchant:' || o.shop_id)) AS available_count,
+        ROW_NUMBER() OVER (PARTITION BY COALESCE(f.route_account_id, 'merchant:' || o.shop_id) ORDER BY o.created,o.id) AS row_number
       FROM orders o JOIN order_gateway_finance f ON f.order_id=o.id
       WHERE o.shop_id=$1 AND f.mode=$2 AND ${availableOrder}
     ) b WHERE b.row_number<=$3 ORDER BY b.account_id,b.row_number`, [shopId, config.paymentMode, batchLimit]);
@@ -52,6 +73,7 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
     if (!Number.isSafeInteger(page) || page < 1 || page > 100000) throw fail(400, 'Invalid payout page.');
     const offset = values.push((page - 1) * 25);
     const requests = await db.query(`SELECT p.id,p.shop_id,p.mode,p.account_id,p.decision,p.gross,p.fee,p.net,p.created,p.decided_at,p.decision_reason,
+      p.transfer_reference,p.transferred_at,
       s.name AS shop_name,h.reason AS hold_reason,COUNT(i.order_id) AS order_count,
       SUM(CASE WHEN f.transfer_state='reversed' THEN 1 ELSE 0 END) AS reversed_count,
       CASE WHEN EXISTS (SELECT id FROM audit WHERE target=p.id AND action='payout.cancelled') THEN 1 ELSE 0 END AS cancelled,
@@ -87,7 +109,8 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
     if (!payout) throw fail(404, 'Payout request not found.');
     const orders = await db.query(`SELECT i.order_id,i.gross,i.net,i.state,i.error_message,f.transfer_id,f.settlement_id,f.settlement_state,f.review_reason
       FROM shop_payout_items i JOIN order_gateway_finance f ON f.order_id=i.order_id WHERE i.payout_id=$1 ORDER BY i.order_id`, [id]);
-    return { ...payout, orders };
+    const payoutDestination = isRouteAccount(payout.account_id) ? null : await payoutDestinationOf(db, payout.shop_id, { maskAccount: Boolean(shopId) });
+    return { ...payout, payoutDestination, orders };
   }
 
   async function counts() {
@@ -110,7 +133,8 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
   async function request(shopId, actor, body) {
     requireMode();
     const { requestId, accountId, orderIds, expectedGross, expectedFee, expectedNet } = body;
-    if (!uuid.test(String(requestId)) || typeof accountId !== 'string' || !/^acc_[A-Za-z0-9_]{1,64}$/.test(accountId) ||
+    const validAccount = typeof accountId === 'string' && (isRouteAccount(accountId) || accountId === `merchant:${shopId}`);
+    if (!uuid.test(String(requestId)) || !validAccount ||
         !Array.isArray(orderIds) || orderIds.length < 1 || orderIds.length > batchLimit ||
         orderIds.some(id => typeof id !== 'string' || !id || id.length > 100) || new Set(orderIds).size !== orderIds.length ||
         ![expectedGross, expectedFee, expectedNet].every(Number.isSafeInteger)) throw fail(400, 'Refresh the available payout and try again.');
@@ -128,10 +152,13 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
               Number(existing.gross) === expectedGross && Number(existing.fee) === expectedFee && Number(existing.net) === expectedNet) return;
           throw fail(409, 'This payout request ID is already in use.');
         }
+        if (!isRouteAccount(accountId) && !(await payoutDestinationOf(tx, shopId))) {
+          throw fail(409, 'Add your UPI ID or bank account under Bank settings before requesting a payout.');
+        }
         for (const id of ids) await tx.query('UPDATE orders SET id=id WHERE id=$1 AND shop_id=$2', [id, shopId]);
         const selected = await tx.query(`SELECT o.id AS order_id,o.amount AS gross,f.transfer_amount AS net
           FROM orders o JOIN order_gateway_finance f ON f.order_id=o.id
-          WHERE o.shop_id=$1 AND f.mode=$2 AND f.route_account_id=$3 AND o.id IN (${slots}) AND ${availableOrder}`, params);
+          WHERE o.shop_id=$1 AND f.mode=$2 AND COALESCE(f.route_account_id, 'merchant:' || o.shop_id)=$3 AND o.id IN (${slots}) AND ${availableOrder}`, params);
         const totals = amounts(selected);
         if (selected.length !== ids.length || totals.gross !== expectedGross || totals.fee !== expectedFee || totals.net !== expectedNet) {
           throw fail(409, 'The eligible orders or amounts changed. Refresh the payout preview.');
@@ -166,9 +193,12 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
   async function decide(id, body, actor, ownerShopId = null) {
     const { decision, confirmed, expectedNet } = body;
     const reason = String(body.reason ?? '').trim();
+    const transferReference = String(body.transferReference ?? '').trim();
     const decisions = ownerShopId ? ['cancel'] : ['approve', 'decline', 'hold', 'resume'];
     if (confirmed !== true || !decisions.includes(decision)) throw fail(400, 'Confirm your payout decision.');
     if (['decline','hold'].includes(decision) && (reason.length < 5 || reason.length > 300)) throw fail(400, 'Enter a reason between 5 and 300 characters.');
+    let kickRoute = false;
+    let settledNotice = null;
     await db.transaction(async tx => {
       const [payout] = await tx.query('UPDATE shop_payout_requests SET id=id WHERE id=$1 RETURNING *', [id]);
       if (!payout || (ownerShopId && payout.shop_id !== ownerShopId)) throw fail(404, 'Payout request not found.');
@@ -190,24 +220,63 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
         requireMode(payout.mode);
         if (hold) throw fail(409, 'Resume review of this payout before approving it.');
         if (expectedNet !== Number(payout.net)) throw fail(409, 'The net amount does not match the request. Review it again.');
+        const routePayout = isRouteAccount(payout.account_id);
+        if (!routePayout && !/^[A-Za-z0-9._-]{4,80}$/.test(transferReference)) {
+          throw fail(400, 'Enter the UPI/bank transfer reference or UTR (4-80 characters).');
+        }
         const [eligible] = await tx.query(`SELECT COUNT(*) AS count FROM shop_payout_items i
           JOIN orders o ON o.id=i.order_id JOIN order_gateway_finance f ON f.order_id=o.id
-          WHERE i.payout_id=$1 AND i.state='reserved' AND o.shop_id=$2 AND f.mode=$3 AND f.route_account_id=$4
+          WHERE i.payout_id=$1 AND i.state='reserved' AND o.shop_id=$2 AND f.mode=$3 AND COALESCE(f.route_account_id, 'merchant:' || o.shop_id)=$4
             AND i.gross=o.amount AND i.net=f.transfer_amount AND f.settlement_state='on_hold' AND ${cleanOrder}`,
         [id, payout.shop_id, payout.mode, payout.account_id]);
         if (!items.length || Number(eligible.count) !== items.length) throw fail(409, 'An order needs review. Decline this request so the shop can request the remaining eligible orders.');
-        await tx.query("UPDATE shop_payout_items SET next_attempt=$1 WHERE payout_id=$2 AND state='reserved'", [now(), id]);
+        if (routePayout) {
+          await tx.query("UPDATE shop_payout_items SET next_attempt=$1 WHERE payout_id=$2 AND state='reserved'", [now(), id]);
+          await tx.query('UPDATE shop_payout_requests SET decision=$1,decided_by=$2,decided_at=$3,decision_reason=NULL WHERE id=$4', ['approved', actor, now(), id]);
+          await audit(tx, actor, 'payout.approved', id);
+          for (const item of items) await syncLedger(tx, item.order_id);
+          kickRoute = true;
+        } else {
+          const ts = now();
+          await tx.query("UPDATE shop_payout_items SET state='released',next_attempt=NULL WHERE payout_id=$1 AND state='reserved'", [id]);
+          const orderIds = items.map(item => item.order_id);
+          const slots = orderIds.map((_, idx) => '$' + (idx + 3)).join(',');
+          await tx.query(
+            `UPDATE order_gateway_finance
+             SET settlement_state='settled',settlement_id=$1,release_requested_at=COALESCE(release_requested_at,$2),checked_at=$2
+             WHERE route_account_id IS NULL AND order_id IN (${slots})`,
+            [transferReference, ts, ...orderIds]
+          );
+          await tx.query(
+            `UPDATE shop_payout_requests SET decision='approved',decided_by=$1,decided_at=$2,decision_reason=NULL,
+              transfer_reference=$3,transferred_at=$2,transferred_by=$1 WHERE id=$4`,
+            [actor, ts, transferReference, id]
+          );
+          await audit(tx, actor, 'payout.transferred', id);
+          for (const item of items) await syncLedger(tx, item.order_id);
+          settledNotice = { shopId: payout.shop_id, net: Number(payout.net), fee: Number(payout.fee), transferReference };
+        }
+        return;
       } else {
         await tx.query("UPDATE shop_payout_items SET state='declined',next_attempt=NULL WHERE payout_id=$1 AND state='reserved'", [id]);
         if (hold) await tx.query('DELETE FROM shop_payout_holds WHERE payout_id=$1', [id]);
       }
-      const status = decision === 'approve' ? 'approved' : 'declined';
-      const decisionReason = decision === 'cancel' ? 'Cancelled by shop' : decision === 'decline' ? reason : null;
+      const status = 'declined';
+      const decisionReason = decision === 'cancel' ? 'Cancelled by shop' : reason;
       await tx.query('UPDATE shop_payout_requests SET decision=$1,decided_by=$2,decided_at=$3,decision_reason=$4 WHERE id=$5', [status, actor, now(), decisionReason, id]);
       await audit(tx, actor, `payout.${decision === 'cancel' ? 'cancelled' : status}`, id);
       for (const item of items) await syncLedger(tx, item.order_id);
     });
-    if (decision === 'approve') kick();
+    if (kickRoute) kick();
+    if (settledNotice) {
+      createNotification(db, {
+        shopId: settledNotice.shopId,
+        eventType: 'finance.payout_transferred',
+        title: 'Payout transferred',
+        body: `₹${(settledNotice.net / 100).toFixed(2)} transferred after ₹${(settledNotice.fee / 100).toFixed(2)} platform charge. Ref: ${settledNotice.transferReference}`,
+        data: { payoutId: id, transferReference: settledNotice.transferReference }
+      }).catch(() => {});
+    }
     return detail(id);
   }
 
@@ -217,7 +286,7 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
     working = true;
     try {
       const items = await db.query(`SELECT i.payout_id,i.order_id,p.decided_by FROM shop_payout_items i JOIN shop_payout_requests p ON p.id=i.payout_id
-        WHERE p.decision='approved' AND p.mode=$1 AND i.state IN ('reserved','sending') AND i.next_attempt<=$2
+        WHERE p.decision='approved' AND p.mode=$1 AND p.account_id LIKE 'acc_%' AND i.state IN ('reserved','sending') AND i.next_attempt<=$2
         ORDER BY i.next_attempt,i.order_id LIMIT 8`, [config.paymentMode, now()]);
       await Promise.all(items.map(async item => {
         const lease = retryAfter();
@@ -272,7 +341,11 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
   function routes(app, { ownerShop }) {
     app.get('/api/owner/payout-requests', async (req, res) => {
       const shop = await ownerShop(req);
-      res.json({ available: await available(shop.id), ...await list({ shopId: shop.id, page: req.query.page }) });
+      res.json({
+        available: await available(shop.id),
+        payoutDestination: await payoutDestinationOf(db, shop.id, { maskAccount: true }),
+        ...await list({ shopId: shop.id, page: req.query.page })
+      });
     });
     app.get('/api/owner/payout-requests/:id', async (req, res) => res.json(await detail(req.params.id, (await ownerShop(req)).id)));
     app.post('/api/owner/payout-requests', async (req, res) => {

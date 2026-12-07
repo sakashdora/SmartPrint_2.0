@@ -239,6 +239,14 @@ export const migrations = [
       }
       await tx.query("CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1");
     }
+  },
+  {
+    id: '0027_single_merchant_payouts',
+    description: 'Shop payout destinations and admin transfer reference tracking for single-merchant settlements',
+    async up(tx) {
+      await tx.query('SELECT shop_id, method FROM shop_payout_destinations LIMIT 1');
+      await tx.query('SELECT transfer_reference, transferred_at, transferred_by FROM shop_payout_requests LIMIT 1');
+    }
   }
 ];
 

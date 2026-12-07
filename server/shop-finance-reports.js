@@ -42,7 +42,7 @@ export function shopFinanceReports({ db, config, audit, ledger, gateway, require
       WHERE f.mode=$1 AND (f.review_reason IS NOT NULL OR o.status='payment_review' OR f.transfer_state IN ('failed','reversed','partially_reversed')
         OR (o.payment='pending' AND o.provider_order IS NOT NULL AND o.created<=$2)
         OR (t.id IS NOT NULL AND NOT EXISTS (SELECT id FROM shop_finance_postings WHERE order_id=o.id))
-        OR (f.settlement_state='settled' AND be.settlement_id IS NULL)
+        OR (f.route_account_id IS NOT NULL AND f.settlement_state='settled' AND be.settlement_id IS NULL)
         OR (f.settlement_state='pending' AND f.release_requested_at<=$3)
         OR EXISTS (SELECT id FROM order_gateway_disputes WHERE order_id=o.id AND state<>'won')
         OR EXISTS (SELECT id FROM audit WHERE target=o.id AND action='payment.additional_capture_requires_review'))

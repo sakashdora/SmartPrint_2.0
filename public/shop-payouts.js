@@ -19,16 +19,26 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
   const batches = result.available ?? [];
   const available = batches.reduce((total, batch) => total + batch.availableNet, 0);
   const requests = new Map();
+  const dest = result.payoutDestination;
+  const destLabel = dest
+    ? (dest.method === 'bank'
+      ? `Bank ${dest.bank_name ? dest.bank_name + ' ' : ''}${dest.account_number || ''}`
+      : `UPI ${dest.upi_id}`)
+    : 'Not configured (set in Bank settings)';
   const balance = !admin ? `<section class="panel finance-balance" aria-label="Available payout">
     <header class="finance-heading"><div><h2>Available to request</h2><strong class="finance-total">${money(available)}</strong></div></header>
-    <p class="muted">${batches.length ? 'Completed prints with verified held transfers are ready to request.' :
-      'A paid order becomes available after the shop confirms the print and Razorpay verifies its held transfer.'}</p>
-    ${batches.map((batch, index) => `<div class="finance-batch">
+    <p class="muted">${batches.length ? 'Completed online/UPI prints are ready to request after platform fees.' :
+      'A paid online/UPI order becomes available as soon as the physical print is confirmed completed.'}</p>
+    ${batches.map((batch, index) => {
+      const isRoute = batch.accountId.startsWith('acc_');
+      const batchTarget = isRoute ? `Linked account ending ${escape(batch.accountId.slice(-6))}` : `Payout to: ${escape(destLabel)}`;
+      return `<div class="finance-batch">
       <div><strong>${batch.orderIds.length} ${batch.orderIds.length === 1 ? 'order' : 'orders'}</strong>
-      <div class="muted small">Linked account ending ${escape(batch.accountId.slice(-6))}${batch.availableCount > batch.orderIds.length ? ` · ${batch.availableCount} eligible` : ''}</div></div>
+      <div class="muted small">${batchTarget}${batch.availableCount > batch.orderIds.length ? ` · ${batch.availableCount} eligible` : ''}</div></div>
       ${moneySummary(batch.gross, batch.fee, batch.net)}
-      <button class="primary" type="button" data-payout-request="${index}">Request payout</button>
-    </div>`).join('')}
+      <button class="primary" type="button" data-payout-request="${index}" ${!isRoute && !dest ? 'disabled title="Save UPI ID or Bank Account under Bank settings first"' : ''}>Request payout</button>
+    </div>`;
+    }).join('')}
   </section>` : '';
   const filters = admin ? `<form id="payout-filters" class="finance-filters">
     <label class="field">Shop<select name="shop"><option value="">All shops</option>
@@ -48,7 +58,7 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
     <td class="finance-number" data-label="Fee">${money(payout.fee)}</td>
     <td class="finance-number" data-label="Net"><strong>${money(payout.net)}</strong></td>
     <td>${status(statuses[payout.status], payout.status)}
-      <span class="finance-subline">${payout.settledCount} of ${payout.orderCount} settled</span></td>
+      <span class="finance-subline">${payout.settledCount} of ${payout.orderCount} settled${payout.transfer_reference ? ` · Ref ${escape(payout.transfer_reference)}` : ''}</span></td>
     <td><button class="secondary small" type="button" data-payout-detail="${escape(payout.id)}">${admin && payout.decision === 'requested' ? 'Review' : 'Details'}</button></td>
   </tr>`).join('');
 
@@ -119,17 +129,30 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
         const path = `${base}/${encodeURIComponent(button.dataset.payoutDetail)}`;
         const payout = await api(path);
         const canProcess = payout.mode === data.mode;
+        const isRoute = payout.account_id.startsWith('acc_');
+        const pDest = payout.payoutDestination;
+        const destBlock = !isRoute ? `<div class="notice-inline" style="margin:10px 0;">
+          <strong>Transfer destination:</strong>
+          ${pDest
+            ? (pDest.method === 'bank'
+              ? `${escape(pDest.account_holder || '')} · ${escape(pDest.bank_name || 'Bank')} · A/C <code>${escape(pDest.account_number || '')}</code> · IFSC <code>${escape(pDest.ifsc || '')}</code>`
+              : `UPI ID <code>${escape(pDest.upi_id || '')}</code>${pDest.account_holder ? ` (${escape(pDest.account_holder)})` : ''}`)
+            : 'No payout destination saved yet'}
+        </div>` : '';
         const controls = admin && payout.decision === 'requested'
-          ? `<div class="finance-actions">${canProcess && !payout.hold_reason ? '<button class="primary" type="button" id="payout-approve">Approve release</button>' : ''}
+          ? `${!isRoute && canProcess && !payout.hold_reason ? `<label class="field" style="margin-top:10px;">UPI / Bank Transfer Reference (UTR)<input id="payout-transfer-ref" required minlength="4" maxlength="80" placeholder="e.g. UTR1234567890" autocomplete="off"></label>` : ''}
+            <div class="finance-actions">${canProcess && !payout.hold_reason ? `<button class="primary" type="button" id="payout-approve">${isRoute ? 'Approve release' : 'Approve & mark transferred'}</button>` : ''}
             ${payout.hold_reason ? '<button type="button" id="payout-resume" class="secondary">Resume review</button>' : '<button type="button" id="payout-hold" class="secondary">Put on hold</button>'}
             <button type="button" id="payout-decline" class="secondary">Decline</button></div>`
-          : admin && canProcess && payout.orders.some(order => order.state === 'review')
+          : admin && isRoute && canProcess && payout.orders.some(order => order.state === 'review')
           ? '<button class="secondary" id="payout-retry">Reconcile and retry releases</button>'
           : !admin && payout.decision === 'requested' ? '<button class="secondary" id="payout-cancel">Cancel request</button>' : '';
         present(admin ? payout.shop_name : `Payout #${payout.id.slice(0, 8).toUpperCase()}`, `
-          <p class="muted">${escape(time(payout.created))} · ${payout.mode === 'live' ? 'Live Mode' : 'Test Mode'} · Account ending ${escape(payout.account_id.slice(-6))}</p>
+          <p class="muted">${escape(time(payout.created))} · ${payout.mode === 'live' ? 'Live Mode' : 'Test Mode'} · ${isRoute ? `Account ending ${escape(payout.account_id.slice(-6))}` : 'Platform merchant transfer'}</p>
           ${status(statuses[payout.status], payout.status)}
           ${moneySummary(payout.gross, payout.fee, payout.net)}
+          ${destBlock}
+          ${payout.transfer_reference ? `<p class="muted"><strong>Transfer reference / UTR:</strong> <code>${escape(payout.transfer_reference)}</code></p>` : ''}
           ${payout.decision_reason ? `<p class="muted">${escape(payout.decision_reason)}</p>` : ''}
           ${payout.hold_reason ? `<p class="muted">${escape(payout.hold_reason)}</p>` : ''}
           <div class="table-wrap"><table class="finance-table"><thead><tr><th>Order</th><th class="finance-number">Net</th><th>Settlement</th></tr></thead>
@@ -140,11 +163,11 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
               ${order.error_message || order.review_reason ? `<span class="finance-subline">${escape(order.error_message || order.review_reason)}</span>` : ''}
             </td></tr>`).join('')}</tbody></table></div>
           ${controls}`);
-        const decide = async (decision, reason) => {
-          await api(`${path}/decision`, { method: 'POST', body: { decision, reason, confirmed: true, expectedNet: payout.net } });
+        const decide = async (decision, reason, transferReference) => {
+          await api(`${path}/decision`, { method: 'POST', body: { decision, reason, ...(transferReference ? { transferReference } : {}), confirmed: true, expectedNet: payout.net } });
           dialog.close();
           const messages = {
-            approve: 'Payout approved. Razorpay releases will be checked in the background.',
+            approve: isRoute ? 'Payout approved. Razorpay releases will be checked in the background.' : 'Payout marked transferred and settled.',
             decline: 'Payout declined. Eligible orders are available again.',
             hold: 'Payout put on hold.', resume: 'Payout review resumed.'
           };
@@ -152,7 +175,18 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
           await reload();
         };
         const approve = document.querySelector('#payout-approve');
-        if (approve) approve.onclick = () => dialogAction(approve, () => decide('approve'));
+        if (approve) approve.onclick = () => {
+          const refEl = document.querySelector('#payout-transfer-ref');
+          const ref = refEl ? refEl.value.trim() : undefined;
+          if (!isRoute && (!ref || ref.length < 4)) {
+            const err = dialog.querySelector('#payout-dialog-error');
+            err.textContent = 'Enter the UPI/bank transfer reference or UTR (at least 4 characters).';
+            err.hidden = false;
+            refEl?.focus();
+            return;
+          }
+          dialogAction(approve, () => decide('approve', null, ref));
+        };
         const hold = document.querySelector('#payout-hold');
         if (hold) hold.onclick = () => {
           const reason = prompt('Why are you placing this payout on hold?');

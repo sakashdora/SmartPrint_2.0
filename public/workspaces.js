@@ -331,8 +331,8 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
       ${order.payment_attempt_failed ? '<p class="notice-inline" role="status">A payment attempt did not go through. You can retry here. If money was debited, check this receipt before paying again.</p>' : ''}
       ${paymentMode === 'disabled'
         ? '<p class="muted">Online checkout is currently unavailable. If you already paid, check this receipt again or contact the shop.</p>'
-        : `<p class="muted">${paymentMode === 'test' ? 'Use Razorpay’s test payment details. No real money is charged.' : 'Your order moves to the print queue as soon as Razorpay confirms payment.'}</p>
-           <button id="pay-online-btn" type="button" class="primary wide">Pay ${money(order.amount)} with Razorpay</button>`}
+        : `<p class="muted">${paymentMode === 'test' ? 'Use Razorpay’s test UPI or card details. No real money is charged.' : 'Pay via UPI (GPay, PhonePe, Paytm, QR), card, or netbanking. Printing starts automatically as soon as payment completes.'}</p>
+           <button id="pay-online-btn" type="button" class="primary wide">Pay ${money(order.amount)} with Razorpay UPI / Card</button>`}
       <p class="inline-error" id="online-pay-error" role="alert"></p>
     </section>`;
   }
@@ -419,7 +419,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           if (delay) await new Promise(resolve => setTimeout(resolve, delay));
           const result = await api(`/api/orders/${receipt.id}/payment/verify`, { method: 'POST', token: receipt.token, body });
           if (result.verified) {
-            notify(result.status === 'payment_review' ? 'Payment verified. Contact the shop for help with this order.' : 'Payment verified.');
+            notify(result.status === 'payment_review' ? 'Payment verified. Contact the shop for help with this order.' : 'Payment verified! Your document has been sent to the printer automatically.');
             refresh();
             return;
           }

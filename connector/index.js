@@ -57,11 +57,15 @@ export function loadConfig() {
 const saveConfig = cfg => writeFile(settingsPath, JSON.stringify(cfg, null, 2), 'utf8');
 
 let config = normalizeConfig(loadConfig());
-const CONNECTOR_VERSION = '3.1.1';
+const CONNECTOR_VERSION = '3.1.2';
 const machineName = hostname();
 const machineId = createHash('sha256').update(`${machineName}|${process.platform}|${process.arch}`).digest('hex').slice(0, 24);
-if (!config.ConnectorId) {
-  config = { ...config, ConnectorId: randomUUID() };
+if (config.MachineId && config.MachineId !== machineId) {
+  // settings.json was copied from another PC (e.g. a backup/OneDrive sync after a dead PC): start clean on this machine.
+  config = normalizeConfig({ ...config, MachineId: machineId, ConnectorId: randomUUID(), Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
+  await saveConfig(config).catch(() => { });
+} else if (!config.ConnectorId || !config.MachineId) {
+  config = { ...config, ConnectorId: config.ConnectorId || randomUUID(), MachineId: machineId };
   await saveConfig(config).catch(() => { });
 }
 const connectorId = config.ConnectorId;
@@ -98,9 +102,9 @@ async function checkPrinterExists(name) {
   return false;
 }
 
-// Ensure SumatraPDF is ready or fall back to the native spooler
-let sumatra = process.env.SUMATRA_PATH || config.Sumatra;
-if (!sumatra || !existsSync(sumatra)) sumatra = await ensureSumatraPDF();
+// Resolve SumatraPDF asynchronously after the local HTTP bridge is already listening so a fresh PC never hangs for 2 minutes.
+let sumatra = process.env.SUMATRA_PATH || config.Sumatra || null;
+if (sumatra && !existsSync(sumatra)) sumatra = null;
 
 // ---- one worker per linked printer -------------------------------------------------------------------------------
 const workers = new Map(); // lower-case printer name -> worker
@@ -120,7 +124,7 @@ function makeWorker(name, token) {
         shopId = res.shopId;
         shopName = res.shopName || shopName;
         const cur = normalizeConfig(loadConfig());
-        saveConfig({ ...cur, ShopId: shopId, ShopName: shopName }).catch(() => { });
+        saveConfig({ ...cur, MachineId: machineId, ShopId: shopId, ShopName: shopName }).catch(() => { });
       }
     }
   });
@@ -152,8 +156,6 @@ async function resolveConfiguredPrinters() {
     workers.set(keyOf(name), makeWorker(name, entry.Token));
   }
 }
-await resolveConfiguredPrinters();
-if (!workers.size) log('[Connector] Not linked yet. Open SmartPrint > Printers on this PC and click Connect on each printer you want to use.');
 
 // ---- this PC's printers, for the Printers page ---------------------------------------------------------------------
 // Real printers with driver-verified capabilities. Software printers (PDF, OneNote, PaperPort ...) are left out.
@@ -163,12 +165,13 @@ async function collectLocalPrinters({ maxAge = 15000, includeVirtual = false } =
   if (process.platform !== 'win32') return [];
   if (Date.now() - lastScan.at < maxAge && !includeVirtual) return lastScan.list;
   let rawWindows = [];
+  let scanErr = null;
   try {
     rawWindows = await getWindowsPrinters({ throwOnError: true });
     lastScan.error = null;
   } catch (err) {
-    lastScan.error = err.message || 'Windows printer scan failed.';
-    return lastScan.list;
+    scanErr = err.message || 'Windows printer scan failed.';
+    lastScan.error = scanErr;
   }
   const printers = [];
   const driverCounts = new Map();
@@ -206,6 +209,19 @@ async function collectLocalPrinters({ maxAge = 15000, includeVirtual = false } =
       resolutionDpi: null,
       verified: false
     });
+  }
+  if (!printers.length) {
+    try {
+      const regList = await registryPrinters();
+      if (regList.length) {
+        printers.push(...regList);
+        lastScan.error = null;
+      } else if (scanErr) {
+        return lastScan.list;
+      }
+    } catch {
+      if (scanErr) return lastScan.list;
+    }
   }
   for (const p of printers) {
     p.duplicateDriverCount = p.isVirtual ? 1 : (driverCounts.get(p.driverName.toLowerCase()) || 1);
@@ -306,7 +322,7 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ connectorId, machineName, version: CONNECTOR_VERSION }),
-    signal: AbortSignal.timeout(20000)
+    signal: AbortSignal.timeout(35000)
   }).catch(err => ({ ok: false, status: err.message }));
   if (!check.ok) throw Object.assign(new Error(`The SmartPrint server did not accept this device key (${check.status}).`), { status: 400 });
   const beatData = await check.json().catch(() => ({}));
@@ -316,13 +332,14 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
   if (!name) throw Object.assign(new Error('Choose a printer to connect.'), { status: 400 });
   if (process.platform === 'win32') {
     const installed = await getWindowsPrinters();
-    const exact = installed.find(p => keyOf(p.Name) === keyOf(name));
+    const list = installed.length ? installed : (await registryPrinters().catch(() => [])).map(p => ({ Name: p.name }));
+    const exact = list.find(p => keyOf(p.Name) === keyOf(name));
     if (exact) name = exact.Name;
-    else if (installed.length) throw Object.assign(new Error(`"${name}" is not installed in Windows on this PC. Install its driver, then click Scan again.`), { status: 400 });
+    else if (list.length) throw Object.assign(new Error(`"${name}" is not installed in Windows on this PC. Install its driver, then click Scan again.`), { status: 400 });
   }
   const prevConfig = loadConfig();
   const prevShopId = prevConfig.ShopId || shopId;
-  config = upsertPrinter(prevConfig, { url: target, name, token, shopId: resolvedShopId, shopName: resolvedShopName, replace });
+  config = { ...upsertPrinter(prevConfig, { url: target, name, token, shopId: resolvedShopId, shopName: resolvedShopName, replace }), ConnectorId: connectorId, MachineId: machineId };
   await saveConfig(config);
   const keepKeys = new Set(config.Printers.map(p => keyOf(p.Name)));
   if (replace || target !== base || (prevShopId && resolvedShopId && prevShopId !== resolvedShopId)) {
@@ -376,7 +393,7 @@ async function release() {
   const prevShop = shopName || base;
   shopId = null;
   shopName = null;
-  config = normalizeConfig({ ...loadConfig(), Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
+  config = normalizeConfig({ ...loadConfig(), ConnectorId: connectorId, MachineId: machineId, Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
   await saveConfig(config);
   log(`[Connector] Released connector ownership from ${prevShop}. Ready for pairing.`);
   return { released: true };
@@ -386,9 +403,8 @@ log('============================================================');
 log(`       SmartPrint Windows Shop Connector · v${CONNECTOR_VERSION}          `);
 log('============================================================');
 log(`  Server URL  : ${base}`);
-log(`  Printers    : ${workers.size ? [...workers.values()].map(w => w.name).join(', ') : '(none linked yet)'}`);
-log(`  Print Engine: ${sumatra ? 'SumatraPDF Portable (' + sumatra + ')' : 'Native Windows Print Spooler'}`);
-log(`  Status      : ${workers.size ? `ONLINE · Listening for shop print jobs on ${workers.size} printer${workers.size === 1 ? '' : 's'}...` : 'Waiting to be linked from the SmartPrint Printers page'}`);
+log(`  Printers    : ${config.Printers.length ? config.Printers.map(p => p.Name).join(', ') : '(none linked yet)'}`);
+log(`  Print Engine: ${sumatra ? 'SumatraPDF Portable (' + sumatra + ')' : 'Native Windows Print Spooler (SumatraPDF checking in background)'}`);
 try {
   await startBridge({
     state: () => {
@@ -487,6 +503,21 @@ let running = true;
 process.on('SIGINT', () => { running = false; cleanupPid(); console.log('\nStopping connector...'); });
 process.on('SIGTERM', () => { running = false; cleanupPid(); console.log('\nStopping connector...'); });
 process.on('exit', cleanupPid);
+
+// Resolve linked printers, SumatraPDF engine, and stale spooler cleanup after the HTTP bridge is live.
+await resolveConfiguredPrinters();
+if (!workers.size) log('[Connector] Not linked yet. Open SmartPrint > Printers on this PC and click Connect on each printer you want to use.');
+else log(`  Status      : ONLINE · Listening for shop print jobs on ${workers.size} printer${workers.size === 1 ? '' : 's'}...`);
+if (!sumatra) {
+  ensureSumatraPDF().then(resolved => {
+    if (resolved) {
+      sumatra = resolved;
+      const cur = normalizeConfig(loadConfig());
+      saveConfig({ ...cur, Sumatra: resolved }).catch(() => { });
+      log(`[Connector] SumatraPDF ready: ${resolved}`);
+    }
+  }).catch(() => { });
+}
 
 // Old SmartPrint jobs still waiting in a Windows queue would all print when a cable is plugged back in.
 const clearStale = () => clearStaleConnectorJobs(root, { log }).catch(() => 0);
