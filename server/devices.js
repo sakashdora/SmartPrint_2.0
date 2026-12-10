@@ -10,6 +10,7 @@ import { logEvent } from './logger.js';
 import { classifyConnection, guessCapabilities, detectManufacturer } from './printer-capabilities.js';
 import { createNotification } from './notifications.js';
 import { printerSupports, evaluateDevice, classifyPrinterHealth, describeAbilities } from './printer-health.js';
+import { buildConnectorZip, connectorBundlePayload, CONNECTOR_VERSION, CONNECTOR_BUNDLE_HASH } from './connector-bundle.js';
 
 const runExec = promisify(execFile);
 const now = () => new Date().toISOString();
@@ -331,6 +332,8 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const nowMs = Date.now();
     res.json({
       shop: { id: shop.id, name: shop.name, slug: shop.slug },
+      latestConnectorVersion: CONNECTOR_VERSION,
+      connectorBundleHash: CONNECTOR_BUNDLE_HASH,
       connectors: rows.map(c => {
         const beat = c.last_heartbeat ? Date.parse(c.last_heartbeat) : NaN;
         const online = c.status === 'active' && Number.isFinite(beat) && nowMs - beat <= 180000;
@@ -338,6 +341,20 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       }),
       ...(checkId ? { conflict } : {})
     });
+  });
+
+  app.get('/api/owner/connector/download', owner, async (req, res) => {
+    const rawProto = String(req.get('x-forwarded-proto') || req.protocol || (req.secure ? 'https' : 'http')).split(',')[0].trim();
+    const proto = rawProto === 'https' ? 'https' : 'http';
+    const host = String(req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().replace(/[^\w.:-]/g, '');
+    const origin = host ? `${proto}://${host}` : '';
+    const zip = buildConnectorZip({ origin });
+    res.set({
+      'Content-Type': 'application/zip',
+      'Content-Disposition': 'attachment; filename="SmartPrint-Connector.zip"',
+      'Cache-Control': 'no-store'
+    });
+    res.send(zip);
   });
 
   app.post('/api/owner/connectors/pairing-token', owner, async (req, res) => {
@@ -868,13 +885,22 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       ).catch(() => { });
     }
     // Respond immediately so device heartbeats are fast (<5ms) and never timeout
-    res.json({ ok: true, shopId: req.device.shop_id, shopName: shop?.name || null });
+    res.json({
+      ok: true,
+      shopId: req.device.shop_id,
+      shopName: shop?.name || null,
+      latestConnectorVersion: CONNECTOR_VERSION,
+      connectorBundleHash: CONNECTOR_BUNDLE_HASH
+    });
     // Run cleanup asynchronously in background if overdue
     db.query("SELECT last_success FROM worker_status WHERE id='cleanup'").then(([worker]) => {
       if (!worker || Date.now() - Date.parse(worker.last_success) > 60000) {
         maintenance().catch(() => { });
       }
     }).catch(() => { });
+  });
+  app.get('/api/device/connector/bundle', async (req, res) => {
+    res.json(connectorBundlePayload());
   });
   app.post('/api/device/release', async (req, res) => {
     const connId = req.body?.connectorId ? String(req.body.connectorId).trim().slice(0, 100) : req.device.connector_id;

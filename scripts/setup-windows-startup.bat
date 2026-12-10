@@ -36,7 +36,11 @@ if %ERRORLEVEL% EQU 0 (
     echo [Notice] Elevated task creation requires administrator privileges.
     echo Falling back to Windows Startup Folder...
     set "STARTUP_VBS=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\SmartPrintConnector.vbs"
-    copy /y "%VBS_PATH%" "!STARTUP_VBS!" >nul
+    (
+      echo Set WshShell = CreateObject^("WScript.Shell"^)
+      echo WshShell.CurrentDirectory = "%REPO_DIR%"
+      echo WshShell.Run "node.exe --env-file-if-exists=.env ""%REPO_DIR%\connector\index.js""", 0, False
+    ) > "!STARTUP_VBS!" 2>nul
     if %ERRORLEVEL% EQU 0 (
         echo [Success] Installed background launcher into Windows Startup folder:
         echo   "!STARTUP_VBS!"

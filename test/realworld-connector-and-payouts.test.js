@@ -4,7 +4,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { boot, pdf } from './helpers/edu.js';
 import { adminDashboard } from '../public/dashboards.js';
-import { createBridgeHandler } from '../connector/local-bridge.js';
+import { createBridgeHandler, isTrustedOrigin } from '../connector/local-bridge.js';
 
 test('Dead PC -> New PC connector switch, stale heartbeat token rotation, and local bridge readiness', async t => {
   const { db, call } = await boot(t);
@@ -292,4 +292,135 @@ test('Live Razorpay UPI auto-print, platform fee deduction, shop payout request,
   // Settled manual payout should not appear as an unmatched settlement discrepancy
   const recon = (await call('/api/admin/online-payments/reconciliation?mode=live', { cookie: admin })).body;
   assert.equal(recon.cases.filter(c => c.id === ord.body.id).length, 0);
+});
+
+test('Connector bridge trusts deployed Render origins, allows localhost fallback, and CSP permits both', async t => {
+  assert.equal(isTrustedOrigin('https://smartprint.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://smartprint-v2.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://smartprint-ieks.onrender.com'), true);
+  assert.equal(isTrustedOrigin('http://localhost:3000'), true);
+  assert.equal(isTrustedOrigin('https://evil.example.com'), false);
+
+  const { db } = await boot(t);
+  void db;
+  const srv = await import('../server/index.js').then(async ({ createApp }) => {
+    const svc = await createApp({ database: await import('../server/db.js').then(m => m.openDatabase({ url: null, path: ':memory:' })) });
+    const s = svc.app.listen(0, '127.0.0.1');
+    await new Promise(r => s.once('listening', r));
+    t.after(async () => { await new Promise(r => s.close(r)); await svc.close(); });
+    return `http://127.0.0.1:${s.address().port}`;
+  });
+  const res = await fetch(`${srv}/api/health`);
+  const csp = res.headers.get('content-security-policy') || '';
+  assert.match(csp, /http:\/\/127\.0\.0\.1:17631/);
+  assert.match(csp, /http:\/\/localhost:17631/);
+
+  // Simulate fallback when 127.0.0.1 is blocked or targetAddressSpace rejects and http://localhost:17631 succeeds
+  const { renderPrinterConnectPage } = await import('../public/printer-connect.js');
+  const { stopUpdates } = await import('../public/live.js');
+  const prev = { fetch: globalThis.fetch, document: globalThis.document, location: globalThis.location };
+  t.after(() => { stopUpdates(); Object.assign(globalThis, prev); });
+
+  const calls = [];
+  globalThis.location = { origin: 'https://smartprint.onrender.com' };
+  globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, hidden: false, activeElement: null };
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), addr: init.targetAddressSpace ?? null });
+    if (String(url).startsWith('http://127.0.0.1:17631')) throw new TypeError('Failed to fetch');
+    return Response.json({ app: 'smartprint-connector', connectorId: 'fallback-c1', linked: false, printers: [{ name: 'USB Printer', isWired: true }] });
+  };
+
+  let html = '';
+  const api = async path => path === '/api/owner/devices' ? [] : path === '/api/owner/printers/scan' ? [] : { shop: { id: 's1', name: 'Shop' }, connectors: [] };
+  await renderPrinterConnectPage({ api, workspace: h => { html = h; }, escape: v => String(v ?? ''), notify: () => {} });
+  assert.ok(calls.some(c => c.url.startsWith('http://localhost:17631')), 'connectorCall falls back to http://localhost:17631');
+  assert.match(html, /USB Printer/);
+});
+
+test('1-click Connector ZIP download pre-configures origin, and auto-updater verifies checksums atomically', async t => {
+  const { mkdtempSync, readFileSync: rf, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { inflateRawSync } = await import('node:zlib');
+  const { applyConnectorBundle, computeBundleHash } = await import('../connector/updater.js');
+  const { CONNECTOR_VERSION, CONNECTOR_BUNDLE_HASH, CONNECTOR_FILES } = await import('../server/connector-bundle.js');
+
+  const { base, call } = await boot(t);
+  const owner = (await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: 'SmartPrintDemo!2026' } })).cookie;
+
+  // Unauthenticated download is blocked
+  const anon = await fetch(`${base}/api/owner/connector/download`);
+  assert.equal(anon.status, 401);
+
+  // Authenticated owner downloads pre-configured ZIP with X-Forwarded-Host origin
+  const dl = await fetch(`${base}/api/owner/connector/download`, {
+    headers: {
+      Cookie: owner,
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'custom-shop.onrender.com'
+    }
+  });
+  assert.equal(dl.status, 200);
+  assert.equal(dl.headers.get('content-type'), 'application/zip');
+  assert.match(dl.headers.get('content-disposition') || '', /SmartPrint-Connector\.zip/);
+  const zipBuf = Buffer.from(await dl.arrayBuffer());
+  assert.equal(zipBuf.readUInt32LE(0), 0x04034b50, 'Valid ZIP local file header signature');
+
+  // Parse local ZIP entries and decompress .env + package.json to verify validity
+  const extracted = new Map();
+  let off = 0;
+  while (off + 30 <= zipBuf.length && zipBuf.readUInt32LE(off) === 0x04034b50) {
+    const compSize = zipBuf.readUInt32LE(off + 18);
+    const nameLen = zipBuf.readUInt16LE(off + 26);
+    const extraLen = zipBuf.readUInt16LE(off + 28);
+    const name = zipBuf.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+    const compData = zipBuf.subarray(off + 30 + nameLen + extraLen, off + 30 + nameLen + extraLen + compSize);
+    extracted.set(name, inflateRawSync(compData).toString('utf8'));
+    off += 30 + nameLen + extraLen + compSize;
+  }
+  assert.ok(extracted.has('package.json'));
+  assert.equal(JSON.parse(extracted.get('package.json')).type, 'module');
+  assert.match(extracted.get('.env') || '', /SMARTPRINT_URL=https:\/\/custom-shop\.onrender\.com/);
+  assert.match(extracted.get('.env') || '', /SMARTPRINT_TRUSTED_ORIGINS=https:\/\/custom-shop\.onrender\.com/);
+  for (const rel of CONNECTOR_FILES) assert.ok(extracted.has(rel), `ZIP contains ${rel}`);
+
+  // Device heartbeat exposes bundleHash & bundle endpoint returns verifiable bundle
+  const dev = await call('/api/owner/printers/autoconnect', { method: 'POST', cookie: owner, body: { name: 'Updater Printer' } });
+  const beat = await call('/api/device/heartbeat', { method: 'POST', bearer: dev.body.token });
+  assert.equal(beat.status, 200);
+  assert.equal(beat.body.latestConnectorVersion, CONNECTOR_VERSION);
+  assert.equal(beat.body.connectorBundleHash, CONNECTOR_BUNDLE_HASH);
+
+  assert.equal((await call('/api/device/connector/bundle')).status, 401);
+  const bundleRes = await call('/api/device/connector/bundle', { bearer: dev.body.token });
+  assert.equal(bundleRes.status, 200);
+  assert.equal(bundleRes.body.bundleHash, CONNECTOR_BUNDLE_HASH);
+
+  // Apply bundle into isolated temp directory and verify hashes & tampering rejection
+  const sandboxDir = mkdtempSync(join(tmpdir(), 'sp-conn-upd-'));
+  const applied = await applyConnectorBundle(bundleRes.body, { appRoot: sandboxDir });
+  assert.equal(applied.changed, CONNECTOR_FILES.length);
+  assert.equal(computeBundleHash(sandboxDir), CONNECTOR_BUNDLE_HASH);
+  assert.ok(existsSync(join(sandboxDir, 'connector/index.js')));
+  assert.match(rf(join(sandboxDir, 'connector/index.js'), 'utf8'), /createAutoUpdater/);
+
+  // Re-applying identical bundle makes 0 file writes
+  const second = await applyConnectorBundle(bundleRes.body, { appRoot: sandboxDir });
+  assert.equal(second.changed, 0);
+
+  // Tampered checksum or path traversal must reject cleanly
+  await assert.rejects(
+    applyConnectorBundle({
+      ...bundleRes.body,
+      files: bundleRes.body.files.map((f, i) => i === 0 ? { ...f, content: '// tampered' } : f)
+    }, { appRoot: sandboxDir }),
+    /Checksum mismatch/
+  );
+  await assert.rejects(
+    applyConnectorBundle({
+      ...bundleRes.body,
+      files: bundleRes.body.files.map((f, i) => i === 0 ? { ...f, path: '../evil.js' } : f)
+    }, { appRoot: sandboxDir }),
+    /Unexpected file/
+  );
 });

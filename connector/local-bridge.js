@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 // from the dashboard to the connector, so the owner never copies a key or a command.
 export const BRIDGE_PORT = Number(process.env.SMARTPRINT_BRIDGE_PORT) || 17631;
 export const DEFAULT_TRUSTED_ORIGINS = [
+  'https://smartprint.onrender.com',
   'https://smartprint-2-0.onrender.com',
   'https://smartprint-ieks.onrender.com'
 ];
@@ -17,6 +18,7 @@ const originOf = value => { try { return new URL(value).origin; } catch { return
 export function isTrustedOrigin(origin, { base = '', extra = [] } = {}) {
   if (!origin || origin === 'null') return false;
   if (/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)) return true;
+  if (/^https:\/\/smartprint[a-z0-9-]*\.onrender\.com$/i.test(origin)) return true;
   if (originOf(base) === origin) return true;
   return [...DEFAULT_TRUSTED_ORIGINS, ...extra].map(originOf).includes(origin);
 }
@@ -50,8 +52,8 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
         if (!trusted) return send(403, { error: 'Origin not allowed.' });
         res.writeHead(204, {
           'Access-Control-Allow-Origin': origin,
-          'Access-Control-Allow-Methods': 'GET, POST',
-          'Access-Control-Allow-Headers': 'Content-Type',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': req.headers['access-control-request-headers'] || 'Content-Type',
           'Access-Control-Allow-Private-Network': 'true',
           'Access-Control-Max-Age': '600',
           Vary: 'Origin'
@@ -71,7 +73,8 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
           app: 'smartprint-connector',
           version: 3,
           connectorId: s.connectorId || null,
-          connectorVersion: s.connectorVersion || '3.1.1',
+          connectorVersion: s.connectorVersion || '3.1.2',
+          bundleHash: s.bundleHash || null,
           machineId: s.machineId || null,
           machineName: s.machineName || null,
           shopId: s.shopId || null,
@@ -146,9 +149,21 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
 }
 
 export function startBridge(connector, { port = BRIDGE_PORT, extraOrigins = [], log = console.log } = {}) {
-  const server = createServer(createBridgeHandler(connector, { extraOrigins }));
+  const handler = createBridgeHandler(connector, { extraOrigins });
+  const server = createServer(handler);
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => { server.off('error', reject); log(`  Dashboard link: http://127.0.0.1:${port} (this PC only)`); resolve(server); });
+    server.listen(port, '127.0.0.1', () => {
+      server.off('error', reject);
+      // Also bind IPv6 loopback on best-effort basis so http://localhost:<port> answers immediately when Windows resolves localhost to ::1.
+      try {
+        const v6 = createServer(handler);
+        v6.on('error', () => { });
+        v6.listen(port, '::1');
+        server.once('close', () => { try { v6.close(); } catch { } });
+      } catch { }
+      log(`  Dashboard link: http://127.0.0.1:${port} (this PC only)`);
+      resolve(server);
+    });
   });
 }
