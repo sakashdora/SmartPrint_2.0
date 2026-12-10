@@ -330,11 +330,15 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       }
     }
     const nowMs = Date.now();
+    const configuredInstallerUrl = String(process.env.CONNECTOR_INSTALLER_URL || '').trim();
+    const installerUrl = /^(none|disabled|off)$/i.test(configuredInstallerUrl)
+      ? null
+      : (configuredInstallerUrl || 'https://github.com/sakashdora/SmartPrint_2.0/releases/latest/download/SmartPrint-Setup.exe');
     res.json({
       shop: { id: shop.id, name: shop.name, slug: shop.slug },
       latestConnectorVersion: CONNECTOR_VERSION,
       connectorBundleHash: CONNECTOR_BUNDLE_HASH,
-      installerUrl: process.env.CONNECTOR_INSTALLER_URL || null,
+      installerUrl,
       connectors: rows.map(c => {
         const beat = c.last_heartbeat ? Date.parse(c.last_heartbeat) : NaN;
         const online = c.status === 'active' && Number.isFinite(beat) && nowMs - beat <= 180000;
