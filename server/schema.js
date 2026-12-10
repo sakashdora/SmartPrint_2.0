@@ -16,9 +16,17 @@ CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL 
 CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1, heartbeat TEXT, color INTEGER NOT NULL DEFAULT 0, duplex INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, paused_note TEXT, cap_source TEXT, health TEXT, health_detail TEXT, health_checked TEXT, health_source TEXT, det_color INTEGER, det_duplex INTEGER, det_at TEXT, port_name TEXT, driver_name TEXT, connection_type TEXT, is_default INTEGER NOT NULL DEFAULT 0, paper_sizes TEXT DEFAULT '[]', resolution_dpi INTEGER, machine_name TEXT, connector_id TEXT, connector_version TEXT, queue_jobs INTEGER DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1;
-CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), machine_id TEXT, machine_name TEXT, version TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')), last_heartbeat TEXT, last_scan TEXT, created TEXT NOT NULL, revoked_at TEXT);
+CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), machine_id TEXT, machine_name TEXT, version TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')), token_hash TEXT UNIQUE, drivers_json TEXT DEFAULT '[]', last_heartbeat TEXT, last_scan TEXT, created TEXT NOT NULL, revoked_at TEXT);
 CREATE INDEX IF NOT EXISTS connectors_shop ON connectors(shop_id, status);
-CREATE TABLE IF NOT EXISTS connector_pairings (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), token_hash TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used_at TEXT, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS connector_pairings (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), token_hash TEXT NOT NULL UNIQUE, link_code TEXT, expires TEXT NOT NULL, used_at TEXT, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS connector_commands (
+  id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), connector_id TEXT NOT NULL REFERENCES connectors(id),
+  type TEXT NOT NULL CHECK(type IN ('scan','connect-printer','disconnect-printer','add-network-printer','set-default')),
+  payload TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','claimed','done','failed')),
+  result TEXT, error TEXT, created TEXT NOT NULL, expires TEXT NOT NULL, completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS connector_commands_due ON connector_commands(connector_id, state, created);
 CREATE TABLE IF NOT EXISTS print_leases (order_id TEXT PRIMARY KEY REFERENCES orders(id), device_id TEXT NOT NULL REFERENCES devices(id), token TEXT NOT NULL, expires TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'claimed', detail TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS refunds (order_id TEXT PRIMARY KEY REFERENCES orders(id), shop_id TEXT NOT NULL REFERENCES shops(id), amount INTEGER NOT NULL, method TEXT NOT NULL, state TEXT NOT NULL, reference TEXT, reason TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS shop_route_accounts (

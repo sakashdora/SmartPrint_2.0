@@ -424,3 +424,156 @@ test('1-click Connector ZIP download pre-configures origin, and auto-updater ver
     /Unexpected file/
   );
 });
+
+test('Cloud-Relay zero-loopback auto-pairing, 6-digit link code, remote commands, and UI control without localhost', async t => {
+  const { inflateRawSync } = await import('node:zlib');
+  const { base, call } = await boot(t);
+  const owner = (await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: 'SmartPrintDemo!2026' } })).cookie;
+
+  // 1. Download ZIP and extract baked SMARTPRINT_PAIRING_TOKEN from .env
+  const dl = await fetch(`${base}/api/owner/connector/download`, {
+    headers: { Cookie: owner, 'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'shop.smartprint.test' }
+  });
+  assert.equal(dl.status, 200);
+  const zipBuf = Buffer.from(await dl.arrayBuffer());
+  let envContent = '';
+  let off = 0;
+  while (off + 30 <= zipBuf.length && zipBuf.readUInt32LE(off) === 0x04034b50) {
+    const compSize = zipBuf.readUInt32LE(off + 18);
+    const nameLen = zipBuf.readUInt16LE(off + 26);
+    const extraLen = zipBuf.readUInt16LE(off + 28);
+    const name = zipBuf.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+    const compData = zipBuf.subarray(off + 30 + nameLen + extraLen, off + 30 + nameLen + extraLen + compSize);
+    if (name === '.env') envContent = inflateRawSync(compData).toString('utf8');
+    off += 30 + nameLen + extraLen + compSize;
+  }
+  const tokMatch = envContent.match(/SMARTPRINT_PAIRING_TOKEN=([A-Za-z0-9_-]+)/);
+  assert.ok(tokMatch, 'Downloaded .env includes baked pairing token');
+  const bakedToken = tokMatch[1];
+
+  // 2. Connector registers over outbound HTTPS using baked token
+  const reg = await call('/api/connector/register', {
+    method: 'POST',
+    body: { pairingToken: bakedToken, connectorId: 'relay-pc-1', machineId: 'm-r1', machineName: 'COUNTER-RELAY', version: '3.2.0' }
+  });
+  assert.equal(reg.status, 200);
+  assert.ok(reg.body.connectorToken);
+  const connToken = reg.body.connectorToken;
+
+  // Single-use pairing token cannot be replayed
+  assert.equal((await call('/api/connector/register', {
+    method: 'POST',
+    body: { pairingToken: bakedToken, connectorId: 'relay-pc-x' }
+  })).status, 400);
+
+  // Also verify 6-digit Link Code registration
+  const ptRes = await call('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  assert.equal(ptRes.status, 200);
+  assert.match(ptRes.body.linkCode, /^\d{6}$/);
+  const reg2 = await call('/api/connector/register', {
+    method: 'POST',
+    body: { linkCode: ptRes.body.linkCode, connectorId: 'relay-pc-2', machineId: 'm-r2', machineName: 'COUNTER-CODE', version: '3.2.0' }
+  });
+  assert.equal(reg2.status, 200);
+  assert.ok(reg2.body.connectorToken);
+
+  // 3. Connector pushes scanned printers and drivers via Cloud-Relay heartbeat
+  const beat = await call('/api/connector/heartbeat', {
+    method: 'POST', bearer: connToken,
+    body: {
+      machineName: 'COUNTER-RELAY',
+      version: '3.2.0',
+      drivers: [{ name: 'Epson L3250 Series', manufacturer: 'Epson' }],
+      printers: [{ name: 'Epson L3250 USB', portName: 'USB001', driverName: 'Epson L3250 Series', isWired: true, color: true, duplex: false, windowsState: 'ready', windowsBlocking: false }]
+    }
+  });
+  assert.equal(beat.status, 200);
+  assert.deepEqual(beat.body.commands, []);
+
+  // 4. Owner queues a remote command and connector claims + completes it
+  const cmdCreate = await call('/api/owner/connectors/relay-pc-1/command', {
+    method: 'POST', cookie: owner, body: { type: 'scan', payload: { fresh: true } }
+  });
+  assert.equal(cmdCreate.status, 201);
+  const cmdId = cmdCreate.body.id;
+
+  const beatWithCmd = await call('/api/connector/heartbeat', { method: 'POST', bearer: connToken, body: {} });
+  assert.equal(beatWithCmd.body.commands.length, 1);
+  assert.equal(beatWithCmd.body.commands[0].id, cmdId);
+
+  const comp = await call(`/api/connector/commands/${cmdId}/complete`, {
+    method: 'POST', bearer: connToken,
+    body: { ok: true, result: { printers: [{ name: 'Epson L3250 USB', portName: 'USB001', isWired: true, color: true, duplex: false }] } }
+  });
+  assert.equal(comp.status, 200);
+
+  const cmdCheck = await call(`/api/owner/connector-commands/${cmdId}`, { cookie: owner });
+  assert.equal(cmdCheck.status, 200);
+  assert.equal(cmdCheck.body.state, 'done');
+
+  // 5. UI renders & works via Cloud Relay even when BOTH 127.0.0.1 & localhost loopback fail completely
+  const { renderPrinterConnectPage } = await import('../public/printer-connect.js');
+  const { stopUpdates } = await import('../public/live.js');
+  const origFetch = globalThis.fetch, origDoc = globalThis.document, origLoc = globalThis.location;
+  t.after(() => { stopUpdates(); globalThis.fetch = origFetch; globalThis.document = origDoc; globalThis.location = origLoc; });
+
+  globalThis.location = { origin: base };
+  globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, hidden: false, activeElement: null };
+  globalThis.fetch = (url, init = {}) => {
+    const s = String(url);
+    if (s.includes(':17631')) return Promise.reject(new TypeError('Loopback blocked'));
+    return origFetch(url, init);
+  };
+  let html = '';
+  const api = async (path, opts = {}) => {
+    const res = await origFetch(base + path, {
+      method: opts.method || 'GET',
+      headers: { Cookie: owner, ...(opts.body ? { 'Content-Type': 'application/json' } : {}) },
+      ...(opts.body ? { body: JSON.stringify(opts.body) } : {})
+    });
+    return res.json();
+  };
+  await renderPrinterConnectPage({ api, workspace: h => { html = h; }, escape: v => String(v ?? ''), notify: () => {} });
+  assert.match(html, /Cloud Relay/i, 'UI operates in Cloud-Relay mode when browser loopback fails');
+  assert.match(html, /Epson L3250 USB/, 'Cloud-Relay scanned printer is visible without loopback');
+  assert.doesNotMatch(html, /WINDOWS CONNECTOR REQUIRED/, 'No blocking setup error when Cloud Relay is online');
+});
+
+test('Installer staging script & smartprint:// URI pairing helper validation', async () => {
+  const { mkdtempSync, existsSync, readFileSync: rf, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+
+  const tmpStage = mkdtempSync(join(tmpdir(), 'sp-stage-'));
+  const tmpAppData = mkdtempSync(join(tmpdir(), 'sp-appdata-'));
+  try {
+    execFileSync(process.execPath, ['scripts/build-setup-exe.mjs', '--out', tmpStage], { stdio: 'pipe' });
+    assert.ok(existsSync(join(tmpStage, 'package.json')));
+    assert.ok(existsSync(join(tmpStage, 'smartprint-link.cmd')));
+    assert.ok(existsSync(join(tmpStage, 'connector/tray.ps1')));
+    assert.ok(existsSync(join(tmpStage, 'connector/link-uri.mjs')));
+    assert.ok(existsSync(join(tmpStage, 'installer/../installer/smartprint-setup.iss')) || existsSync('installer/smartprint-setup.iss'));
+
+    // Invalid URI rejected cleanly
+    assert.throws(() => {
+      execFileSync(process.execPath, ['connector/link-uri.mjs', 'smartprint://pair?url=http://evil.com&token=bad'], {
+        env: { ...process.env, LOCALAPPDATA: tmpAppData }, stdio: 'pipe'
+      });
+    });
+
+    // Valid HTTPS URI writes pair-request.json cleanly
+    const goodTok = 'AbCdEfGhIjKlMnOpQrStUvWxYz123456';
+    execFileSync(process.execPath, ['connector/link-uri.mjs', `smartprint://pair?url=https://smartprint-2-0.onrender.com&token=${goodTok}`], {
+      env: { ...process.env, LOCALAPPDATA: tmpAppData }, stdio: 'pipe'
+    });
+    const reqFile = join(tmpAppData, 'SmartPrintConnector', 'pair-request.json');
+    assert.ok(existsSync(reqFile));
+    const parsed = JSON.parse(rf(reqFile, 'utf8'));
+    assert.equal(parsed.url, 'https://smartprint-2-0.onrender.com');
+    assert.equal(parsed.pairingToken, goodTok);
+  } finally {
+    rmSync(tmpStage, { recursive: true, force: true });
+    rmSync(tmpAppData, { recursive: true, force: true });
+  }
+});

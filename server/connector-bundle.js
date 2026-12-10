@@ -9,10 +9,12 @@ const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const CONNECTOR_FILES = [
   'connector/config.js',
   'connector/index.js',
+  'connector/link-uri.mjs',
   'connector/local-bridge.js',
   'connector/network-printer.js',
   'connector/silent-launcher.vbs',
   'connector/sumatra-helper.js',
+  'connector/tray.ps1',
   'connector/updater.js',
   'connector/worker.js',
   'server/printer-capabilities.js',
@@ -135,8 +137,9 @@ export function buildZip(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
-export function buildConnectorZip({ origin }) {
+export function buildConnectorZip({ origin, pairingToken = null }) {
   const safeOrigin = String(origin || '').replace(/[\r\n]/g, '').replace(/\/+$/, '');
+  const safeToken = pairingToken ? String(pairingToken).replace(/[^A-Za-z0-9_-]/g, '') : '';
   const pkgJson = JSON.stringify({
     name: 'smartprint-connector',
     version: CONNECTOR_VERSION,
@@ -151,6 +154,7 @@ export function buildConnectorZip({ origin }) {
       `SMARTPRINT_URL=${safeOrigin}`,
       `SMARTPRINT_TRUSTED_ORIGINS=${safeOrigin}`
     ] : []),
+    ...(safeToken ? [`SMARTPRINT_PAIRING_TOKEN=${safeToken}`] : []),
     ''
   ].join('\r\n');
 
@@ -162,16 +166,15 @@ export function buildConnectorZip({ origin }) {
     '1. Extract this entire ZIP folder to your PC (for example C:\\SmartPrintConnector).',
     '2. Double-click start-connector.bat.',
     '   (Runs in the background & auto-starts with Windows; safe to close the setup window!)',
+    '   (Pre-linked to your shop: no browser localhost permissions required!)',
     '   (Requires Node.js from https://nodejs.org if not already installed.)',
-    '3. Keep the SmartPrint window running, go back to the Printers page in your browser,',
-    '   click Retry Connection / Scan Printers, and click Connect on your printer.',
-    '4. Optional: run scripts\\install-connector-task.bat to auto-start on Windows sign-in.',
+    '3. Go back to the Printers page in any browser and click Connect on your printer.',
     ''
   ].join('\r\n');
 
   const entries = [
     { name: 'package.json', data: pkgJson },
-    ...(safeOrigin ? [{ name: '.env', data: envLines }] : []),
+    ...((safeOrigin || safeToken) ? [{ name: '.env', data: envLines }] : []),
     { name: 'README-SETUP.txt', data: readmeTxt },
     ...sourceCache.map(f => ({ name: f.path, data: f.content }))
   ];

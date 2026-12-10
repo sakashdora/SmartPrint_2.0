@@ -24,10 +24,24 @@ let uiState = {
   showNetworkModal: false,
   configPrinter: null,
   diagDeviceId: null,
+  linkDetails: null,
   testPrints: new Map()
 };
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function runRelayCommand(api, connectorId, type, payload = {}, timeoutMs = 18000) {
+  const queued = await api(`/api/owner/connectors/${encodeURIComponent(connectorId)}/command`, {
+    method: 'POST',
+    body: { type, payload }
+  });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(700);
+    const st = await api(`/api/owner/connector-commands/${encodeURIComponent(queued.id)}`);
+    if (st.state === 'done') return st.result || {};
+    if (st.state === 'failed') throw new Error(st.error || 'Connector command failed.');
+  }
+  throw new Error('The Windows Connector did not respond in time. Check that it is running and retry.');
+}
 const sameName = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
 const isOnline = d => Boolean(d?.active && d.heartbeat && Date.now() - Date.parse(d.heartbeat) < 180000);
 const fmtTime = iso => {
@@ -191,6 +205,9 @@ function evaluateConnectorPanel(pc, connectorsData, connectedDevices) {
     } else if (pc.needsRelink) {
       statusLabel = 'Authentication expired';
       statusTone = 'danger';
+    } else if (pc.isCloudRelay) {
+      statusLabel = heartbeatFresh ? (pc.linked ? 'Connected via Cloud Relay' : 'Cloud Relay · ready to link printers') : 'Cloud Relay · heartbeat stale';
+      statusTone = heartbeatFresh ? (pc.linked ? 'ok' : 'info') : 'warn';
     } else if (pc.linked && heartbeatFresh) {
       statusLabel = 'Connected & healthy';
       statusTone = 'ok';
@@ -243,6 +260,9 @@ function renderOverview(items, pc, connEval, escape) {
 
 function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
   if (!pc) {
+    const installerUrl = connectorsData?.installerUrl;
+    const ld = uiState.linkDetails;
+    const pairUri = ld ? `smartprint://pair?url=${encodeURIComponent(location.origin)}&token=${encodeURIComponent(ld.pairingToken)}` : '';
     return `
       <section class="panel pc-setup-guide">
         <div class="pc-setup-head">
@@ -252,14 +272,21 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
             <p class="muted small">Download and run the pre-configured SmartPrint Connector on the Windows PC connected to your printers (USB, Wi-Fi, LAN, or shared).</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <a class="primary small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip" id="pc-download-connector">Download Connector (.zip)</a>
+            ${installerUrl ? `<a class="primary small" href="${escape(installerUrl)}" target="_blank" rel="noopener noreferrer">Download Installer (.exe)</a>` : ''}
+            <a class="${installerUrl ? 'secondary' : 'primary'} small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip" id="pc-download-connector">Download Connector (.zip)</a>
+            <button type="button" class="secondary small" id="pc-generate-link-code">Link Installed PC</button>
             <button type="button" class="secondary small" id="pc-check-connector">${icon('refresh')} Retry Connection</button>
           </div>
         </div>
+        ${ld ? `<div class="notice-inline" style="margin:12px 0;">
+          <strong>Link Code: <code>${escape(ld.linkCode)}</code></strong> (valid 15 min) ·
+          <a href="${escape(pairUri)}" class="link-btn">Open SmartPrint Link App</a>
+          <p class="small muted" style="margin:4px 0 0;">Right-click the SmartPrint tray icon → <em>Link to Shop with 6-Digit Code</em> and enter <strong>${escape(ld.linkCode)}</strong>, or click <em>Open SmartPrint Link App</em>.</p>
+        </div>` : ''}
         <div class="pc-setup-steps">
-          <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Download &amp; Extract Connector</strong><p class="small muted">Click <strong>Download Connector (.zip)</strong> above and extract it on this PC (already pre-configured for this site).</p></div></div>
-          <div class="pc-step"><span class="pc-step-num">2</span><div><strong>Start Connector</strong><p class="small muted">Double-click <code>start-connector.bat</code> (requires Node.js). Optional: run <code>scripts\\install-connector-task.bat</code> for auto-start.</p></div></div>
-          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Scan and connect</strong><p class="small muted">Allow local network or loopback access if your browser asks, then click <strong>Retry Connection</strong> or <strong>Scan Printers</strong>.</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Download &amp; Run Connector</strong><p class="small muted">Click <strong>Download Connector (.zip)</strong>, extract it, and double-click <code>start-connector.bat</code> (already pre-linked to your shop — works without browser localhost permissions).</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">2</span><div><strong>Runs in Background</strong><p class="small muted">Keep-alive &amp; startup are set up automatically, so closing the window leaves printing active.</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Scan and connect</strong><p class="small muted">Your PC's printers appear automatically below. Click <strong>Connect</strong> from any browser or phone.</p></div></div>
         </div>
         <div class="pc-driver-links">
           <span class="small muted">Official drivers:</span>
@@ -604,6 +631,33 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
         return null;
       })
     ]);
+    const relayConn = (connectorsData?.connectors || []).find(c => c.status === 'active' && c.online) || null;
+    if (!pc && relayConn) {
+      if (freshScan) {
+        await runRelayCommand(api, relayConn.id, 'scan', { fresh: true }).catch(() => { });
+        reported = await api('/api/owner/printers/scan').catch(() => reported);
+      }
+      pc = {
+        isCloudRelay: true,
+        connectorId: relayConn.id,
+        connectorVersion: relayConn.version,
+        machineId: relayConn.machine_id,
+        machineName: relayConn.machine_name,
+        shopId: connectorsData?.shop?.id || null,
+        shopName: connectorsData?.shop?.name || null,
+        lastHeartbeatAt: relayConn.last_heartbeat,
+        lastScanAt: relayConn.last_scan,
+        lastScanError: null,
+        linked: devices.some(d => d.active && d.connector_id === relayConn.id),
+        needsRelink: false,
+        linkedHere: true,
+        server: location.origin,
+        printers: (reported || []).filter(p => !p.connectorId || p.connectorId === relayConn.id),
+        drivers: relayConn.drivers || [],
+        linkedPrinters: devices.filter(d => d.active && d.connector_id === relayConn.id).map(d => ({ name: d.name, authFailed: false }))
+      };
+      uiState.scanError = '';
+    }
     const currentShopId = connectorsData?.shop?.id || null;
     if (uiState.lastShopId && currentShopId && uiState.lastShopId !== currentShopId) {
       uiState.replaceConfirmedFor = null;
@@ -685,6 +739,16 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
   for (const id of ['pc-scan-btn', 'pc-retry-scan', 'pc-check-connector']) {
     document.getElementById(id)?.addEventListener('click', scan);
   }
+  document.getElementById('pc-generate-link-code')?.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      uiState.linkDetails = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
+    } catch (err) {
+      notify(err.message);
+    }
+    rerender();
+  });
   document.querySelector('#pc-add-network')?.addEventListener('click', () => {
     if (!pc) return notify('Start the Windows Connector on this PC first.');
     uiState.showNetworkModal = true; rerender();
@@ -775,7 +839,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     uiState.busy = true;
     try {
       let transferConfirmed = Boolean(uiState.replaceConfirmedFor);
-      if (pc?.connectorId) {
+      if (pc?.connectorId && !pc.isCloudRelay) {
         const pairConnector = async (transfer = false) => {
           const pt = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
           return api('/api/owner/connectors/pair', {
@@ -831,24 +895,17 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
         }
       });
       try {
-        try {
-          await connectorCall('/pair', {
-            method: 'POST',
-            body: {
-              url: location.origin,
-              token: linked.token,
-              printer: name,
-              shopId: connEval.shop?.id,
-              shopName: connEval.shop?.name,
-              ...(transferConfirmed ? { replace: true } : {})
-            }
+        if (pc?.isCloudRelay) {
+          await runRelayCommand(api, pc.connectorId, 'connect-printer', {
+            url: location.origin,
+            token: linked.token,
+            printer: name,
+            shopId: connEval.shop?.id,
+            shopName: connEval.shop?.name,
+            ...(transferConfirmed ? { replace: true } : {})
           });
-        } catch (bridgeErr) {
-          if (bridgeErr.status === 409 && bridgeErr.data?.error === 'linked-elsewhere') {
-            const prevOwner = bridgeErr.data.shopName || bridgeErr.data.server || 'another shop';
-            if (!confirm(`This PC's connector is currently linked to ${prevOwner}. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"?`)) {
-              throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
-            }
+        } else {
+          try {
             await connectorCall('/pair', {
               method: 'POST',
               body: {
@@ -857,11 +914,29 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
                 printer: name,
                 shopId: connEval.shop?.id,
                 shopName: connEval.shop?.name,
-                replace: true
+                ...(transferConfirmed ? { replace: true } : {})
               }
             });
-          } else {
-            throw bridgeErr;
+          } catch (bridgeErr) {
+            if (bridgeErr.status === 409 && bridgeErr.data?.error === 'linked-elsewhere') {
+              const prevOwner = bridgeErr.data.shopName || bridgeErr.data.server || 'another shop';
+              if (!confirm(`This PC's connector is currently linked to ${prevOwner}. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"?`)) {
+                throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
+              }
+              await connectorCall('/pair', {
+                method: 'POST',
+                body: {
+                  url: location.origin,
+                  token: linked.token,
+                  printer: name,
+                  shopId: connEval.shop?.id,
+                  shopName: connEval.shop?.name,
+                  replace: true
+                }
+              });
+            } else {
+              throw bridgeErr;
+            }
           }
         }
       } catch (bridgeErr) {
@@ -893,7 +968,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     btn.disabled = true;
     try {
       await api(`/api/owner/devices/${id}`, { method: 'DELETE' });
-      if (pc) await connectorCall('/unpair', { method: 'POST', body: { printer: name } }).catch(() => { });
+      if (pc?.isCloudRelay) await runRelayCommand(api, pc.connectorId, 'disconnect-printer', { printer: name }).catch(() => { });
+      else if (pc) await connectorCall('/unpair', { method: 'POST', body: { printer: name } }).catch(() => { });
       notify(`${name} disconnected.`);
     } catch (err) { notify(err.message); }
     await rerender();
@@ -955,7 +1031,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       const { id, name } = e.currentTarget.dataset;
       try {
         await api(`/api/owner/devices/${id}/default`, { method: 'POST' });
-        if (pc) await connectorCall('/set-default', { method: 'POST', body: { printer: name } }).catch(() => { });
+        if (pc?.isCloudRelay) await runRelayCommand(api, pc.connectorId, 'set-default', { printer: name }).catch(() => { });
+        else if (pc) await connectorCall('/set-default', { method: 'POST', body: { printer: name } }).catch(() => { });
         notify(`${name} set as default printer.`);
         uiState.configPrinter = null; rerender();
       } catch (err) { notify(err.message); }
@@ -1000,6 +1077,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       resBox.innerHTML = `<p class="${ok ? 'network-ok' : 'network-error'}">${escape(msg)}</p>`;
     };
     netForm.querySelector('#probe-printer').onclick = async () => {
+      if (pc?.isCloudRelay) { showNet('IP probe requires running this page on the shop PC, or enter the printer IP and submit directly.', true); return; }
       const ip = new FormData(netForm).get('ip');
       showNet('Testing connection…', true);
       try {
@@ -1011,9 +1089,11 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       e.preventDefault();
       const { ip, driver, name } = Object.fromEntries(new FormData(netForm));
       try {
-        const added = await connectorCall('/network-printer', { method: 'POST', body: { ip, driver, name } });
+        const added = pc?.isCloudRelay
+          ? await runRelayCommand(api, pc.connectorId, 'add-network-printer', { ip, driver, name }, 30000)
+          : await connectorCall('/network-printer', { method: 'POST', body: { ip, driver, name } });
         uiState.showNetworkModal = false; uiState.freshScan = true;
-        notify(`Added ${added.printer} in Windows. Click Connect on its card.`);
+        notify(`Added ${added.printer || added.name} in Windows. Click Connect on its card.`);
         rerender();
       } catch (err) { showNet(err.message, false); }
     };

@@ -84,7 +84,7 @@ export async function createApp({ database, seed = true } = {}) {
     });
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     if (config.production) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.path !== '/api/payments/webhook' && !req.path.startsWith('/api/device/') && !req.path.startsWith('/api/agent/') && !req.path.startsWith('/api/v2/payments/webhook/')) {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.path !== '/api/payments/webhook' && !req.path.startsWith('/api/device/') && !req.path.startsWith('/api/connector/') && !req.path.startsWith('/api/agent/') && !req.path.startsWith('/api/v2/payments/webhook/')) {
       let origin = req.headers.origin;
       if (!origin && req.headers.referer) {
         try { origin = new URL(req.headers.referer).origin; } catch {}

@@ -247,6 +247,16 @@ export const migrations = [
       await tx.query('SELECT shop_id, method FROM shop_payout_destinations LIMIT 1');
       await tx.query('SELECT transfer_reference, transferred_at, transferred_by FROM shop_payout_requests LIMIT 1');
     }
+  },
+  {
+    id: '0028_connector_cloud_relay',
+    description: 'Connector outbound HTTPS authentication, 6-digit link codes, and remote Cloud-Relay commands',
+    async up(tx) {
+      await tx.query('SELECT token_hash, drivers_json FROM connectors LIMIT 1');
+      await tx.query('SELECT link_code FROM connector_pairings LIMIT 1');
+      await tx.query('SELECT id, type, state FROM connector_commands LIMIT 1');
+      await tx.query('CREATE UNIQUE INDEX IF NOT EXISTS connectors_token_hash ON connectors(token_hash) WHERE token_hash IS NOT NULL');
+    }
   }
 ];
 

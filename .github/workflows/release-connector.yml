@@ -1,0 +1,59 @@
+name: Build SmartPrint-Setup.exe
+
+on:
+  push:
+    tags:
+      - 'connector-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup --yes --no-progress
+
+      - name: Stage & Build SmartPrint-Setup.exe
+        run: node scripts/build-setup-exe.mjs --bundle-runtime --compile
+
+      - name: Verify Silent Install & Bridge Smoke Test
+        shell: powershell
+        run: |
+          Start-Process -FilePath .\dist\SmartPrint-Setup.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          $appDir = "$env:LOCALAPPDATA\Programs\SmartPrintConnector"
+          if (-not (Test-Path "$appDir\runtime\node.exe")) { throw 'Missing bundled runtime\node.exe' }
+          if (-not (Test-Path "$appDir\connector\bin\SumatraPDF.exe")) { throw 'Missing bundled SumatraPDF.exe' }
+          if (-not (Test-Path 'HKCU:\Software\Classes\smartprint\shell\open\command')) { throw 'Missing smartprint:// registry key' }
+          $ok = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            try {
+              $res = Invoke-WebRequest -Uri 'http://127.0.0.1:17631/status?printers=0' -Headers @{ Origin = 'https://smartprint-2-0.onrender.com' } -UseBasicParsing -TimeoutSec 2
+              if ($res.StatusCode -eq 200) { $ok = $true; break }
+            } catch {}
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $ok) { throw 'Connector bridge did not respond on 17631 after silent install' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SmartPrint-Setup
+          path: |
+            dist/SmartPrint-Setup.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/connector-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SmartPrint-Setup.exe
+            dist/SHA256SUMS.txt
