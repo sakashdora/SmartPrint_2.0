@@ -39,7 +39,7 @@ if %ERRORLEVEL% EQU 0 (
     (
       echo Set WshShell = CreateObject^("WScript.Shell"^)
       echo WshShell.CurrentDirectory = "%REPO_DIR%"
-      echo WshShell.Run "node.exe --env-file-if-exists=.env ""%REPO_DIR%\connector\index.js""", 0, False
+      echo WshShell.Run "wscript.exe ""%VBS_PATH%""", 0, False
     ) > "!STARTUP_VBS!" 2>nul
     if %ERRORLEVEL% EQU 0 (
         echo [Success] Installed background launcher into Windows Startup folder:
