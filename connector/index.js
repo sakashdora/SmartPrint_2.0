@@ -12,6 +12,7 @@ import { classifyPrinterHealth } from '../server/printer-health.js';
 import { normalizeConfig, upsertPrinter, removePrinter, renamePrinter } from './config.js';
 import { createWorker } from './worker.js';
 import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress } from './network-printer.js';
+import { createAutoUpdater } from './updater.js';
 
 const run = promisify(execFile);
 const root = resolve(process.env.LOCALAPPDATA || '.', 'SmartPrintConnector');
@@ -108,6 +109,16 @@ if (sumatra && !existsSync(sumatra)) sumatra = null;
 
 // ---- one worker per linked printer -------------------------------------------------------------------------------
 const workers = new Map(); // lower-case printer name -> worker
+let bridgeServer = null;
+const updater = createAutoUpdater({
+  log,
+  onBeforeRestart: async () => {
+    cleanupPid();
+    await Promise.all([...workers.values()].map(w => w.stop().catch(() => { })));
+    if (bridgeServer) await new Promise(resolve => bridgeServer.close(resolve));
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
+});
 const keyOf = name => String(name).trim().toLowerCase();
 const tokenFromSettings = name => normalizeConfig(loadConfig()).Printers.find(p => keyOf(p.Name) === keyOf(name))?.Token ?? null;
 
@@ -125,6 +136,12 @@ function makeWorker(name, token) {
         shopName = res.shopName || shopName;
         const cur = normalizeConfig(loadConfig());
         saveConfig({ ...cur, MachineId: machineId, ShopId: shopId, ShopName: shopName }).catch(() => { });
+      }
+      if (res?.connectorBundleHash) {
+        updater.check({
+          serverHash: res.connectorBundleHash,
+          fetchBundle: () => worker.request('/api/device/connector/bundle')
+        }).catch(() => { });
       }
     }
   });
@@ -406,7 +423,7 @@ log(`  Server URL  : ${base}`);
 log(`  Printers    : ${config.Printers.length ? config.Printers.map(p => p.Name).join(', ') : '(none linked yet)'}`);
 log(`  Print Engine: ${sumatra ? 'SumatraPDF Portable (' + sumatra + ')' : 'Native Windows Print Spooler (SumatraPDF checking in background)'}`);
 try {
-  await startBridge({
+  bridgeServer = await startBridge({
     state: () => {
       const list = [...workers.values()];
       const latestBeat = list.reduce((max, w) => Math.max(max, w.lastHeartbeatAt || 0), 0);
@@ -414,6 +431,7 @@ try {
         base,
         connectorId,
         connectorVersion: CONNECTOR_VERSION,
+        bundleHash: updater.getLocalHash(),
         machineId,
         machineName,
         shopId,

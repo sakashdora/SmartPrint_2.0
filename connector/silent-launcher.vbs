@@ -11,5 +11,5 @@ repoDir = fso.GetParentFolderName(scriptDir)
 WshShell.CurrentDirectory = repoDir
 
 ' Execute node connector/index.js completely hidden (window style 0, do not wait)
-command = "node.exe """ & scriptDir & "\index.js"""
+command = "node.exe --env-file-if-exists=.env """ & scriptDir & "\index.js"""
 WshShell.Run command, 0, False

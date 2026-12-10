@@ -1,7 +1,8 @@
 import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 
-const CONNECTOR = 'http://127.0.0.1:17631';
+const CONNECTOR_ORIGINS = ['http://127.0.0.1:17631', 'http://localhost:17631'];
+let preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
 const BRANDS = ['HP', 'Brother', 'Epson', 'Canon'];
 const SUPPORT = {
   HP: 'https://support.hp.com/in-en/drivers/printers',
@@ -41,16 +42,34 @@ const fmtTime = iso => {
 };
 
 async function connectorCall(path, { method = 'GET', body, timeout = method === 'GET' ? 25000 : 40000 } = {}) {
-  const response = await fetch(CONNECTOR + path, {
-    method,
-    targetAddressSpace: 'loopback',
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(timeout)
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
-  return data;
+  const candidates = [
+    preferredConnector,
+    { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true },
+    { origin: CONNECTOR_ORIGINS[0], useAddressSpace: false },
+    { origin: CONNECTOR_ORIGINS[1], useAddressSpace: true },
+    { origin: CONNECTOR_ORIGINS[1], useAddressSpace: false }
+  ].filter((c, idx, arr) => arr.findIndex(x => x.origin === c.origin && x.useAddressSpace === c.useAddressSpace) === idx);
+
+  let lastErr;
+  for (const candidate of candidates) {
+    try {
+      const response = await fetch(candidate.origin + path, {
+        method,
+        ...(candidate.useAddressSpace ? { targetAddressSpace: 'loopback' } : {}),
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(timeout)
+      });
+      preferredConnector = candidate;
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
+      return data;
+    } catch (err) {
+      if (err?.status || err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Could not reach the Windows Connector.');
 }
 
 function resolvePrinterStatus(scanned, device, hasConflict) {
@@ -222,7 +241,7 @@ function renderOverview(items, pc, connEval, escape) {
   `;
 }
 
-function renderConnectorBanner(pc, connEval, escape) {
+function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
   if (!pc) {
     return `
       <section class="panel pc-setup-guide">
@@ -230,14 +249,17 @@ function renderConnectorBanner(pc, connEval, escape) {
           <div>
             <span class="pc-eyebrow">WINDOWS CONNECTOR REQUIRED</span>
             <h2>Connect your shop's Windows PC</h2>
-            <p class="muted small">Run the SmartPrint Connector on the Windows PC connected to your printers (USB, Wi-Fi, LAN, or shared).</p>
+            <p class="muted small">Download and run the pre-configured SmartPrint Connector on the Windows PC connected to your printers (USB, Wi-Fi, LAN, or shared).</p>
           </div>
-          <button type="button" class="primary small" id="pc-check-connector">${icon('refresh')} Retry Connection</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <a class="primary small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip" id="pc-download-connector">Download Connector (.zip)</a>
+            <button type="button" class="secondary small" id="pc-check-connector">${icon('refresh')} Retry Connection</button>
+          </div>
         </div>
         <div class="pc-setup-steps">
-          <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Install Printer in Windows</strong><p class="small muted">Connect USB or network printer and confirm a Windows test page prints.</p></div></div>
-          <div class="pc-step"><span class="pc-step-num">2</span><div><strong>Start Connector</strong><p class="small muted">Run <code>start-connector.bat</code> or auto-start via <code>scripts\\install-connector-task.bat</code>.</p></div></div>
-          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Scan and connect</strong><p class="small muted">Open this page on the same PC. Allow local network or loopback access if your browser asks, then scan for printers.</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Download &amp; Extract Connector</strong><p class="small muted">Click <strong>Download Connector (.zip)</strong> above and extract it on this PC (already pre-configured for this site).</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">2</span><div><strong>Start Connector</strong><p class="small muted">Double-click <code>start-connector.bat</code> (requires Node.js). Optional: run <code>scripts\\install-connector-task.bat</code> for auto-start.</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Scan and connect</strong><p class="small muted">Allow local network or loopback access if your browser asks, then click <strong>Retry Connection</strong> or <strong>Scan Printers</strong>.</p></div></div>
         </div>
         <div class="pc-driver-links">
           <span class="small muted">Official drivers:</span>
@@ -261,6 +283,20 @@ function renderConnectorBanner(pc, connEval, escape) {
   }
   if (pc.needsRelink) {
     return `<div class="pc-banner pc-banner-warn">${icon('alert')}<div><strong>Connector authentication expired</strong><p class="small muted">This PC's device keys were revoked or reset. Click <strong>Reconnect</strong> on your printers to pair again.</p></div></div>`;
+  }
+  const latestHash = connectorsData?.connectorBundleHash || null;
+  const latestVer = connectorsData?.latestConnectorVersion || null;
+  const outdated = Boolean((latestHash && pc.bundleHash !== latestHash) || (latestVer && pc.connectorVersion && pc.connectorVersion !== latestVer));
+  if (outdated) {
+    return `
+      <div class="pc-banner" style="display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap;margin-bottom:16px;padding:12px 16px;border:1px solid var(--line,#e2e8f0);border-radius:10px;background:#f8fafc;">
+        <div style="flex:1;min-width:200px;">
+          <strong>Connector update available${latestVer ? ` (v${escape(latestVer)})` : ''}</strong>
+          <p class="small muted" style="margin:2px 0 0;">${pc.linked && pc.bundleHash ? 'Your running connector will download and apply this update automatically on its next heartbeat.' : 'Download the latest connector package and restart start-connector.bat to update this PC.'}</p>
+        </div>
+        <a class="secondary small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip">Download Update (.zip)</a>
+      </div>
+    `;
   }
   return '';
 }
@@ -294,7 +330,7 @@ function renderDiscoveryBar(pc, items, escape) {
       </div>
       <div class="pc-discovery-meta">
         <span>Last scan: <strong>${escape(lastScan)}</strong></span>
-        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline" role="status">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button></span>` : ''}
+        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline" role="status">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button> <a href="/api/owner/connector/download" download="SmartPrint-Connector.zip" class="link-btn">Download Connector</a></span>` : ''}
       </div>
     </section>
   `;
@@ -550,10 +586,21 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       api('/api/owner/devices'),
       api('/api/owner/printers/scan').catch(() => []),
       api('/api/owner/connectors').catch(() => null),
-      connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', { timeout: 45000 }).catch(err => {
-        if (freshScan) uiState.scanError = err.name === 'TimeoutError'
-          ? 'The connector did not finish scanning Windows printers. Check Print Spooler and try again.'
-          : 'Could not reach the Windows Connector. Start it on this PC and allow local network or loopback access for this site.';
+      connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', { timeout: 45000 }).catch(async err => {
+        if (freshScan) {
+          if (err.name === 'TimeoutError') {
+            uiState.scanError = 'The connector did not finish scanning Windows printers. Check Print Spooler and try again.';
+          } else {
+            let denied = false;
+            try {
+              const perm = await globalThis.navigator?.permissions?.query?.({ name: 'local-network-access' });
+              denied = perm?.state === 'denied';
+            } catch { }
+            uiState.scanError = denied
+              ? 'Your browser blocked local network / loopback access for this site. Click the site settings (lock or tune) icon in your address bar, allow Local network access, then click Retry.'
+              : 'Could not reach the Windows Connector. Start it on this PC and allow local network or loopback access for this site.';
+          }
+        }
         return null;
       })
     ]);
@@ -598,9 +645,10 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
         <h1>Printer Connect Setup</h1>
         <p class="muted">Detect Windows printers, verify driver capabilities, and connect with one click.</p>
       </div>
+      <a class="secondary small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip">Download Connector (.zip)</a>
     </div>
     ${renderOverview(allItems, pc, connEval, escape)}
-    ${renderConnectorBanner(pc, connEval, escape)}
+    ${renderConnectorBanner(pc, connEval, escape, connectorsData)}
     ${renderShopConnectors(pc, connEval, devices, escape)}
     ${renderDiscoveryBar(pc, allItems, escape)}
     <section class="pc-cards-section">
