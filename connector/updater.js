@@ -9,10 +9,12 @@ const defaultAppRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const ALLOWED_FILES = new Set([
   'connector/config.js',
   'connector/index.js',
+  'connector/link-uri.mjs',
   'connector/local-bridge.js',
   'connector/network-printer.js',
   'connector/silent-launcher.vbs',
   'connector/sumatra-helper.js',
+  'connector/tray.ps1',
   'connector/updater.js',
   'connector/worker.js',
   'server/printer-capabilities.js',

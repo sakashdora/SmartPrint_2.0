@@ -60,18 +60,19 @@ export function loadConfig() {
 const saveConfig = cfg => writeFile(settingsPath, JSON.stringify(cfg, null, 2), 'utf8');
 
 let config = normalizeConfig(loadConfig());
-const CONNECTOR_VERSION = '3.1.2';
+const CONNECTOR_VERSION = '3.2.0';
 const machineName = hostname();
 const machineId = createHash('sha256').update(`${machineName}|${process.platform}|${process.arch}`).digest('hex').slice(0, 24);
 if (config.MachineId && config.MachineId !== machineId) {
   // settings.json was copied from another PC (e.g. a backup/OneDrive sync after a dead PC): start clean on this machine.
-  config = normalizeConfig({ ...config, MachineId: machineId, ConnectorId: randomUUID(), Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
+  config = normalizeConfig({ ...config, MachineId: machineId, ConnectorId: randomUUID(), ConnectorToken: null, UsedPairingToken: null, Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
   await saveConfig(config).catch(() => { });
 } else if (!config.ConnectorId || !config.MachineId) {
   config = { ...config, ConnectorId: config.ConnectorId || randomUUID(), MachineId: machineId };
   await saveConfig(config).catch(() => { });
 }
 const connectorId = config.ConnectorId;
+let connectorToken = config.ConnectorToken || null;
 let shopId = config.ShopId || null;
 let shopName = config.ShopName || null;
 let base = (process.env.SMARTPRINT_URL || config.Url || 'http://localhost:3000').replace(/\/+$/, '');
@@ -412,10 +413,166 @@ async function release() {
   const prevShop = shopName || base;
   shopId = null;
   shopName = null;
-  config = normalizeConfig({ ...loadConfig(), ConnectorId: connectorId, MachineId: machineId, Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
-  await saveConfig(config);
+  config = normalizeConfig({ ...loadConfig(), ConnectorId: connectorId, ConnectorToken: connectorToken, MachineId: machineId, Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '', LastUpdated: new Date().toISOString() });
+  connectorToken = null;
+  await saveConfig({ ...config, ConnectorToken: null });
   log(`[Connector] Released connector ownership from ${prevShop}. Ready for pairing.`);
   return { released: true };
+}
+
+const pairRequestPath = join(root, 'pair-request.json');
+let lastRelayScanAt = 0;
+let lastRelayDriversAt = 0;
+
+async function registerCloudRelay({ url, pairingToken = null, linkCode = null }) {
+  const target = String(url || base).replace(/\/+$/, '');
+  const res = await fetch(new URL('/api/connector/register', target), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      connectorId, machineId, machineName, version: CONNECTOR_VERSION,
+      ...(pairingToken ? { pairingToken } : {}),
+      ...(linkCode ? { linkCode } : {})
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Registration failed (${res.status})`);
+
+  if ((shopId && data.shopId && shopId !== data.shopId) || (base && target !== base)) {
+    const oldWorkers = [...workers.values()];
+    workers.clear();
+    for (const w of oldWorkers) await w.stop().catch(() => { });
+    config = normalizeConfig({ ...loadConfig(), Printers: [] });
+  }
+  base = target;
+  connectorToken = data.connectorToken;
+  shopId = data.shopId;
+  shopName = data.shopName || null;
+  lastRelayScanAt = 0;
+  lastRelayDriversAt = 0;
+  config = normalizeConfig({
+    ...loadConfig(),
+    Url: base,
+    ConnectorId: connectorId,
+    ConnectorToken: connectorToken,
+    MachineId: machineId,
+    ShopId: shopId,
+    ShopName: shopName,
+    ...(pairingToken ? { UsedPairingToken: pairingToken } : {}),
+    LastUpdated: new Date().toISOString()
+  });
+  await saveConfig(config);
+  log(`[Connector] Cloud-Relay connected to ${shopName || shopId} (${base}).`);
+  return data;
+}
+
+async function processPendingPairFile() {
+  if (!existsSync(pairRequestPath)) return;
+  try {
+    const raw = readFileSync(pairRequestPath, 'utf8').trim();
+    await unlink(pairRequestPath).catch(() => { });
+    if (!raw) return;
+    const req = JSON.parse(raw);
+    if (req.pairingToken || req.linkCode) {
+      await registerCloudRelay({ url: req.url || base, pairingToken: req.pairingToken || null, linkCode: req.linkCode || null });
+    }
+  } catch (err) {
+    log(`[Connector] Link request could not complete: ${err.message}`);
+  }
+}
+
+async function handleRelayCommand(cmd) {
+  const report = async (ok, extra = {}) => {
+    if (!connectorToken) return;
+    await fetch(new URL(`/api/connector/commands/${encodeURIComponent(cmd.id)}/complete`, base), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${connectorToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ok, ...extra }),
+      signal: AbortSignal.timeout(20000)
+    }).catch(() => { });
+  };
+  try {
+    if (cmd.type === 'scan') {
+      lastScan.at = 0;
+      const list = await collectLocalPrinters({ maxAge: 0 });
+      lastRelayScanAt = Date.now();
+      await report(true, { result: { printers: list } });
+    } else if (cmd.type === 'connect-printer') {
+      const p = cmd.payload || {};
+      const out = await pair({ url: p.url || base, token: p.token, printer: p.printer, shopId: p.shopId || shopId, shopName: p.shopName || shopName, replace: Boolean(p.replace) });
+      await report(true, { result: out });
+    } else if (cmd.type === 'disconnect-printer') {
+      const out = await unpair({ printer: cmd.payload?.printer });
+      await report(true, { result: out });
+    } else if (cmd.type === 'add-network-printer') {
+      const added = await addNetworkPrinter(cmd.payload || {}, { existingNames: (await getWindowsPrinters()).map(p => p.Name) });
+      lastScan.at = 0; driverCache.at = 0; lastRelayScanAt = 0;
+      await report(true, { result: added });
+    } else if (cmd.type === 'set-default') {
+      await setDefaultWindowsPrinter(cmd.payload?.printer);
+      lastScan.at = 0; lastRelayScanAt = 0;
+      await report(true, { result: { printer: cmd.payload?.printer } });
+    } else {
+      await report(false, { error: `Unknown command: ${cmd.type}` });
+    }
+  } catch (err) {
+    await report(false, { error: err.message || 'Command failed.' });
+  }
+}
+
+async function cloudRelayTick() {
+  await processPendingPairFile();
+  if (!connectorToken) return false;
+  let payload = { connectorId, machineId, machineName, version: CONNECTOR_VERSION };
+  const nowMs = Date.now();
+  if (nowMs - lastRelayScanAt >= 60_000) {
+    try {
+      payload.printers = await collectLocalPrinters({ maxAge: lastRelayScanAt ? 15000 : 0 });
+      lastRelayScanAt = nowMs;
+    } catch { }
+  }
+  if (nowMs - lastRelayDriversAt >= 300_000) {
+    try {
+      if (nowMs - driverCache.at > 60000) driverCache = { at: nowMs, list: await listInstalledDrivers() };
+      payload.drivers = driverCache.list.map(name => ({ name, manufacturer: detectManufacturer('', name) }));
+      lastRelayDriversAt = nowMs;
+    } catch { }
+  }
+  const res = await fetch(new URL('/api/connector/heartbeat', base), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${connectorToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(25000)
+  });
+  if (res.status === 401) {
+    connectorToken = null;
+    const oldWorkers = [...workers.values()];
+    workers.clear();
+    for (const w of oldWorkers) await w.stop().catch(() => { });
+    config = normalizeConfig({ ...loadConfig(), ConnectorToken: null, Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '' });
+    await saveConfig({ ...config, ConnectorToken: null }).catch(() => { });
+    log('[Connector] Cloud-Relay credential revoked from server. Ready for new pairing.');
+    return false;
+  }
+  if (!res.ok) return false;
+  const data = await res.json().catch(() => ({}));
+  if (data.connectorBundleHash) {
+    updater.check({
+      serverHash: data.connectorBundleHash,
+      fetchBundle: async () => {
+        const b = await fetch(new URL('/api/connector/bundle', base), {
+          headers: { Authorization: `Bearer ${connectorToken}` },
+          signal: AbortSignal.timeout(30000)
+        });
+        if (!b.ok) throw new Error(`Bundle fetch failed (${b.status})`);
+        return b.json();
+      }
+    }).catch(() => { });
+  }
+  const cmds = Array.isArray(data.commands) ? data.commands : [];
+  for (const cmd of cmds) await handleRelayCommand(cmd);
+  return cmds.length > 0;
 }
 
 log('============================================================');
@@ -571,9 +728,26 @@ async function preparationLoop() {
 }
 const preparing = preparationLoop();
 for (const worker of workers.values()) worker.start();
+
+// Auto-register via baked SMARTPRINT_PAIRING_TOKEN (from downloaded ZIP .env) if not yet registered
+const envPairTok = (process.env.SMARTPRINT_PAIRING_TOKEN || '').trim();
+if (envPairTok && !connectorToken && config.UsedPairingToken !== envPairTok) {
+  registerCloudRelay({ url: base, pairingToken: envPairTok }).catch(err => {
+    log(`[Connector] Auto-pairing notice: ${err.message}`);
+  });
+}
+
+async function cloudRelayLoop() {
+  while (running) {
+    let hadCmd = false;
+    try { hadCmd = await cloudRelayTick(); } catch { }
+    if (running) await new Promise(resolve => setTimeout(resolve, hadCmd ? 1000 : 5000));
+  }
+}
+const relaying = cloudRelayLoop();
 while (running) await new Promise(resolve => setTimeout(resolve, 1000));
 
-await preparing;
+await Promise.all([preparing, relaying]);
 await Promise.all([...workers.values()].map(w => w.stop()));
 clearInterval(printerScanner);
 clearInterval(staleCleaner);

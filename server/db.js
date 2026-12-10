@@ -139,7 +139,10 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['shop_route_accounts', 'fee_bps', 'INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000)'],
             ['shop_payout_requests', 'transfer_reference', 'TEXT'],
             ['shop_payout_requests', 'transferred_at', 'TEXT'],
-            ['shop_payout_requests', 'transferred_by', 'TEXT']
+            ['shop_payout_requests', 'transferred_by', 'TEXT'],
+            ['connectors', 'token_hash', 'TEXT'],
+            ['connectors', 'drivers_json', "TEXT DEFAULT '[]'"],
+            ['connector_pairings', 'link_code', 'TEXT']
           ]) {
             try {
               await client.query(`SAVEPOINT sp_${table}_${column}`);
@@ -222,6 +225,10 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transfer_reference TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transferred_at TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transferred_by TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE connectors ADD COLUMN token_hash TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE connectors ADD COLUMN drivers_json TEXT DEFAULT '[]';"); } catch {}
+      try { sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS connectors_token_hash ON connectors(token_hash) WHERE token_hash IS NOT NULL;"); } catch {}
+      try { sqlite.exec("ALTER TABLE connector_pairings ADD COLUMN link_code TEXT;"); } catch {}
     }),
     close: () => sqlite.close(),
     transaction: fn => serial(async () => {
