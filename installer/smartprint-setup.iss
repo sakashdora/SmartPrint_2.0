@@ -52,8 +52,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\install-connector-task.ps1"""; Flags: runhidden nowait skipifdoesntexist; Tasks: autostart
-Filename: "wscript.exe"; Parameters: """{app}\connector\silent-launcher.vbs"""; Description: "Start SmartPrint Connector in background"; Flags: nowait postinstall skipifsilent
 Filename: "wscript.exe"; Parameters: """{app}\connector\silent-launcher.vbs"""; Flags: runhidden nowait
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ""Get-CimInstance Win32_Process -Filter \""Name='node.exe'\"" | Where-Object {{ $_.CommandLine -like '*connector*index.js*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; Unregister-ScheduledTask -TaskName 'SmartPrintConnector' -Confirm:$false -ErrorAction SilentlyContinue"""; Flags: runhidden; RunOnceId: "StopSmartPrintConnector"
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ""Get-CimInstance Win32_Process | Where-Object {{ ($_.Name -eq 'node.exe' -and $_.CommandLine -like '*connector*index.js*') -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*connector*tray.ps1*') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; Unregister-ScheduledTask -TaskName 'SmartPrintConnector' -Confirm:$false -ErrorAction SilentlyContinue"""; Flags: runhidden; RunOnceId: "StopSmartPrintConnector"
