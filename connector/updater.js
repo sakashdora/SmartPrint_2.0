@@ -102,7 +102,7 @@ export function createAutoUpdater({ appRoot = defaultAppRoot, log = () => {}, on
       }
       log(`[Updater] Applied ${result.changed} updated file(s) for v${result.version || 'latest'}. Restarting connector...`);
       await onBeforeRestart();
-      const child = spawn(process.execPath, ['--env-file-if-exists=.env', join(appRoot, 'connector', 'index.js')], {
+      const child = spawn(process.execPath, [join(appRoot, 'connector', 'index.js')], {
         cwd: appRoot,
         detached: true,
         stdio: 'ignore',

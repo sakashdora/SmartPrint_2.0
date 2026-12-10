@@ -142,7 +142,7 @@ export function buildConnectorZip({ origin }) {
     version: CONNECTOR_VERSION,
     private: true,
     type: 'module',
-    scripts: { start: 'node --env-file-if-exists=.env connector/index.js' }
+    scripts: { start: 'node connector/index.js' }
   }, null, 2) + '\n';
 
   const envLines = [
@@ -161,6 +161,7 @@ export function buildConnectorZip({ origin }) {
     'Quick Setup:',
     '1. Extract this entire ZIP folder to your PC (for example C:\\SmartPrintConnector).',
     '2. Double-click start-connector.bat.',
+    '   (Runs in the background & auto-starts with Windows; safe to close the setup window!)',
     '   (Requires Node.js from https://nodejs.org if not already installed.)',
     '3. Keep the SmartPrint window running, go back to the Printers page in your browser,',
     '   click Retry Connection / Scan Printers, and click Connect on your printer.',

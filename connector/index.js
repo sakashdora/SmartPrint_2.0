@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { mkdir, writeFile, unlink, readdir, stat } from 'node:fs/promises';
 import { existsSync, readFileSync, appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ensureSumatraPDF, printPdfToWindowsPrinter, getWindowsPrinters, pickPrinter, checkPrinterStatus, clearStaleConnectorJobs, setDefaultWindowsPrinter } from './sumatra-helper.js';
 import { probePrinterCapabilities, classifyConnection, guessCapabilities, detectManufacturer } from '../server/printer-capabilities.js';
 import { startBridge, BRIDGE_PORT } from './local-bridge.js';
@@ -28,8 +29,9 @@ export function log(msg) {
 process.on('uncaughtException', err => { log(`[UncaughtException] ${err.stack || err.message}`); });
 process.on('unhandledRejection', reason => { log(`[UnhandledRejection] ${reason?.stack || reason?.message || reason}`); });
 
-// Load .env file if present in working directory or repo root
-for (const envDir of [process.cwd(), resolve(process.cwd(), '..'), root]) {
+// Load .env file if present alongside connector, in working directory, or in AppData connector folder
+const appDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
+for (const envDir of [appDir, process.cwd(), resolve(process.cwd(), '..'), root]) {
   const envCandidate = join(envDir, '.env');
   if (existsSync(envCandidate)) {
     try {
