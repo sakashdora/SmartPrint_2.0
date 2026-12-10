@@ -12,6 +12,7 @@ permissions:
 jobs:
   build-windows-installer:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +29,18 @@ jobs:
       - name: Verify Silent Install & Bridge Smoke Test
         shell: powershell
         run: |
-          Start-Process -FilePath .\dist\SmartPrint-Setup.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          $ErrorActionPreference = 'Stop'
+          $setupLog = Join-Path $env:TEMP 'smartprint-setup.log'
+          $p = Start-Process -FilePath .\dist\SmartPrint-Setup.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$setupLog`"" -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path $setupLog) { Get-Content $setupLog -Tail 40 }
+            throw 'Silent installer timed out after 120s'
+          }
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $setupLog) { Get-Content $setupLog -Tail 40 }
+            throw "Silent installer exited with code $($p.ExitCode)"
+          }
           $appDir = "$env:LOCALAPPDATA\Programs\SmartPrintConnector"
           if (-not (Test-Path "$appDir\runtime\node.exe")) { throw 'Missing bundled runtime\node.exe' }
           if (-not (Test-Path "$appDir\connector\bin\SumatraPDF.exe")) { throw 'Missing bundled SumatraPDF.exe' }
@@ -41,7 +53,22 @@ jobs:
             } catch {}
             Start-Sleep -Milliseconds 500
           }
-          if (-not $ok) { throw 'Connector bridge did not respond on 17631 after silent install' }
+          if (-not $ok) {
+            $clog = "$env:LOCALAPPDATA\SmartPrintConnector\connector.log"
+            if (Test-Path $clog) { Get-Content $clog -Tail 40 }
+            throw 'Connector bridge did not respond on 17631 after silent install'
+          }
+          # Cleanly stop background connector/tray processes and verify silent uninstall so the runner does not wait on child stdio handles.
+          Get-CimInstance Win32_Process | Where-Object {
+            ($_.Name -eq 'node.exe' -and $_.CommandLine -like '*connector*index.js*') -or
+            ($_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*connector*tray.ps1*') -or
+            ($_.Name -eq 'wscript.exe' -and $_.CommandLine -like '*silent-launcher.vbs*')
+          } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          Unregister-ScheduledTask -TaskName 'SmartPrintConnector' -Confirm:$false -ErrorAction SilentlyContinue
+          if (Test-Path "$appDir\unins000.exe") {
+            $u = Start-Process -FilePath "$appDir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru
+            if (-not $u.WaitForExit(60000)) { Stop-Process -Id $u.Id -Force -ErrorAction SilentlyContinue }
+          }
 
       - uses: actions/upload-artifact@v4
         with:
