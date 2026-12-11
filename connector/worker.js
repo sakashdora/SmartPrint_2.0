@@ -95,10 +95,11 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
   }
 
   // One look at the queue for this printer. 'blocked' = Windows reports a fault, so nothing was taken from the queue.
-  async function claimOnce() {
+  async function claimOnce({ waitMs = 0 } = {}) {
     const health = getHealth();
     if (health?.blocking && Date.now() - health.at < 120000) return 'blocked';
-    const job = await request('/api/device/claim', { method: 'POST' });
+    const path = waitMs >= 1000 ? `/api/device/claim?wait=${Math.min(20000, Math.round(waitMs))}` : '/api/device/claim';
+    const job = await request(path, { method: 'POST' });
     if (!job) return 'idle';
     await printJob(job);
     return 'job';
@@ -110,13 +111,13 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
     while (worker.running) {
       if (worker.authFailed) { await sleep(3000); try { await request('/api/device/heartbeat', { method: 'POST' }); } catch {} continue; }
       try {
-        const outcome = await claimOnce();
-        if (outcome === 'job') { idleStreak = 0; retryDelay = 1000; continue; }
+        const outcome = await claimOnce({ waitMs: 15000 });
+        if (outcome === 'job') { idleStreak = 0; retryDelay = 500; continue; }
         if (outcome === 'blocked') {
           if (Date.now() - lastNotice > 60000) { log(`[${name}] Not taking jobs: Windows reports "${getHealth()?.label}". Fix it and jobs will resume.`); lastNotice = Date.now(); }
           await sleep(5000); continue;
         }
-        idleStreak++; retryDelay = idleDelay(idleStreak, 1000, 4000);
+        idleStreak++; retryDelay = idleDelay(idleStreak, 400, 1200);
       } catch (error) {
         if (Date.now() - lastNotice > 30000) { log(`[${name}] Claim check notice (${error.status || error.message}). Will retry...`); lastNotice = Date.now(); }
         retryDelay = Math.min(10000, retryDelay * 1.5);
@@ -137,7 +138,7 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
     start() {
       if (worker.running) return worker.done;
       worker.running = true;
-      beat = setInterval(() => { worker.heartbeat().catch(error => { if (error.status !== 401) log(`[${name}] Heartbeat warning: ${error.message}`); }); }, 10000);
+      beat = setInterval(() => { worker.heartbeat().catch(error => { if (error.status !== 401) log(`[${name}] Heartbeat warning: ${error.message}`); }); }, 25000);
       beat.unref?.();
       worker.done = loop();
       return worker.done;

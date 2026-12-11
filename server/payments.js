@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import QRCode from 'qrcode';
 import { digest } from './security.js';
 import { getIdempotentResult, saveIdempotentResult } from './idempotency.js';
+import { deleteShopDocument, deleteExternalObjectKeys } from './storage.js';
 const fail = (status, message) => Object.assign(new Error(message), { status });
-export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit }) {
+export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit, onOrderQueued = () => {} }) {
   const owner = requireRole('owner');
   app.get('/api/owner/payments', owner, async (req, res) => { const [row] = await db.query('SELECT p.* FROM shop_payments p JOIN shops s ON s.id=p.shop_id WHERE s.owner_id=$1', [req.user.id]); res.json(row ?? null); });
   app.put('/api/owner/payments', owner, async (req, res) => {
@@ -98,6 +99,7 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
         await collect(tx, order, reference);
         await audit(tx, req.user.id, 'upi.manually_verified', order.id);
       });
+      onOrderQueued(order.shop_id);
       import('./notifications.js').then(({ createNotification }) => {
         createNotification(db, {
           shopId: order.shop_id,
@@ -129,6 +131,7 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
     }
     if (!['cash', 'upi'].includes(order.method)) throw fail(409, 'Use the payment provider dashboard for gateway refunds.');
     if (req.body.confirmed !== true || reference.length < 3 || reference.length > 100) throw fail(400, 'Confirm money was returned and enter the refund reference.');
+    const deletedKeys = [];
     await db.transaction(async tx => {
       const changed = await tx.query("UPDATE orders SET payment='refunded',deleted_at=$2 WHERE id=$1 AND payment='paid' AND status IN ('cancelled','failed','expired','payment_review') RETURNING id", [order.id, new Date().toISOString()]);
       if (!changed.length) {
@@ -137,10 +140,11 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
       }
       await tx.query("INSERT INTO refunds (order_id,shop_id,amount,method,state,reference,reason,created) VALUES ($1,$2,$3,$4,'completed',$5,$6,$7)", [order.id, order.shop_id, order.amount, order.method, reference, 'Order not fulfilled', new Date().toISOString()]);
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'refunded', req.user.id, 'refund.manually_confirmed', reference, new Date().toISOString()]);
-      await tx.query('DELETE FROM documents WHERE id=$1', [order.document_id]);
+      await deleteShopDocument(tx, order.document_id, { deferDeleteKeys: deletedKeys });
       await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
       await audit(tx, req.user.id, 'refund.manually_confirmed', order.id);
     });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
     const result = { ok: true };
     if (idempKey) await saveIdempotentResult(db, idempKey, req.user.id, 'order.refund', order.id, 200, result);
     res.json(result);

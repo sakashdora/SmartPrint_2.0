@@ -257,6 +257,14 @@ export const migrations = [
       await tx.query('SELECT id, type, state FROM connector_commands LIMIT 1');
       await tx.query('CREATE UNIQUE INDEX IF NOT EXISTS connectors_token_hash ON connectors(token_hash) WHERE token_hash IS NOT NULL');
     }
+  },
+  {
+    id: '0029_shop_object_storage',
+    description: 'Optional external S3/R2 object keys and byte sizes for shop uploads and documents',
+    async up(tx) {
+      await tx.query('SELECT object_key, byte_size FROM documents LIMIT 1');
+      await tx.query('SELECT object_key FROM upload_chunks LIMIT 1');
+    }
   }
 ];
 

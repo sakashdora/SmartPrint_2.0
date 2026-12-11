@@ -2205,14 +2205,47 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     return btoa(binary);
   }
 
+  async function optimizeImageForUpload(file) {
+    try {
+      if (!file || typeof document === 'undefined' || typeof createImageBitmap !== 'function') return file;
+      const type = String(file.type || '').toLowerCase();
+      if (!/^image\/(jpeg|jpg|png|webp)$/.test(type) || file.size < 900 * 1024) return file;
+      const bitmap = await createImageBitmap(file);
+      const maxDim = 2480; // Crisp 300 DPI A4 upper bound
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+      if (scale === 1 && type === 'image/jpeg' && file.size < 2.2 * 1024 * 1024) {
+        bitmap.close?.();
+        return file;
+      }
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      bitmap.close?.();
+      const outType = type === 'image/png' ? 'image/jpeg' : (type === 'image/webp' ? 'image/jpeg' : type);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, outType, 0.88));
+      if (!blob || blob.size >= file.size * 0.92) return file;
+      const cleanName = String(file.name || 'photo.jpg').replace(/\.(png|webp)$/i, '.jpg');
+      return new File([blob], cleanName, { type: outType });
+    } catch {
+      return file;
+    }
+  }
+
   async function upload(file) {
     const cached = uploadsByFile.get(file);
     if (cached && cached.expires > Date.now()) return cached.value;
     const t0 = performance.now();
-    const info = await api('/api/uploads', { method: 'POST', body: { slug, name: file.name, size: file.size } });
+    const payloadFile = await optimizeImageForUpload(file);
+    const info = await api('/api/uploads', { method: 'POST', body: { slug, name: payloadFile.name, size: payloadFile.size } });
     let nextPart = 0;
     let completedParts = 0;
-    const parts = Math.ceil(file.size / info.chunkSize);
+    const parts = Math.ceil(payloadFile.size / info.chunkSize);
     const badge = document.querySelector('#file-success-badge');
 
     const updateProgress = () => {
@@ -2232,7 +2265,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       while (nextPart < parts) {
         const part = nextPart++;
         const start = part * info.chunkSize;
-        const chunkBlob = file.slice(start, Math.min(file.size, start + info.chunkSize));
+        const chunkBlob = payloadFile.slice(start, Math.min(payloadFile.size, start + info.chunkSize));
         const base64Data = await readChunkBase64(chunkBlob);
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {

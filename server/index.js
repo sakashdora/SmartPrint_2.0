@@ -1,5 +1,6 @@
 import express from 'express';
 import { randomUUID, createHmac, timingSafeEqual } from 'node:crypto';
+import { createGzip } from 'node:zlib';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import QRCode from 'qrcode';
@@ -27,7 +28,7 @@ import { offlineRoutes, sweepReservations } from './offline.js';
 import { topupWebhook, topupRoutes } from './topups.js';
 import { monitoringRoutes, runMonitoring } from './monitoring.js';
 import { webhookRoutes, runDeliveries } from './webhooks.js';
-import { configureStorage, sweepObjectStore } from './storage.js';
+import { configureStorage, sweepObjectStore, saveShopDocument, readShopDocumentBytes, deleteShopDocument, deleteExternalObjectKeys } from './storage.js';
 import { sweepAttempts } from './queue.js';
 import { createBusinessOrg, backfillBusinessOrgs } from './orgs.js';
 
@@ -73,6 +74,72 @@ export async function createApp({ database, seed = true } = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.use(requestLogger);
+  app.use((req, res, next) => {
+    const accept = String(req.headers['accept-encoding'] || '');
+    if (req.method === 'HEAD' || !/\bgzip\b/i.test(accept)) return next();
+    let decided = false;
+    let gzip = null;
+    const origWriteHead = res.writeHead.bind(res);
+    const origWrite = res.write.bind(res);
+    const origEnd = res.end.bind(res);
+    const decide = (firstLen = 0) => {
+      if (decided) return;
+      decided = true;
+      if (res.statusCode === 204 || res.statusCode === 206 || res.statusCode === 304) return;
+      if (res.getHeader('content-encoding')) return;
+      const ct = String(res.getHeader('content-type') || '');
+      if (!/^(text\/|application\/(json|javascript|ecmascript|wasm|xml)|image\/svg\+xml)/i.test(ct)) return;
+      const cl = Number(res.getHeader('content-length'));
+      if (Number.isFinite(cl) && cl > 0 && cl < 1024) return;
+      if (!Number.isFinite(cl) && firstLen > 0 && firstLen < 1024) return;
+      res.removeHeader('content-length');
+      const etag = res.getHeader('etag');
+      if (typeof etag === 'string' && !etag.startsWith('W/')) res.setHeader('etag', `W/${etag}`);
+      res.setHeader('Content-Encoding', 'gzip');
+      const prevVary = res.getHeader('vary');
+      res.setHeader('Vary', prevVary ? `${prevVary}, Accept-Encoding` : 'Accept-Encoding');
+      gzip = createGzip({ level: 4, chunkSize: 32 * 1024 });
+      const onResDrain = () => { if (gzip) gzip.resume(); };
+      res.on('drain', onResDrain);
+      gzip.on('data', chunk => {
+        if (!origWrite(chunk)) gzip.pause();
+      });
+      gzip.on('drain', () => res.emit('drain'));
+      gzip.on('end', () => {
+        res.removeListener('drain', onResDrain);
+        origEnd();
+      });
+      gzip.on('error', () => {
+        res.removeListener('drain', onResDrain);
+        gzip = null;
+        origEnd();
+      });
+    };
+    res.writeHead = function (statusCode, reasonPhrase, headers) {
+      if (typeof reasonPhrase === 'object' && reasonPhrase !== null) { headers = reasonPhrase; reasonPhrase = undefined; }
+      res.statusCode = statusCode;
+      if (headers) for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+      decide(Number(res.getHeader('content-length')) || 2048);
+      return origWriteHead(statusCode, reasonPhrase);
+    };
+    res.write = function (chunk, encoding, cb) {
+      if (!decided) decide(chunk ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8') : 0);
+      if (gzip) return gzip.write(chunk, encoding, cb);
+      return origWrite(chunk, encoding, cb);
+    };
+    res.end = function (chunk, encoding, cb) {
+      if (!decided) decide(chunk ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8') : 0);
+      if (gzip) {
+        if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+        if (cb) gzip.once('end', cb);
+        if (chunk) gzip.write(chunk, encoding);
+        gzip.end();
+        return res;
+      }
+      return origEnd(chunk, encoding, cb);
+    };
+    next();
+  });
   if (config.production) app.set('trust proxy', 1);
 
   app.use(async (req, res, next) => {
@@ -135,7 +202,9 @@ export async function createApp({ database, seed = true } = {}) {
       if (expired) {
         await db.query('DELETE FROM sessions WHERE id=$1', [req.sessionId]);
       } else if (user) {
-        if (!user.last_seen || Date.now() - Date.parse(user.last_seen) > 60000) await db.query('UPDATE sessions SET last_seen=$1 WHERE id=$2', [now(), req.sessionId]);
+        if (!user.last_seen || Date.now() - Date.parse(user.last_seen) > 60000) {
+          db.query('UPDATE sessions SET last_seen=$1 WHERE id=$2', [now(), req.sessionId]).catch(() => {});
+        }
         delete user.password;
         if (user.status === 'suspended' || user.status === 'disabled') {
           req.user = null;
@@ -196,6 +265,7 @@ export async function createApp({ database, seed = true } = {}) {
     const eventId = req.headers['x-razorpay-event-id'];
     if (!eventId) throw fail(400, 'Missing event id.');
     const payment = event.payload?.payment?.entity;
+    let notifyCapturedShopId = null;
     await db.transaction(async tx => {
       const inserted = await tx.query('INSERT INTO payment_events (id,created) VALUES ($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id', [eventId, now()]);
       if (!inserted.length) return;
@@ -224,7 +294,9 @@ export async function createApp({ database, seed = true } = {}) {
       }
       await collect(tx, order, payment.id, payment.amount_refunded > 0);
       await audit(tx, 'gateway', 'payment.captured', order.id);
+      notifyCapturedShopId = order.shop_id;
     });
+    if (notifyCapturedShopId) notifyShopJobReady(notifyCapturedShopId);
     res.json({ received: true });
   });
   topupWebhook(app, { db });
@@ -242,10 +314,12 @@ export async function createApp({ database, seed = true } = {}) {
     version: '1.0.2',
     timestamp: new Date().toISOString()
   }));
+  let notifyShopJobReady = () => {};
   authRoutes(app, db, key, config);
   uploadRoutes(app, db, key);
-  deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance: () => maintain() });
-  paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit });
+  const deviceApi = deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance: () => maintain() });
+  if (deviceApi?.notifyShopJobReady) notifyShopJobReady = deviceApi.notifyShopJobReady;
+  paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit, onOrderQueued: shopId => notifyShopJobReady(shopId) });
   notificationRoutes(app, { db, ownerShop, requireRole });
   app.post('/api/auth/register', async (req, res) => {
     const email = String(req.body.email ?? '').trim().toLowerCase(), password = String(req.body.password ?? ''), name = String(req.body.name ?? '').trim(), location = String(req.body.location ?? '').trim();
@@ -267,13 +341,16 @@ export async function createApp({ database, seed = true } = {}) {
     if (!shop) throw fail(404, 'This shop is not accepting new orders.');
     // What the shop's printers can do, so the order page only offers options the shop can actually print.
     // Counts every connected (active) printer, so a printer that is briefly offline does not hide an option.
-    const devices = await db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shop.id]);
+    const [devices, allowOnline] = await Promise.all([
+      db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shop.id]),
+      finance.allowCheckout(shop.id)
+    ]);
     // printersReady counts printers that are connected, not paused and not reporting a fault right now; customers only
     // see this count (never printer names, faults or paper/toner detail).
     const ready = devices.filter(d => evaluateDevice(d).claimable);
     const printersReady = ready.length;
     // colorAvailable / duplexAvailable: some connected printer CAN do it. colorReady / duplexReady: one that can is ready NOW.
-    const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && await finance.allowCheckout(shop.id);
+    const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && allowOnline;
     res.json({ ...shop, onlinePayments, colorAvailable: devices.some(d => Number(d.color) === 1), duplexAvailable: devices.some(d => Number(d.duplex) === 1), colorReady: ready.some(d => Number(d.color) === 1), duplexReady: ready.some(d => Number(d.duplex) === 1), printerCount: devices.length, printersReady });
   });
   class ConcurrencyQueue {
@@ -332,7 +409,7 @@ export async function createApp({ database, seed = true } = {}) {
     const quote = { id: randomUUID(), token: token(), ...price(prepared.pages, options, shop), pages: prepared.pages, options, expires: new Date(Date.now() + 15 * 60000).toISOString() };
     const documentId = randomUUID(), sealed = encrypt(prepared.bytes, key);
     await db.transaction(async tx => {
-      await tx.query('INSERT INTO documents (id,shop_id,payload,iv,tag,expires) VALUES ($1,$2,$3,$4,$5,$6)', [documentId, shop.id, sealed.payload, sealed.iv, sealed.tag, new Date(Date.now() + 86400000).toISOString()]);
+      await saveShopDocument(tx, { id: documentId, shopId: shop.id, sealed, expires: new Date(Date.now() + 86400000).toISOString() });
       await tx.query('INSERT INTO quotes (id,shop_id,document_id,token,options,pages,sides,sheets,amount,version,expires) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [quote.id, shop.id, documentId, digest(quote.token), JSON.stringify(options), quote.pages, quote.sides, quote.sheets, quote.amount, shop.version, quote.expires]);
       // Keep encrypted source uploads until their short expiry so option edits do not re-upload them.
     });
@@ -362,7 +439,7 @@ export async function createApp({ database, seed = true } = {}) {
     const [quote] = await db.query('SELECT * FROM quotes WHERE id=$1 AND token=$2 AND expires>$3 AND used=0', [req.params.id, digest(bearer(req)), now()]);
     if (!quote) throw fail(404, 'Preview expired. Prepare it again.');
     const [doc] = await db.query('SELECT * FROM documents WHERE id=$1', [quote.document_id]);
-    if (!doc) throw fail(404, 'File has expired.'); sendPdf(req, res, decrypt(doc, key));
+    if (!doc) throw fail(404, 'File has expired.'); sendPdf(req, res, await readShopDocumentBytes(doc, key));
   });
   app.post('/api/orders', async (req, res) => {
     if (!['cash', 'online'].includes(req.body.method)) throw fail(400, 'Choose Razorpay online checkout or cash at the counter.');
@@ -598,6 +675,7 @@ export async function createApp({ database, seed = true } = {}) {
       await collect(tx, order, 'counter');
       await audit(tx, req.user.id, 'cash.collected', order.id);
     });
+    notifyShopJobReady(order.shop_id);
     createNotification(db, {
       shopId: order.shop_id,
       orderId: order.id,
@@ -653,7 +731,7 @@ export async function createApp({ database, seed = true } = {}) {
     if ((await db.query('SELECT order_id FROM print_leases WHERE order_id=$1', [order.id])).length) throw fail(409, 'The connector is handling this print. Check its physical output before taking further action.');
     const [doc] = await db.query("SELECT d.* FROM documents d JOIN orders o ON o.document_id=d.id WHERE o.id=$1 AND o.payment='paid' AND o.status='printing' AND d.expires>$2", [order.id, now()]);
     if (!doc) throw fail(404, 'File no longer available.');
-    sendPdf(req, res, decrypt(doc, key));
+    sendPdf(req, res, await readShopDocumentBytes(doc, key));
   });
   app.post('/api/owner/orders/:id/complete', async (req, res) => {
     const idempKey = req.headers['idempotency-key'];
@@ -663,6 +741,7 @@ export async function createApp({ database, seed = true } = {}) {
     }
     const order = await ownerOrder(req);
     if (req.body.confirmed !== true) throw fail(400, 'Confirm that the physical print is successful.');
+    const deletedKeys = [];
     await db.transaction(async tx => {
       const changed = await tx.query("UPDATE orders SET status='completed',deleted_at=$1 WHERE id=$2 AND status IN ('printing','awaiting_confirmation','needs_review') AND payment='paid' RETURNING id", [now(), order.id]);
       if (!changed.length) {
@@ -670,11 +749,12 @@ export async function createApp({ database, seed = true } = {}) {
         throw fail(409, 'Only a printing order can be completed.');
       }
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'completed', req.user.id, 'print.confirmed.file_deleted', 'physical_output_verified', now()]);
-      await tx.query('DELETE FROM documents WHERE id=$1', [order.document_id]);
+      await deleteShopDocument(tx, order.document_id, { deferDeleteKeys: deletedKeys });
       await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
       await audit(tx, req.user.id, 'print.confirmed.file_deleted', order.id);
       if (order.method === 'online') await finance.syncLedger(tx, order.id);
     });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
     createNotification(db, {
       shopId: order.shop_id,
       orderId: order.id,
@@ -771,10 +851,11 @@ export async function createApp({ database, seed = true } = {}) {
   monitoringRoutes(app, { db });
   webhookRoutes(app, { db });
   app.use('/api', (req, res, next) => next(fail(404, 'API route not found.')));
-  app.use('/vendor/pdfjs', express.static('node_modules/pdfjs-dist/build', { index: false }));
-  app.use('/vendor/pdfjs-fonts', express.static('node_modules/pdfjs-dist/standard_fonts', { index: false }));
-  app.use('/vendor/pdfjs-wasm', express.static('node_modules/pdfjs-dist/wasm', { index: false }));
+  app.use('/vendor/pdfjs', express.static('node_modules/pdfjs-dist/build', { index: false, maxAge: '7d', etag: true }));
+  app.use('/vendor/pdfjs-fonts', express.static('node_modules/pdfjs-dist/standard_fonts', { index: false, maxAge: '7d', etag: true }));
+  app.use('/vendor/pdfjs-wasm', express.static('node_modules/pdfjs-dist/wasm', { index: false, maxAge: '7d', etag: true }));
   app.use(express.static('public', {
+    maxAge: '1h',
     setHeaders: (res, path) => {
       if (/\.(html|js|css)$/.test(path)) {
         res.setHeader('Cache-Control', 'no-cache, must-revalidate');
@@ -783,39 +864,60 @@ export async function createApp({ database, seed = true } = {}) {
   }));
   const publicIndex = resolve(fileURLToPath(new URL('../public/index.html', import.meta.url)));
   app.get(/^\/(workspace|login)(\/.*)?$/, (req, res) => res.sendFile(publicIndex));
-  const cleanup = async () => db.transaction(async tx => {
-    await tx.query('DELETE FROM uploads WHERE expires<=$1', [now()]);
-    await tx.query('DELETE FROM preparations WHERE expires<=$1', [now()]);
-    const expired = await tx.query('SELECT id FROM documents WHERE expires<=$1', [now()]);
-    for (const doc of expired) {
-      await tx.query("UPDATE orders SET status='expired',deleted_at=$1 WHERE document_id=$2 AND status<>'completed'", [now(), doc.id]);
-      await tx.query('DELETE FROM documents WHERE id=$1', [doc.id]); await audit(tx, 'cleanup', 'file.expired.deleted', doc.id);
+  const cleanup = async () => {
+    const deletedKeys = [];
+    await db.transaction(async tx => {
+      const expiredChunks = await tx.query('SELECT uc.object_key FROM upload_chunks uc JOIN uploads u ON u.id=uc.upload_id WHERE u.expires<=$1 AND uc.object_key IS NOT NULL', [now()]);
+      for (const row of expiredChunks) deletedKeys.push(row.object_key);
+      await tx.query('DELETE FROM uploads WHERE expires<=$1', [now()]);
+      await tx.query('DELETE FROM preparations WHERE expires<=$1', [now()]);
+      const expired = await tx.query('SELECT id, object_key FROM documents WHERE expires<=$1', [now()]);
+      for (const doc of expired) {
+        if (doc.object_key) deletedKeys.push(doc.object_key);
+        await tx.query("UPDATE orders SET status='expired',deleted_at=$1 WHERE document_id=$2 AND status<>'completed'", [now(), doc.id]);
+        await tx.query('DELETE FROM documents WHERE id=$1', [doc.id]); await audit(tx, 'cleanup', 'file.expired.deleted', doc.id);
+      }
+      // A quote lives 15 minutes but its prepared document used to live 24 hours even when nobody ordered it,
+      // so anonymous quotes could fill a shop's storage quota for a day. Once every quote of a document has
+      // expired (plus a grace period that covers an order being written at the expiry instant) and no order
+      // refers to it, the document is deleted. Documents without quotes (owner test pages and remote prints
+      // always have an order) are never touched here.
+      const grace = new Date(Date.now() - 5 * 60000).toISOString();
+      const unquoted = await tx.query('SELECT id, object_key FROM documents WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id) AND NOT EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id AND q.expires>$1) AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.document_id=documents.id)', [grace]);
+      for (const doc of unquoted) if (doc.object_key) deletedKeys.push(doc.object_key);
+      await tx.query('DELETE FROM documents WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id) AND NOT EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id AND q.expires>$1) AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.document_id=documents.id)', [grace]);
+      // Housekeeping for tables that otherwise grow forever. payment_events, orders, transactions, order_history
+      // and audit are deliberately kept: they are financial evidence or dedupe records.
+      await tx.query('DELETE FROM quotes WHERE expires<=$1', [new Date(Date.now() - 7 * 86400000).toISOString()]);
+      await tx.query('DELETE FROM idempotency_keys WHERE expires<=$1', [now()]);
+      await tx.query('UPDATE stored_objects SET payload=$1, deleted_at=$2 WHERE expires<=$2 AND deleted_at IS NULL', [Buffer.alloc(0), now()]); // bucket copies are removed by sweepObjectStore
+      await tx.query('DELETE FROM email_outbox WHERE created<=$1', [new Date(Date.now() - 14 * 86400000).toISOString()]);
+      await tx.query('DELETE FROM auth_tokens WHERE expires<=$1', [new Date(Date.now() - 86400000).toISOString()]);
+      await tx.query('DELETE FROM invitations WHERE expires<=$1 AND used_at IS NULL', [new Date(Date.now() - 30 * 86400000).toISOString()]);
+      await tx.query('DELETE FROM notifications WHERE created<=$1', [new Date(Date.now() - 90 * 86400000).toISOString()]);
+    });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
+  };
+  const maintainIntervalMs = Math.max(60000, Number(process.env.SMARTPRINT_MAINTAIN_INTERVAL_MS || 120000));
+  const maintain = async () => {
+    const isPg = Boolean(db.kind?.includes('PostgreSQL'));
+    if (isPg) {
+      const [lock] = await db.query('SELECT pg_try_advisory_lock(74619201) AS acquired').catch(() => [{ acquired: true }]);
+      if (lock && lock.acquired === false) return;
     }
-    // A quote lives 15 minutes but its prepared document used to live 24 hours even when nobody ordered it,
-    // so anonymous quotes could fill a shop's storage quota for a day. Once every quote of a document has
-    // expired (plus a grace period that covers an order being written at the expiry instant) and no order
-    // refers to it, the document is deleted. Documents without quotes (owner test pages and remote prints
-    // always have an order) are never touched here.
-    const grace = new Date(Date.now() - 5 * 60000).toISOString();
-    await tx.query('DELETE FROM documents WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id) AND NOT EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id AND q.expires>$1) AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.document_id=documents.id)', [grace]);
-    // Housekeeping for tables that otherwise grow forever. payment_events, orders, transactions, order_history
-    // and audit are deliberately kept: they are financial evidence or dedupe records.
-    await tx.query('DELETE FROM quotes WHERE expires<=$1', [new Date(Date.now() - 7 * 86400000).toISOString()]);
-    await tx.query('DELETE FROM idempotency_keys WHERE expires<=$1', [now()]);
-    await tx.query('UPDATE stored_objects SET payload=$1, deleted_at=$2 WHERE expires<=$2 AND deleted_at IS NULL', [Buffer.alloc(0), now()]); // bucket copies are removed by sweepObjectStore
-    await tx.query('DELETE FROM email_outbox WHERE created<=$1', [new Date(Date.now() - 14 * 86400000).toISOString()]);
-    await tx.query('DELETE FROM auth_tokens WHERE expires<=$1', [new Date(Date.now() - 86400000).toISOString()]);
-    await tx.query('DELETE FROM invitations WHERE expires<=$1 AND used_at IS NULL', [new Date(Date.now() - 30 * 86400000).toISOString()]);
-    await tx.query('DELETE FROM notifications WHERE created<=$1', [new Date(Date.now() - 90 * 86400000).toISOString()]);
-  });
-  const maintain = async () => { await cleanup(); await sweepLeases(db); await sweepAttempts(db); await sweepReservations(db).catch(error => console.warn('[Offline] reservation sweep failed:', error.message)); await sweepObjectStore(db).catch(error => console.warn('[Storage] sweep failed:', error.message)); await runMonitoring(db).catch(error => console.warn('[Monitoring] run failed:', error.message)); await runDeliveries(db).catch(error => console.warn('[Webhooks] delivery run failed:', error.message)); await db.query('DELETE FROM sessions WHERE expires<=$1', [now()]); await db.query('DELETE FROM rate_limits WHERE expires<=$1', [now()]); await db.query("INSERT INTO worker_status (id,last_success) VALUES ('cleanup',$1) ON CONFLICT(id) DO UPDATE SET last_success=$1", [now()]); };
+    try {
+      await cleanup(); await sweepLeases(db); await sweepAttempts(db); await sweepReservations(db).catch(error => console.warn('[Offline] reservation sweep failed:', error.message)); await sweepObjectStore(db).catch(error => console.warn('[Storage] sweep failed:', error.message)); await runMonitoring(db).catch(error => console.warn('[Monitoring] run failed:', error.message)); await runDeliveries(db).catch(error => console.warn('[Webhooks] delivery run failed:', error.message)); await db.query('DELETE FROM sessions WHERE expires<=$1', [now()]); await db.query('DELETE FROM rate_limits WHERE expires<=$1', [now()]); await db.query("INSERT INTO worker_status (id,last_success) VALUES ('cleanup',$1) ON CONFLICT(id) DO UPDATE SET last_success=$1", [now()]);
+    } finally {
+      if (isPg) await db.query('SELECT pg_advisory_unlock(74619201)').catch(() => {});
+    }
+  };
   const reconcileFinance = async () => {
     await finance.reconcileDue(collect).catch(() => console.warn('[Payments] Reconciliation will retry on the next cycle.'));
     await finance.processPayouts().catch(() => console.warn('[Payouts] The next maintenance cycle will check for work.'));
     await finance.reconcileSettlements().catch(() => console.warn('[Payments] Settlement reporting will retry on the next cycle.'));
   };
   app.get('/maintenance', async (req, res) => { if (!process.env.CRON_SECRET || digest(req.headers.authorization || '') !== digest(`Bearer ${process.env.CRON_SECRET}`)) return res.sendStatus(401); await maintain(); res.json({ ok: true }); });
-  app.get('/readyz', async (req, res) => { const [row] = await db.query("SELECT last_success FROM worker_status WHERE id='cleanup'"); const ready = row && Date.now() - Date.parse(row.last_success) < 180000; res.status(ready ? 200 : 503).json({ ready: Boolean(ready) }); });
+  app.get('/readyz', async (req, res) => { const [row] = await db.query("SELECT last_success FROM worker_status WHERE id='cleanup'"); const ready = row && Date.now() - Date.parse(row.last_success) < Math.max(180000, maintainIntervalMs * 2); res.status(ready ? 200 : 503).json({ ready: Boolean(ready) }); });
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
     const status = error.status ?? (error.type === 'entity.too.large' ? 413 : 500);
@@ -825,7 +927,7 @@ export async function createApp({ database, seed = true } = {}) {
   const timer = setInterval(() => {
     maintain().catch(() => console.error('Maintenance failed; check database and cleanup alerts.'));
     reconcileFinance();
-  }, 60000);
+  }, maintainIntervalMs);
   timer.unref();
   if (process.env.VERCEL) {
     maintain().catch(error => console.warn('[SmartPrint] Initial serverless maintenance sweep deferred:', error.message));
