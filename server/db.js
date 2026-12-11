@@ -34,7 +34,14 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
   if (url) {
     let hasSmartprintSchema = true;
     const scoped = sql => hasSmartprintSchema ? qualify(sql) : sql;
-    const pool = new pg.Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 10000, idleTimeoutMillis: 60000 });
+    const pool = new pg.Pool({
+      connectionString: url,
+      max: Number(process.env.PG_POOL_MAX) || 10,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 60000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000
+    });
     pool.on('error', () => console.error('Idle database connection closed; the next request will reconnect.'));
     const connect = async () => {
       for (let attempt = 0; ; attempt++) {
@@ -142,7 +149,10 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['shop_payout_requests', 'transferred_by', 'TEXT'],
             ['connectors', 'token_hash', 'TEXT'],
             ['connectors', 'drivers_json', "TEXT DEFAULT '[]'"],
-            ['connector_pairings', 'link_code', 'TEXT']
+            ['connector_pairings', 'link_code', 'TEXT'],
+            ['documents', 'object_key', 'TEXT'],
+            ['documents', 'byte_size', 'INTEGER'],
+            ['upload_chunks', 'object_key', 'TEXT']
           ]) {
             try {
               await client.query(`SAVEPOINT sp_${table}_${column}`);
@@ -229,6 +239,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE connectors ADD COLUMN drivers_json TEXT DEFAULT '[]';"); } catch {}
       try { sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS connectors_token_hash ON connectors(token_hash) WHERE token_hash IS NOT NULL;"); } catch {}
       try { sqlite.exec("ALTER TABLE connector_pairings ADD COLUMN link_code TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE documents ADD COLUMN object_key TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE documents ADD COLUMN byte_size INTEGER;"); } catch {}
+      try { sqlite.exec("ALTER TABLE upload_chunks ADD COLUMN object_key TEXT;"); } catch {}
     }),
     close: () => sqlite.close(),
     transaction: fn => serial(async () => {

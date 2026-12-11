@@ -1,8 +1,10 @@
 import { randomUUID, randomInt } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { token, digest, decrypt, encrypt } from './security.js';
 import { sendPdf, resolveUploads } from './uploads.js';
+import { saveShopChunk, readShopChunkBytes, saveShopDocument, readShopDocumentBytes, deleteShopDocument, deleteShopUpload, deleteExternalObjectKeys } from './storage.js';
 import { price, validateOptions } from './print-options.js';
 import { generateTestPage } from './diagnostic-page.js';
 import { localProcess } from './process-client.js';
@@ -256,8 +258,17 @@ export function isLocalRequest(req) {
   return ['localhost', '127.0.0.1', '::1'].includes(host);
 }
 
-export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance }) {
+export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance, notifyShopJobReady: externalNotify = null }) {
   const owner = requireRole('owner');
+  const jobEvents = new EventEmitter();
+  jobEvents.setMaxListeners(0);
+  const notifyJob = shopId => {
+    if (!shopId) return;
+    jobEvents.emit(`shop:${shopId}`);
+    if (externalNotify) externalNotify(shopId);
+  };
+  const connectorWriteThrottle = new Map();
+  let lastMaintenancePing = 0;
 
   app.get('/api/owner/printers/scan', owner, async (req, res) => {
     const shop = await ownerShop(req);
@@ -647,6 +658,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const nextState = Number(device.paused) ? 0 : 1;
     await db.query('UPDATE devices SET paused=$1, paused_note=$2 WHERE id=$3', [nextState, nextState ? 'Paused by owner' : null, device.id]);
     await audit(db, req.user.id, nextState ? 'device.paused' : 'device.resumed', device.id);
+    if (!nextState) notifyJob(shop.id);
     res.json({ ok: true, is_paused: nextState });
   });
 
@@ -707,10 +719,11 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const sealed = encrypt(testBytes, key);
     const options = { color: device.color ? 'color' : 'bw', duplex: false, copies: 1, layout: 'single', range: '', file_name: 'SmartPrint_Diagnostic_Test.pdf', priority: 100 };
     await db.transaction(async tx => {
-      await tx.query('INSERT INTO documents (id,shop_id,payload,iv,tag,expires) VALUES ($1,$2,$3,$4,$5,$6)', [docId, shop.id, sealed.payload, sealed.iv, sealed.tag, new Date(Date.now() + 86400000).toISOString()]);
+      await saveShopDocument(tx, { id: docId, shopId: shop.id, sealed, expires: new Date(Date.now() + 86400000).toISOString() });
       await tx.query("INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created,file_name,target_device_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'paid','queued',$11,$12,$13)", [orderId, shop.id, docId, digest(receipt), JSON.stringify(options), 1, 1, 1, 0, 'cash', now(), 'SmartPrint_Diagnostic_Test.pdf', device.id]);
       await audit(tx, req.user.id, 'device.test_printed', device.id);
     });
+    notifyJob(shop.id);
     res.json({ ok: true, orderId, deviceId: device.id, deviceName: device.name, state: 'queued', message: `Test page queued specifically for ${device.name}. Waiting for Windows spooler acceptance...` });
   });
 
@@ -788,11 +801,12 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const pricing = price(prepared.pages, options, shop);
 
     await db.transaction(async tx => {
-      await tx.query('INSERT INTO documents (id,shop_id,payload,iv,tag,expires) VALUES ($1,$2,$3,$4,$5,$6)', [docId, shop.id, sealed.payload, sealed.iv, sealed.tag, new Date(Date.now() + 86400000).toISOString()]);
+      await saveShopDocument(tx, { id: docId, shopId: shop.id, sealed, expires: new Date(Date.now() + 86400000).toISOString() });
       await tx.query("INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created,file_name,priority) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'owner_remote','paid','queued',$10,$11,$12)", [orderId, shop.id, docId, digest(receiptToken), JSON.stringify(options), prepared.pages, pricing.sides, pricing.sheets, 0, now(), fileName, 25]);
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), orderId, 'created', 'queued', req.user.id, 'owner.remote_print', `Target: ${onlineDevice.name}`, now()]);
       await audit(tx, req.user.id, 'owner.remote_print_submitted', orderId);
     });
+    notifyJob(shop.id);
 
     logEvent('owner.remote_print_submitted', {
       shopId: shop.id,
@@ -875,6 +889,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
 
       await audit(tx, req.user.id, 'order.retried', order.id);
     });
+    notifyJob(shop.id);
     res.json({ ok: true, message: 'Print job re-queued for your shop printer.' });
   });
   app.delete('/api/owner/devices/:id', owner, async (req, res) => {
@@ -1061,10 +1076,19 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const [shop] = await db.query('SELECT id, name FROM shops WHERE id=$1', [req.device.shop_id]);
     const connId = req.body?.connectorId || req.device.connector_id;
     if (connId) {
-      await db.query(
-        'UPDATE connectors SET last_heartbeat=$1, machine_name=COALESCE($2,machine_name), version=COALESCE($3,version) WHERE id=$4 AND shop_id=$5 AND status=$6',
-        [now(), req.body?.machineName || null, req.body?.version || null, String(connId).slice(0, 100), req.device.shop_id, 'active']
-      ).catch(() => { });
+      const cleanConnId = String(connId).slice(0, 100);
+      const nextMachine = req.body?.machineName || null;
+      const nextVer = req.body?.version || null;
+      const prevWrite = connectorWriteThrottle.get(cleanConnId);
+      const changedMeta = (nextMachine && prevWrite?.machineName !== nextMachine) || (nextVer && prevWrite?.version !== nextVer);
+      if (!prevWrite || Date.now() - prevWrite.at >= 30000 || changedMeta) {
+        connectorWriteThrottle.set(cleanConnId, { at: Date.now(), machineName: nextMachine || prevWrite?.machineName || null, version: nextVer || prevWrite?.version || null });
+        if (connectorWriteThrottle.size > 5000) connectorWriteThrottle.clear();
+        db.query(
+          'UPDATE connectors SET last_heartbeat=$1, machine_name=COALESCE($2,machine_name), version=COALESCE($3,version) WHERE id=$4 AND shop_id=$5 AND status=$6',
+          [now(), nextMachine, nextVer, cleanConnId, req.device.shop_id, 'active']
+        ).catch(() => { });
+      }
     }
     // Respond immediately so device heartbeats are fast (<5ms) and never timeout
     res.json({
@@ -1074,12 +1098,12 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       latestConnectorVersion: CONNECTOR_VERSION,
       connectorBundleHash: CONNECTOR_BUNDLE_HASH
     });
-    // Run cleanup asynchronously in background if overdue
-    db.query("SELECT last_success FROM worker_status WHERE id='cleanup'").then(([worker]) => {
-      if (!worker || Date.now() - Date.parse(worker.last_success) > 60000) {
-        maintenance().catch(() => { });
-      }
-    }).catch(() => { });
+    // Run cleanup asynchronously in background only when maintenance interval elapsed (avoids 10s worker_status queries)
+    const maintInterval = Math.max(60000, Number(process.env.SMARTPRINT_MAINTAIN_INTERVAL_MS || 120000));
+    if (Date.now() - lastMaintenancePing > maintInterval) {
+      lastMaintenancePing = Date.now();
+      maintenance().catch(() => { });
+    }
   });
   app.get('/api/device/connector/bundle', async (req, res) => {
     res.json(connectorBundlePayload());
@@ -1179,7 +1203,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   const ownPrep = async req => { const [prep] = await db.query("SELECT * FROM preparations WHERE id=$1 AND device_id=$2 AND shop_id=$3 AND state='processing' AND expires>$4", [req.params.id, req.device.id, req.device.shop_id, now()]); if (!prep) throw fail(404, 'Preparation not assigned to this device.'); return prep; };
   app.get('/api/device/preparations/:id/files/:file/:part', async (req, res) => {
     const prep = await ownPrep(req); if (!JSON.parse(prep.files).includes(req.params.file)) throw fail(404, 'File not part of this preparation.');
-    const [chunk] = await db.query('SELECT * FROM upload_chunks WHERE upload_id=$1 AND part=$2', [req.params.file, Number(req.params.part)]); if (!chunk) throw fail(404, 'Upload part unavailable.'); res.type('application/octet-stream').send(decrypt(chunk, key));
+    const [chunk] = await db.query('SELECT * FROM upload_chunks WHERE upload_id=$1 AND part=$2', [req.params.file, Number(req.params.part)]); if (!chunk) throw fail(404, 'Upload part unavailable.'); res.type('application/octet-stream').send(await readShopChunkBytes(chunk, key));
   });
   app.post('/api/device/preparations/:id/result', async (req, res) => {
     const prep = await ownPrep(req); const size = req.body.size;
@@ -1192,68 +1216,107 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const part = Number(req.params.part), data = req.body.data;
     if (!upload || !Number.isInteger(part) || part < 0 || part >= Math.ceil(upload.size / 1048576) || typeof data !== 'string' || data.length > 1400000) throw fail(400, 'Invalid result chunk.');
     const bytes = Buffer.from(data, 'base64'); if (bytes.length !== Math.min(1048576, upload.size - part * 1048576)) throw fail(400, 'Invalid result size.');
-    const sealed = encrypt(bytes, key); await db.query('INSERT INTO upload_chunks (upload_id,part,payload,iv,tag) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(upload_id,part) DO NOTHING', [upload.id, part, sealed.payload, sealed.iv, sealed.tag]); res.json({ ok: true });
+    const sealed = encrypt(bytes, key); await saveShopChunk(db, { uploadId: upload.id, part, sealed }); res.json({ ok: true });
   });
   app.post('/api/device/preparations/:id/complete', async (req, res) => {
     const pages = req.body.pages;
     if (!Number.isInteger(pages) || pages < 1 || pages > 100) throw fail(400, 'Invalid source page count.');
+    const deletedKeys = [];
     await db.transaction(async tx => {
       const [prep] = await tx.query("UPDATE preparations SET state='ready' WHERE id=$1 AND shop_id=$2 AND device_id=$3 AND state='processing' AND expires>$4 RETURNING *", [req.params.id, req.device.shop_id, req.device.id, now()]);
       if (!prep) throw fail(409, 'Preparation already completed or expired.');
       const [upload] = await tx.query('SELECT * FROM uploads WHERE id=$1', [`result-${prep.id}`]);
       const chunks = await tx.query('SELECT * FROM upload_chunks WHERE upload_id=$1 ORDER BY part', [`result-${prep.id}`]);
       if (!upload || chunks.length !== Math.ceil(upload.size / 1048576)) throw fail(409, 'Prepared document is incomplete.');
-      const bytes = Buffer.concat(chunks.map(c => decrypt(c, key))); if (bytes.subarray(0, 5).toString() !== '%PDF-') throw fail(400, 'Prepared result must be a PDF.');
+      const bytes = Buffer.concat(await Promise.all(chunks.map(c => readShopChunkBytes(c, key)))); if (bytes.subarray(0, 5).toString() !== '%PDF-') throw fail(400, 'Prepared result must be a PDF.');
       const [shop] = await tx.query('SELECT * FROM shops WHERE id=$1', [prep.shop_id]), options = validateOptions(JSON.parse(prep.options));
       const quote = price(pages, options, shop), sealed = encrypt(bytes, key), documentId = randomUUID();
-      await tx.query('INSERT INTO documents (id,shop_id,payload,iv,tag,expires) VALUES ($1,$2,$3,$4,$5,$6)', [documentId, shop.id, sealed.payload, sealed.iv, sealed.tag, new Date(Date.now() + 86400000).toISOString()]);
+      await saveShopDocument(tx, { id: documentId, shopId: shop.id, sealed, expires: new Date(Date.now() + 86400000).toISOString() });
       const expires = new Date(Date.now() + 15 * 60000).toISOString();
       await tx.query('UPDATE preparations SET expires=$1 WHERE id=$2', [expires, prep.id]);
       await tx.query('INSERT INTO quotes (id,shop_id,document_id,token,options,pages,sides,sheets,amount,version,expires) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)', [prep.id, shop.id, documentId, prep.token, prep.options, pages, quote.sides, quote.sheets, quote.amount, shop.version, expires]);
-      await tx.query('DELETE FROM uploads WHERE id=$1', [upload.id]);
-    }); res.json({ ok: true });
-  });
-  app.post('/api/device/preparations/:id/fail', async (req, res) => { const prep = await ownPrep(req); await db.transaction(async tx => { await tx.query("UPDATE preparations SET state='failed',error=$1 WHERE id=$2", [String(req.body.error || 'Unable to prepare this file. Export it as PDF and retry.').slice(0, 200), prep.id]); for (const id of [...JSON.parse(prep.files), `result-${prep.id}`]) await tx.query('DELETE FROM uploads WHERE id=$1', [id]); }); res.json({ ok: true }); });
-  app.post('/api/device/claim', async (req, res) => {
-    const leaseToken = token();
-    const skipped = [];
-    const result = await db.transaction(async tx => {
-      // Serialize claims from duplicated connector processes using the same credential, and read the
-      // device's capabilities under that lock so a capability report mid-request is respected.
-      const [device] = await tx.query('UPDATE devices SET heartbeat=$1 WHERE id=$2 AND active=1 RETURNING *', [now(), req.device.id]);
-      if (!device) return null;
-      if (Number(device.paused)) return null;
-      // A printer Windows reports as jammed, out of paper, offline, ... is not offered work: the job stays queued
-      // (and paid) instead of being sent to a printer that cannot print it.
-      if (!evaluateDevice(device).claimable) return null;
-      const [existing] = await tx.query("SELECT order_id FROM print_leases WHERE device_id=$1 AND state IN ('claimed','submitted') AND expires>$2", [req.device.id, now()]);
-      if (existing) return null;
-      const candidates = await tx.query("SELECT o.* FROM orders o JOIN shops s ON s.id=o.shop_id WHERE o.shop_id=$1 AND o.status='queued' AND o.payment='paid' AND s.status='active' ORDER BY o.created ASC LIMIT 200", [req.device.shop_id]);
-      const parsed = candidates.map(o => {
-        try { return { order: o, options: typeof o.options === 'string' ? JSON.parse(o.options) : (o.options || {}) }; }
-        catch { return { order: o, options: null }; }
-      }).filter(c => c.options);
-      parsed.sort((a, b) => ((b.options.priority || 0) - (a.options.priority || 0)) || a.order.created.localeCompare(b.order.created));
-      for (const { order, options } of parsed) {
-        if (order.target_device_id && order.target_device_id !== req.device.id) continue;
-        // An incompatible job stays queued for a capable printer; it is never "only job, print anyway".
-        if (!printerSupports(device, options)) { skipped.push({ id: order.id, options }); continue; }
-        const changed = await tx.query("UPDATE orders SET status='printing' WHERE id=$1 AND status='queued' AND payment='paid' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$2) RETURNING id", [order.id, now()]);
-        if (!changed.length) continue; // taken by another printer or expired; try the next compatible job
-        await tx.query("DELETE FROM print_leases WHERE order_id=$1", [order.id]);
-        await tx.query("INSERT INTO print_leases (order_id,device_id,token,expires,state) VALUES ($1,$2,$3,$4,'claimed')", [order.id, req.device.id, digest(leaseToken), new Date(Date.now() + 180000).toISOString()]);
-        return {
-          id: order.id,
-          token: leaseToken,
-          attempt: options.attempt || 1,
-          options
-        };
-      }
-      return null;
+      await deleteShopUpload(tx, upload.id, { deferDeleteKeys: deletedKeys });
     });
-    res.json(result);
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    res.json({ ok: true });
+  });
+  app.post('/api/device/preparations/:id/fail', async (req, res) => {
+    const prep = await ownPrep(req);
+    const deletedKeys = [];
+    await db.transaction(async tx => {
+      await tx.query("UPDATE preparations SET state='failed',error=$1 WHERE id=$2", [String(req.body.error || 'Unable to prepare this file. Export it as PDF and retry.').slice(0, 200), prep.id]);
+      for (const id of [...JSON.parse(prep.files), `result-${prep.id}`]) await deleteShopUpload(tx, id, { deferDeleteKeys: deletedKeys });
+    });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    res.json({ ok: true });
+  });
+  app.post('/api/device/claim', async (req, res) => {
+    const waitMs = Math.max(0, Math.min(20000, Number(req.query.wait ?? req.headers['x-wait-ms'] ?? 0) || 0));
+    const tryClaim = async () => {
+      const leaseToken = token();
+      const skipped = [];
+      let claimable = false;
+      const result = await db.transaction(async tx => {
+        // Serialize claims from duplicated connector processes using the same credential, and read the
+        // device's capabilities under that lock so a capability report mid-request is respected.
+        const [device] = await tx.query('UPDATE devices SET heartbeat=$1 WHERE id=$2 AND active=1 RETURNING *', [now(), req.device.id]);
+        if (!device) return null;
+        if (Number(device.paused)) return null;
+        // A printer Windows reports as jammed, out of paper, offline, ... is not offered work: the job stays queued
+        // (and paid) instead of being sent to a printer that cannot print it.
+        if (!evaluateDevice(device).claimable) return null;
+        const [existing] = await tx.query("SELECT order_id FROM print_leases WHERE device_id=$1 AND state IN ('claimed','submitted') AND expires>$2", [req.device.id, now()]);
+        if (existing) return null;
+        claimable = true;
+        const candidates = await tx.query("SELECT o.* FROM orders o JOIN shops s ON s.id=o.shop_id WHERE o.shop_id=$1 AND o.status='queued' AND o.payment='paid' AND s.status='active' ORDER BY o.created ASC LIMIT 200", [req.device.shop_id]);
+        const parsed = candidates.map(o => {
+          try { return { order: o, options: typeof o.options === 'string' ? JSON.parse(o.options) : (o.options || {}) }; }
+          catch { return { order: o, options: null }; }
+        }).filter(c => c.options);
+        parsed.sort((a, b) => ((b.options.priority || 0) - (a.options.priority || 0)) || a.order.created.localeCompare(b.order.created));
+        for (const { order, options } of parsed) {
+          if (order.target_device_id && order.target_device_id !== req.device.id) continue;
+          // An incompatible job stays queued for a capable printer; it is never "only job, print anyway".
+          if (!printerSupports(device, options)) { skipped.push({ id: order.id, options }); continue; }
+          const changed = await tx.query("UPDATE orders SET status='printing' WHERE id=$1 AND status='queued' AND payment='paid' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$2) RETURNING id", [order.id, now()]);
+          if (!changed.length) continue; // taken by another printer or expired; try the next compatible job
+          await tx.query("DELETE FROM print_leases WHERE order_id=$1", [order.id]);
+          await tx.query("INSERT INTO print_leases (order_id,device_id,token,expires,state) VALUES ($1,$2,$3,$4,'claimed')", [order.id, req.device.id, digest(leaseToken), new Date(Date.now() + 180000).toISOString()]);
+          return {
+            id: order.id,
+            token: leaseToken,
+            attempt: options.attempt || 1,
+            options
+          };
+        }
+        return null;
+      });
+      return { result, skipped, claimable };
+    };
+    let attempt = await tryClaim();
+    if (!attempt.result && attempt.claimable && waitMs >= 1000) {
+      await new Promise(resolve => {
+        const keyName = `shop:${req.device.shop_id}`;
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          jobEvents.removeListener(keyName, onWake);
+          req.removeListener('close', finish);
+          resolve();
+        };
+        const onWake = () => finish();
+        const timer = setTimeout(finish, waitMs);
+        timer.unref?.();
+        jobEvents.on(keyName, onWake);
+        req.on('close', finish);
+      });
+      if (!req.destroyed) attempt = await tryClaim();
+    }
+    if (!res.headersSent) res.json(attempt.result);
     // Diagnostics run after the response and outside the claim transaction.
-    alertUnroutableJobs(db, req.device.shop_id, skipped).catch(() => { });
+    if (attempt.skipped.length) alertUnroutableJobs(db, req.device.shop_id, attempt.skipped).catch(() => { });
   });
   const ownLease = async req => { const [row] = await db.query('SELECT o.*,l.state AS lease_state FROM print_leases l JOIN orders o ON o.id=l.order_id WHERE l.order_id=$1 AND l.device_id=$2 AND l.token=$3 AND l.expires>$4', [req.params.id, req.device.id, digest(req.headers['x-lease-token'] || ''), now()]); if (!row) throw fail(404, 'Print lease expired or does not belong to this device.'); return row; };
   app.get('/api/device/jobs/:id/document', async (req, res) => {
@@ -1261,7 +1324,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (order.lease_state !== 'claimed' || order.payment !== 'paid' || order.status !== 'printing') throw fail(409, 'This order is no longer available to print.');
     const [doc] = await db.query('SELECT * FROM documents WHERE id=$1 AND expires>$2', [order.document_id, now()]);
     if (!doc) throw fail(404, 'Document expired.');
-    sendPdf(req, res, decrypt(doc, key));
+    sendPdf(req, res, await readShopDocumentBytes(doc, key));
   });
   app.post('/api/device/jobs/:id/events', async (req, res) => {
     const order = await ownLease(req), event = req.body.event;
@@ -1293,6 +1356,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   });
   app.post('/api/owner/orders/:id/cancel', owner, async (req, res) => {
     const shop = await ownerShop(req);
+    const deletedKeys = [];
     const result = await db.transaction(async tx => {
       const [current] = await tx.query('SELECT o.*, l.state AS lease_state FROM orders o LEFT JOIN print_leases l ON l.order_id=o.id WHERE o.id=$1 AND o.shop_id=$2', [req.params.id, shop.id]);
       if (!current) throw fail(404, 'Order not found.');
@@ -1315,13 +1379,15 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       } else {
         await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
       }
-      await tx.query('DELETE FROM documents WHERE id=$1', [order.document_id]);
+      await deleteShopDocument(tx, order.document_id, { deferDeleteKeys: deletedKeys });
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'cancelled', req.user.id, 'order.cancelled', 'manual', now()]);
       await audit(tx, req.user.id, 'order.cancelled', order.id);
       return { ok: true };
     });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
     res.json(result);
   });
+  return { notifyShopJobReady: notifyJob };
 }
 const CANCEL_SENT_TO_PRINTER = 'This job was already sent to the printer, so it cannot be cancelled. Check the printer: confirm the output, or choose “Print failed / stop” and then cancel.';
 // Returns why an order cannot be cancelled safely, or null when it can.

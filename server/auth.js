@@ -9,25 +9,34 @@ import {
 import { token, digest, hashPassword, checkPassword, encrypt, decrypt, totpStep, base32, limitRate, mfaPolicy } from './security.js';
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
-const webauthnChallenges = new Map();
 export const CHALLENGE_TTL_MS = 300000;
-const saveChallenge = (key, challenge, userId = null) => {
-  // Drop expired, never-used challenges so unauthenticated option requests cannot grow memory forever.
-  if (webauthnChallenges.size > 1000) for (const [k, v] of webauthnChallenges) if (Date.now() > v.expires) webauthnChallenges.delete(k);
-  webauthnChallenges.set(key, { challenge, userId, expires: Date.now() + CHALLENGE_TTL_MS });
-};
-// Single use: a challenge is removed on first lookup, whether or not verification then succeeds.
-const takeChallenge = (key) => {
-  if (typeof key !== 'string') return null;
-  const item = webauthnChallenges.get(key);
-  if (!item) return null;
-  webauthnChallenges.delete(key);
-  if (Date.now() > item.expires) return null;
-  return item;
-};
+const WEBAUTHN_ACTOR = 'webauthn';
+const WEBAUTHN_OP = 'challenge';
+const challengeKeyHash = key => digest(`webauthn:${key}`);
 
 export function authRoutes(app, db, key, config, onSessionInvalidate) {
   const cookieOptions = { httpOnly: true, sameSite: 'lax', secure: config.production, path: '/', maxAge: 8 * 3600000 };
+  const saveChallenge = async (challengeId, challenge, userId = null) => {
+    const nowIso = new Date().toISOString();
+    const expiresIso = new Date(Date.now() + CHALLENGE_TTL_MS).toISOString();
+    const rowKey = challengeKeyHash(challengeId);
+    const body = JSON.stringify({ challenge, userId, expires: Date.now() + CHALLENGE_TTL_MS });
+    await db.query(
+      'INSERT INTO idempotency_keys (key,actor,operation,resource_id,response_status,response_body,expires,created) VALUES ($1,$2,$3,$4,200,$5,$6,$7) ON CONFLICT(key) DO UPDATE SET response_body=$5, expires=$6, created=$7',
+      [rowKey, WEBAUTHN_ACTOR, WEBAUTHN_OP, userId, body, expiresIso, nowIso]
+    );
+  };
+  const takeChallenge = async (challengeId) => {
+    if (typeof challengeId !== 'string') return null;
+    const rows = await db.query(
+      'DELETE FROM idempotency_keys WHERE key=$1 AND actor=$2 AND operation=$3 RETURNING response_body, expires',
+      [challengeKeyHash(challengeId), WEBAUTHN_ACTOR, WEBAUTHN_OP]
+    );
+    const row = rows[0];
+    if (!row) return null;
+    if (Date.parse(row.expires) <= Date.now()) return null;
+    try { return JSON.parse(row.response_body); } catch { return null; }
+  };
   // A real Argon2id hash so unknown emails cost the same verification time as known ones.
   let dummyHash;
   const getDummyHash = () => (dummyHash ??= hashPassword(randomBytes(32).toString('hex')));
@@ -230,13 +239,13 @@ export function authRoutes(app, db, key, config, onSessionInvalidate) {
         userVerification: 'preferred'
       }
     });
-    saveChallenge(`reg:${req.user.id}`, options.challenge);
+    await saveChallenge(`reg:${req.user.id}`, options.challenge);
     res.json(options);
   });
 
   app.post('/api/auth/webauthn/register-verify', requireSession, async (req, res) => {
     await limitRate(db, 'webauthn-reg', req.user.id, 10, 900);
-    const expectedChallenge = takeChallenge(`reg:${req.user.id}`)?.challenge;
+    const expectedChallenge = (await takeChallenge(`reg:${req.user.id}`))?.challenge;
     if (!expectedChallenge) throw fail(400, 'Passkey registration timed out. Please try again.');
     const expectedRPID = getExpectedRPIDs(req);
     const expectedOrigin = getExpectedOrigins(req);
@@ -293,7 +302,7 @@ export function authRoutes(app, db, key, config, onSessionInvalidate) {
     });
     // An unguessable key per request: clients cannot overwrite or consume another user's challenge.
     const challengeKey = `auth:${token()}`;
-    saveChallenge(challengeKey, options.challenge, userId || null);
+    await saveChallenge(challengeKey, options.challenge, userId || null);
     res.json({ ...options, challengeKey });
   });
 
@@ -301,7 +310,7 @@ export function authRoutes(app, db, key, config, onSessionInvalidate) {
     const { response, challengeKey } = req.body;
     if (!response?.id || typeof challengeKey !== 'string' || !challengeKey.startsWith('auth:')) throw fail(400, 'Invalid passkey assertion.');
     // Consumed before any other check, so a challenge can never be tried twice.
-    const issued = takeChallenge(challengeKey);
+    const issued = await takeChallenge(challengeKey);
     if (!issued) throw fail(400, 'Authentication timed out. Please try again.');
     const [passkey] = await db.query('SELECT p.*, u.id as user_id, u.email, u.role, u.status FROM passkeys p JOIN users u ON u.id=p.user_id WHERE p.id=$1', [String(response.id)]);
     if (!passkey) throw fail(401, 'Passkey credential not recognized.');

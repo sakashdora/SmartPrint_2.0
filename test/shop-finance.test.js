@@ -158,10 +158,21 @@ test('Route auto-print, fee snapshots, payout approval, and refund recovery', as
   const failedReceipt = (await call(`/api/orders/${first.id}`, { bearer: first.token })).body;
   assert.equal(failedReceipt.payment_attempt_failed, true);
   assert.equal(failedReceipt.payment, 'pending');
-  await db.query("CREATE TRIGGER test_capture_rollback BEFORE INSERT ON shop_finance_postings BEGIN SELECT RAISE(ABORT, 'Test journal unavailable'); END");
+  const isPg = Boolean(db.kind?.includes('PostgreSQL'));
+  if (isPg) {
+    await db.query("CREATE OR REPLACE FUNCTION smartprint.test_capture_rollback_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Test journal unavailable'; END; $$");
+    await db.query('CREATE TRIGGER test_capture_rollback BEFORE INSERT ON shop_finance_postings FOR EACH ROW EXECUTE FUNCTION smartprint.test_capture_rollback_fn()');
+  } else {
+    await db.query("CREATE TRIGGER test_capture_rollback BEFORE INSERT ON shop_finance_postings BEGIN SELECT RAISE(ABORT, 'Test journal unavailable'); END");
+  }
   assert.equal((await webhook('order.paid', payment, 'evt_first')).status, 500);
   assert.equal((await call(`/api/orders/${first.id}`, { bearer: first.token })).body.payment, 'pending', 'Payment, print release and journal roll back together');
-  await db.query('DROP TRIGGER test_capture_rollback');
+  if (isPg) {
+    await db.query('DROP TRIGGER test_capture_rollback ON shop_finance_postings');
+    await db.query('DROP FUNCTION IF EXISTS smartprint.test_capture_rollback_fn()');
+  } else {
+    await db.query('DROP TRIGGER test_capture_rollback');
+  }
   assert.equal((await webhook('order.paid', payment, 'evt_first')).status, 200);
   assert.equal((await webhook('payment.captured', payments.get('pay_route_1'), 'evt_first')).status, 200);
   assert.equal((await webhook('payment.captured', payment, 'evt_capture_repeated')).status, 200);

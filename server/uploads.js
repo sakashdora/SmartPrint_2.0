@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { token, digest, encrypt, decrypt } from './security.js';
+import { token, digest, encrypt } from './security.js';
+import { saveShopChunk, readShopChunkBytes } from './storage.js';
 export const CHUNK = 1024 * 1024;
 const fail = (status, message) => Object.assign(new Error(message), { status });
 export function uploadRoutes(app, db, key) {
@@ -12,7 +13,7 @@ export function uploadRoutes(app, db, key) {
     await db.transaction(async tx => {
       await tx.query('UPDATE shops SET version=version WHERE id=$1 RETURNING id', [shop.id]);
       const [uploads] = await tx.query('SELECT COALESCE(SUM(size),0) AS size FROM uploads WHERE shop_id=$1', [shop.id]);
-      const [documents] = await tx.query('SELECT COALESCE(SUM(OCTET_LENGTH(payload)),0) AS size FROM documents WHERE shop_id=$1', [shop.id]);
+      const [documents] = await tx.query('SELECT COALESCE(SUM(COALESCE(byte_size, OCTET_LENGTH(payload))),0) AS size FROM documents WHERE shop_id=$1', [shop.id]);
       if (Number(uploads.size) + Number(documents.size) + size > 200 * CHUNK) throw fail(429, 'This shop has too many waiting files. Ask the shop to finish or cancel pending orders.');
       await tx.query('INSERT INTO uploads (id,shop_id,token,name,size,expires) VALUES ($1,$2,$3,$4,$5,$6)', [id, shop.id, digest(secret), name, size, new Date(Date.now() + 30 * 60000).toISOString()]);
     });
@@ -26,7 +27,7 @@ export function uploadRoutes(app, db, key) {
     const bytes = Buffer.from(data, 'base64');
     if (bytes.length !== Math.min(CHUNK, upload.size - part * CHUNK)) throw fail(400, 'Upload part size does not match.');
     const sealed = encrypt(bytes, key);
-    await db.query('INSERT INTO upload_chunks (upload_id,part,payload,iv,tag) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(upload_id,part) DO NOTHING', [upload.id, part, sealed.payload, sealed.iv, sealed.tag]);
+    await saveShopChunk(db, { uploadId: upload.id, part, sealed });
     res.json({ received: true });
   });
 }
@@ -40,7 +41,8 @@ export async function resolveUploads(files, shopId, db, key) {
     size += upload.size; if (size > 20 * CHUNK) throw fail(400, 'Files must total 20 MiB or less.');
     const rows = await db.query('SELECT * FROM upload_chunks WHERE upload_id=$1 ORDER BY part', [upload.id]);
     if (rows.length !== Math.ceil(upload.size / CHUNK)) throw fail(409, 'Upload is incomplete. Try again.');
-    result.push({ data: Buffer.concat(rows.map(row => decrypt(row, key))).toString('base64'), name: upload.name });
+    const decryptedParts = await Promise.all(rows.map(row => readShopChunkBytes(row, key)));
+    result.push({ data: Buffer.concat(decryptedParts).toString('base64'), name: upload.name });
   }
   return result;
 }

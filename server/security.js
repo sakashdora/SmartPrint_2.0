@@ -71,10 +71,32 @@ export function clientIp(req) {
   return req.ip;
 }
 
+const memoryRateBuckets = new WeakMap();
+
 export async function limitRate(db, scope, identity, max, seconds = 60) {
-  const id = digest(`${scope}:${identity}`), now = new Date().toISOString(), expires = new Date(Date.now() + seconds * 1000).toISOString();
-  const [row] = await db.query('INSERT INTO rate_limits (id,count,expires) VALUES ($1,1,$2) ON CONFLICT(id) DO UPDATE SET count=CASE WHEN rate_limits.expires<$3 THEN 1 ELSE rate_limits.count+1 END, expires=CASE WHEN rate_limits.expires<$3 THEN $2 ELSE rate_limits.expires END RETURNING count', [id, expires, now]);
-  if (row.count > max) throw Object.assign(new Error('Too many attempts. Please try again later.'), { status: 429 });
+  const id = digest(`${scope}:${identity}`), nowMs = Date.now(), nowIso = new Date(nowMs).toISOString(), expiresMs = nowMs + seconds * 1000, expires = new Date(expiresMs).toISOString();
+  if (process.env.DISTRIBUTED_RATE_LIMITS === 'true') {
+    const [row] = await db.query('INSERT INTO rate_limits (id,count,expires) VALUES ($1,1,$2) ON CONFLICT(id) DO UPDATE SET count=CASE WHEN rate_limits.expires<$3 THEN 1 ELSE rate_limits.count+1 END, expires=CASE WHEN rate_limits.expires<$3 THEN $2 ELSE rate_limits.expires END RETURNING count', [id, expires, nowIso]);
+    if (row.count > max) throw Object.assign(new Error('Too many attempts. Please try again later.'), { status: 429 });
+    return;
+  }
+  let store = memoryRateBuckets.get(db);
+  if (!store) {
+    store = new Map();
+    memoryRateBuckets.set(db, store);
+  }
+  if (store.size > 5000) {
+    for (const [k, v] of store) {
+      if (v.expiresMs <= nowMs) store.delete(k);
+    }
+  }
+  const existing = store.get(id);
+  if (!existing || existing.expiresMs <= nowMs) {
+    store.set(id, { count: 1, expiresMs });
+    return;
+  }
+  existing.count += 1;
+  if (existing.count > max) throw Object.assign(new Error('Too many attempts. Please try again later.'), { status: 429 });
 }
 
 // One place decides who must use a second factor.

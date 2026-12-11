@@ -2,6 +2,7 @@ services:
   - type: web
     name: smartprint
     runtime: node
+    region: singapore
     plan: free
     buildCommand: npm run build
     startCommand: npm start
@@ -12,6 +13,8 @@ services:
         value: production
       - key: PORT
         value: 3000
+      - key: PG_POOL_MAX
+        value: 10
       - key: DATABASE_URL
         sync: false
       - key: FILE_ENCRYPTION_KEY

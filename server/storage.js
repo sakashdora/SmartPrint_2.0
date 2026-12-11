@@ -121,3 +121,66 @@ export async function sweepObjectStore(db, limit = 100) {
   }
   return purged;
 }
+
+// ---- Business shop uploads & documents (Cloudflare R2 / S3 when configured, seamless DB fallback otherwise) --------
+export function deleteExternalObjectKeys(keys = []) {
+  const valid = [...new Set((keys || []).filter(Boolean))];
+  if (!valid.length || config.driver !== 's3' || !config.client) return Promise.resolve();
+  return Promise.allSettled(valid.map(objectKey => config.client.delete(objectKey)));
+}
+
+export async function saveShopChunk(q, { uploadId, part, sealed }) {
+  const external = config.driver === 's3' && Boolean(config.client);
+  const objectKey = external ? `shop/chunks/${uploadId}/${part}` : null;
+  if (external) await config.client.put(objectKey, sealed.payload);
+  await q.query(
+    'INSERT INTO upload_chunks (upload_id,part,payload,iv,tag,object_key) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(upload_id,part) DO NOTHING',
+    [uploadId, part, external ? Buffer.alloc(0) : sealed.payload, sealed.iv, sealed.tag, objectKey]
+  );
+  return objectKey;
+}
+
+export async function readShopChunkBytes(chunk, key) {
+  const payload = chunk.object_key && config.client ? await config.client.get(chunk.object_key) : chunk.payload;
+  return decrypt({ payload, iv: chunk.iv, tag: chunk.tag }, key);
+}
+
+export async function saveShopDocument(q, { id, shopId, sealed, expires }) {
+  const external = config.driver === 's3' && Boolean(config.client);
+  const objectKey = external ? `shop/docs/${shopId}/${id}` : null;
+  const byteSize = sealed.payload.length;
+  if (external) await config.client.put(objectKey, sealed.payload);
+  await q.query(
+    'INSERT INTO documents (id,shop_id,payload,iv,tag,expires,object_key,byte_size) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+    [id, shopId, external ? Buffer.alloc(0) : sealed.payload, sealed.iv, sealed.tag, expires, objectKey, byteSize]
+  );
+  return objectKey;
+}
+
+export async function readShopDocumentBytes(doc, key) {
+  const payload = doc.object_key && config.client ? await config.client.get(doc.object_key) : doc.payload;
+  return decrypt({ payload, iv: doc.iv, tag: doc.tag }, key);
+}
+
+export async function deleteShopDocument(tx, docId, { deferDeleteKeys = null } = {}) {
+  if (!docId) return null;
+  const [doc] = await tx.query('SELECT object_key FROM documents WHERE id=$1', [docId]);
+  await tx.query('DELETE FROM documents WHERE id=$1', [docId]);
+  if (doc?.object_key) {
+    if (Array.isArray(deferDeleteKeys)) deferDeleteKeys.push(doc.object_key);
+    else deleteExternalObjectKeys([doc.object_key]).catch(() => {});
+  }
+  return doc?.object_key || null;
+}
+
+export async function deleteShopUpload(tx, uploadId, { deferDeleteKeys = null } = {}) {
+  if (!uploadId) return [];
+  const rows = await tx.query('SELECT object_key FROM upload_chunks WHERE upload_id=$1 AND object_key IS NOT NULL', [uploadId]);
+  await tx.query('DELETE FROM uploads WHERE id=$1', [uploadId]);
+  const keys = rows.map(r => r.object_key).filter(Boolean);
+  if (keys.length) {
+    if (Array.isArray(deferDeleteKeys)) deferDeleteKeys.push(...keys);
+    else deleteExternalObjectKeys(keys).catch(() => {});
+  }
+  return keys;
+}
