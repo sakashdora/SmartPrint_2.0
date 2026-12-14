@@ -158,6 +158,9 @@ test('frontend modules include navigation abort guards, drawer auto-close, non-b
   assert.match(appJs, /function prefetchView\(/);
   assert.match(appJs, /function redirectRoute\(/);
   assert.match(appJs, /_depth/);
+  assert.match(appJs, /if \(button\) button\.disabled = true/);
+  const shopFinanceJs = readFileSync('public/shop-finance.js', 'utf8');
+  assert.match(shopFinanceJs, /Promise\.all\(\[mainPromise,\s*\.\.\.subPromises\]\)/);
   const globalClickMatches = appJs.match(/document\.addEventListener\('click'/g) || [];
   assert.equal(globalClickMatches.length, 1);
 
