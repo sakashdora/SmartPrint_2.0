@@ -999,20 +999,49 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   };
 
   let capabilitiesApplied = false;
+  let userChoseMethod = false;
+  function syncPaymentOptions() {
+    const sel = document.querySelector('#method');
+    if (!sel || typeof sel.querySelector !== 'function' || typeof document?.createElement !== 'function') return;
+    const allowed = Boolean(shop.onlinePayments ?? health?.payments);
+    const prevValue = sel.value;
+    const hasOnline = Boolean(sel.querySelector('option[value="online"]'));
+    if (allowed && !hasOnline) {
+      const opt = document.createElement('option');
+      opt.value = 'online';
+      opt.textContent = health?.paymentMode === 'test'
+        ? 'Razorpay UPI / Card (Test Mode)'
+        : 'Razorpay UPI (GPay, PhonePe, Paytm) / Card';
+      sel.prepend(opt);
+      if (!userChoseMethod) sel.value = 'online';
+    } else if (!allowed && hasOnline) {
+      sel.querySelector('option[value="online"]')?.remove();
+      sel.value = 'cash';
+    } else if (allowed && !userChoseMethod && prevValue !== 'online') {
+      sel.value = 'online';
+    }
+  }
   function applyShopCapabilities() {
-    if (!shop.printerCount && !capabilitiesApplied) return;
-    capabilitiesApplied = true;
+    syncPaymentOptions();
+    const onlineAllowed = Boolean(shop.onlinePayments ?? health?.payments);
     const has = shop.printerCount > 0;
-    setNote('[name=color][value=color]', '.option-color-group', 'can', has && shop.colorAvailable === false ? 'This shop prints in black &amp; white only.' : '', { disable: has && shop.colorAvailable === false });
-    setNote('[name=duplex][value=true]', '.option-sides-group', 'can', has && shop.duplexAvailable === false ? 'This shop prints one-sided only.' : '', { disable: has && shop.duplexAvailable === false });
-    setNote('[name=color][value=color]', '.option-color-group', 'ready', has && shop.colorAvailable !== false && shop.colorReady === false ? 'The shop\'s colour printer is not ready right now. Colour orders wait until it is back; pay at the counter if you order now.' : '');
-    setNote('[name=duplex][value=true]', '.option-sides-group', 'ready', has && shop.duplexAvailable !== false && shop.duplexReady === false ? 'The shop\'s two-sided printer is not ready right now.' : '');
+    if (has || capabilitiesApplied) {
+      capabilitiesApplied = true;
+      setNote('[name=color][value=color]', '.option-color-group', 'can', has && shop.colorAvailable === false ? 'This shop prints in black &amp; white only.' : '', { disable: has && shop.colorAvailable === false });
+      setNote('[name=duplex][value=true]', '.option-sides-group', 'can', has && shop.duplexAvailable === false ? 'This shop prints one-sided only.' : '', { disable: has && shop.duplexAvailable === false });
+      setNote('[name=color][value=color]', '.option-color-group', 'ready', has && shop.colorAvailable !== false && shop.colorReady === false ? 'The shop\'s colour printer is not ready right now. Colour orders wait until it is back; pay at the counter if you order now.' : '');
+      setNote('[name=duplex][value=true]', '.option-sides-group', 'ready', has && shop.duplexAvailable !== false && shop.duplexReady === false ? 'The shop\'s two-sided printer is not ready right now.' : '');
+    }
     let banner = document.querySelector('#shop-ready-note');
-    const message = has && shop.printersReady === 0 ? 'The shop’s printer is unavailable. You can prepare your order and pay cash at the counter. Online checkout resumes when the printer is ready.' : '';
+    const message = has && shop.printersReady === 0
+      ? 'The shop’s printer is unavailable. You can prepare your order and pay cash at the counter. Online checkout resumes when the printer is ready.'
+      : (!has && health?.payments && !onlineAllowed
+        ? 'Online payment appears automatically once the shop’s Auto-Print Station or printer is online. You can still prepare your order and pay cash at the counter.'
+        : '');
     if (message && !banner) { form.insertAdjacentHTML('afterbegin', '<p class="notice-inline" id="shop-ready-note" role="status"></p>'); banner = document.querySelector('#shop-ready-note'); }
     if (banner) { banner.textContent = message; banner.hidden = !message; }
+    if (typeof updatePaymentHelp === 'function') updatePaymentHelp();
   }
-  applyShopCapabilities();
   let mobileBarObservers = [];
   const capabilityTimer = setInterval(async () => {
     if (!form.isConnected) {
@@ -2151,15 +2180,20 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
 
   function updatePaymentHelp() {
     const method = methodSelect.value;
+    const onlineAllowed = Boolean(shop.onlinePayments ?? health?.payments);
     document.querySelector('#payment-note').textContent = method === 'online'
       ? health.paymentMode === 'test'
         ? 'Use Razorpay test UPI or card details. No real money is charged; the job queues automatically.'
         : 'Pay instantly via UPI (GPay, PhonePe, Paytm), card or netbanking. Your document starts printing automatically as soon as payment completes.'
-      : 'Pay cash at the shop counter. Printing starts as soon as the shop confirms payment.';
+      : !onlineAllowed
+        ? (!health?.payments
+          ? 'Online payments are disabled on this server (enable RAZORPAY_LIVE_ENABLED=true or test keys). Pay cash at the shop counter.'
+          : 'Online payment requires an active printer or Browser Auto-Print Station at the shop. Pay cash at the counter right now.')
+        : 'Pay cash at the shop counter. Printing starts as soon as the shop confirms payment.';
     updateOrderButton();
   }
-  methodSelect.onchange = updatePaymentHelp;
-  updatePaymentHelp();
+  methodSelect.onchange = () => { userChoseMethod = true; updatePaymentHelp(); };
+  applyShopCapabilities();
 
   function readOptions() {
     const data = new FormData(form);

@@ -440,7 +440,7 @@ let sseRefreshTimer = null;
 function startStationHeartbeat() {
   if (stationHeartbeatTimer || !me || me.role !== 'owner') return;
   const ping = () => {
-    if (!me || me.role !== 'owner' || document.hidden) return;
+    if (!me || me.role !== 'owner') return;
     const autoPrintActive = typeof localStorage === 'undefined' || localStorage.getItem('smartprint_autoprint') !== 'false';
     api('/api/owner/print-station/heartbeat', { method: 'POST', body: { active: autoPrintActive } }).catch(() => {});
   };
