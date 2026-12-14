@@ -37,13 +37,11 @@ async function fetchFinancePayload({ api, base, admin, section, query, attention
     preloaded.set(rPath, api(rPath, { signal }));
   }
 
-  // Wait for both main data and preloaded sub-endpoint in parallel.
-  const data = await mainPromise;
+  // Wait for both main data and preloaded sub-endpoint in one Promise.all so aborts never leave unhandled rejections.
+  const subPromises = Array.from(preloaded.entries()).map(async ([k, p]) => [k, await p]);
+  const [data, ...subResults] = await Promise.all([mainPromise, ...subPromises]);
   if (data?.mode) lastKnownMode.set(base, data.mode === 'test' ? 'test' : 'live');
-  const resolved = new Map();
-  await Promise.all(Array.from(preloaded.entries()).map(async ([k, p]) => {
-    resolved.set(k, await p);
-  }));
+  const resolved = new Map(subResults);
   return { data, resolved };
 }
 

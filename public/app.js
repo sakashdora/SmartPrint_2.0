@@ -181,7 +181,10 @@ function mount(content, { workspacePage = false } = {}) {
     await route();
   }));
 }
-async function busy(button, action) { button.disabled = true; try { await action(); } catch (error) { notify(error.message); } finally { button.disabled = false; } }
+async function busy(button, action) {
+  if (button) button.disabled = true;
+  try { await action(); } catch (error) { notify(error.message); } finally { if (button) button.disabled = false; }
+}
 async function customer() {
   const { renderCustomer } = await import('./customer.js');
   return renderCustomer({ api, mount, money, escape, health, notify, onOrder: (result, method) => {
