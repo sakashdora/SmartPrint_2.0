@@ -93,7 +93,27 @@ function environmentLabel() {
   return '';
 }
 
-const roleLanding = role => role === 'admin' ? 'admin' : role === 'field_worker' ? 'field' : role === 'customer' ? 'edu' : 'owner';
+const roleLanding = role => role === 'admin' ? 'admin' : role === 'field_worker' ? 'field' : role === 'customer' ? 'edu' : role === 'owner' ? 'owner' : 'login';
+let suppressNextHashChange = false;
+function setHashQuiet(nextHash) {
+  const target = nextHash.startsWith('#') ? nextHash : `#${nextHash}`;
+  if (location.hash === target) return false;
+  suppressNextHashChange = true;
+  location.hash = target;
+  setTimeout(() => { suppressNextHashChange = false; }, 0);
+  return true;
+}
+async function redirectRoute(targetHash, opts = {}) {
+  const depth = (opts._depth || 0) + 1;
+  if (depth >= 3) {
+    me = null;
+    clearBootSnapshots();
+    auth(false);
+    return;
+  }
+  setHashQuiet(targetHash);
+  return await route({ ...opts, _depth: depth });
+}
 function header() {
   const isWorkspace = me ? `#${roleLanding(me.role)}` : '#workspace';
   return `<header class="home-floating-header-wrapper">
@@ -157,7 +177,7 @@ function mount(content, { workspacePage = false } = {}) {
     notificationSource = null;
     clearInterval(stationHeartbeatTimer);
     stationHeartbeatTimer = null;
-    location.hash = 'login';
+    setHashQuiet('login');
     await route();
   }));
 }
@@ -580,11 +600,11 @@ let cachedOwnerTimestamp = 0;
 let cachedQrData = null;
 
 async function owner(view, nav = activeNavContext(), opts = {}) {
-  if (!me) { location.hash = 'login'; await route(); return; }
-  if (me.role === 'admin') { location.hash = 'admin'; await route(); return; }
-  if (me.role === 'field_worker') { location.hash = 'field'; await route(); return; }
-  if (me.role === 'customer') { location.hash = 'edu'; await route(); return; }
-  if (me.role !== 'owner') { location.hash = 'login'; await route(); return; }
+  if (!me) return redirectRoute('login', opts);
+  if (me.role === 'admin') return redirectRoute('admin', opts);
+  if (me.role === 'field_worker') return redirectRoute('field', opts);
+  if (me.role === 'customer') return redirectRoute('edu', opts);
+  if (me.role !== 'owner') return redirectRoute('login', opts);
   startNotificationStream();
   if (view === 'shop-finance') {
     workspacePending('shop-finance', false);
@@ -977,22 +997,22 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
 }
 function empty(title, body) { return `<div class="empty"><strong>${title}</strong><span class="muted">${body}</span></div>`; }
 async function field(view, shopId = null, nav = activeNavContext(), opts = {}) {
-  if (!me) { location.hash = 'login'; await route(); return; }
-  if (me.role !== 'field_worker') { location.hash = roleLanding(me.role); await route(); return; }
-  if (me.mfaRequired) { location.hash = 'security'; await route(); return; }
+  if (!me) return redirectRoute('login', opts);
+  if (me.role !== 'field_worker') return redirectRoute(roleLanding(me.role), opts);
+  if (me.mfaRequired) return redirectRoute('security', opts);
   workspacePending('field', 'field');
   const { fieldPage } = await import('./field.js');
   if (nav.isStale()) return;
   return fieldPage({ view, shopId, api, workspace, workspacePending, setNavProgress, escape, money, time, notify, busy, route, nav, opts });
 }
 async function admin(view, nav = activeNavContext(), opts = {}) {
-  if (!me) { location.hash = 'login'; await route(); return; }
-  if (me.role === 'owner') { location.hash = 'owner'; await route(); return; }
-  if (me.role === 'field_worker') { location.hash = 'field'; await route(); return; }
-  if (me.role === 'customer') { location.hash = 'edu'; await route(); return; }
-  if (me.role !== 'admin') { location.hash = 'login'; await route(); return; }
-  if (me.mfaRequired) { location.hash = 'security'; await route(); return; }
-  if (view === 'admin-printers') { location.hash = 'admin'; view = 'admin'; }
+  if (!me) return redirectRoute('login', opts);
+  if (me.role === 'owner') return redirectRoute('owner', opts);
+  if (me.role === 'field_worker') return redirectRoute('field', opts);
+  if (me.role === 'customer') return redirectRoute('edu', opts);
+  if (me.role !== 'admin') return redirectRoute('login', opts);
+  if (me.mfaRequired) return redirectRoute('security', opts);
+  if (view === 'admin-printers') { setHashQuiet('admin'); view = 'admin'; }
   if (view === 'admin-finance') {
     workspacePending('admin-finance', true);
     const { financePage } = await import('./shop-finance.js');
@@ -1240,7 +1260,7 @@ function auth(register = false) {
         if (register) {
           const result = await api('/api/auth/register', { method: 'POST', body: data });
           notify(result.message);
-          location.hash = 'login';
+          setHashQuiet('login');
           await route();
         } else {
           try {
@@ -1250,7 +1270,7 @@ function auth(register = false) {
             });
             me = user;
             const target = me.mfaRequired ? 'security' : roleLanding(me.role);
-            location.hash = target;
+            setHashQuiet(target);
             await route();
           } catch (err) {
             if (err.details?.mfaRequired) {
@@ -1333,8 +1353,8 @@ function auth(register = false) {
         });
         me = user;
         notify('Signed in with Passkey!');
-        const target = me.mfaRequired ? 'security' : (me.role === 'admin' ? 'admin' : (me.role === 'customer' ? 'edu' : 'owner'));
-        location.hash = target;
+        const target = me.mfaRequired ? 'security' : roleLanding(me.role);
+        setHashQuiet(target);
         await route();
       } catch (err) {
         if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
@@ -1409,6 +1429,12 @@ function scheduleIdlePreload() {
 }
 
 async function route(opts = {}) {
+  if ((opts._depth || 0) >= 3) {
+    me = null;
+    clearBootSnapshots();
+    auth(false);
+    return;
+  }
   const nav = beginNavigation();
   try {
     const path = location.pathname;
@@ -1418,7 +1444,7 @@ async function route(opts = {}) {
       if (path === '/workspace' || path === '/login') {
         if (me) {
           view = me.mfaRequired ? 'security' : roleLanding(me.role);
-          location.hash = view;
+          setHashQuiet(view);
         } else {
           view = 'login';
         }
@@ -1434,11 +1460,11 @@ async function route(opts = {}) {
     }
     if (view === 'workspace' || view === 'login' || view === 'admin-login') {
       if (me && !me.mfaRequired) {
-        startNotificationStream();
         const target = roleLanding(me.role);
-        location.hash = target;
-        await route();
-        return;
+        if (['owner', 'admin', 'field', 'edu'].includes(target)) {
+          startNotificationStream();
+          return await redirectRoute(target, opts);
+        }
       }
       auth(false);
       return;
@@ -1448,11 +1474,7 @@ async function route(opts = {}) {
       return;
     }
     if (view === 'security') {
-      if (!me) {
-        location.hash = 'login';
-        await route();
-        return;
-      }
+      if (!me) return await redirectRoute('login', opts);
       const { securityPage } = await import('./workspaces.js');
       if (nav.isStale()) return;
       return await securityPage({
@@ -1463,25 +1485,22 @@ async function route(opts = {}) {
         onVerified: async user => {
           me = user;
           const target = roleLanding(user.role);
-          location.hash = target;
-          await route();
+          await redirectRoute(target, opts);
         },
         onSignedOut: async () => {
           me = null;
-          location.hash = 'login';
-          await route();
+          clearBootSnapshots();
+          await redirectRoute('login', opts);
         }
       });
     }
     if (me?.mfaRequired) {
       if (!['print', 'how-it-works', 'for-shop-owners', 'support', 'login', 'register'].includes(view)) {
-        location.hash = 'security';
-        await route();
-        return;
+        return await redirectRoute('security', opts);
       }
     }
     if (view === 'account') {
-      if (!me) { location.hash = 'login'; await route(); return; }
+      if (!me) return await redirectRoute('login', opts);
       const adminFlag = me.role === 'admin' ? true : me.role === 'field_worker' ? 'field' : false;
       workspacePending('account', adminFlag);
       const { accountPage } = await import('./workspaces.js');
@@ -1493,7 +1512,7 @@ async function route(opts = {}) {
         escape,
         nav,
         admin: adminFlag,
-        onSignedOut: async () => { me = null; location.hash = 'login'; await route(); }
+        onSignedOut: async () => { me = null; clearBootSnapshots(); await redirectRoute('login', opts); }
       });
     }
     if (view === 'print' || ['how-it-works', 'for-shop-owners', 'support'].includes(view)) {
@@ -1519,6 +1538,10 @@ async function route(opts = {}) {
   }
 }
 window.addEventListener('hashchange', async () => {
+  if (suppressNextHashChange) {
+    suppressNextHashChange = false;
+    return;
+  }
   stopUpdates();
   closeSidebarDrawer();
   await route();
@@ -1526,11 +1549,14 @@ window.addEventListener('hashchange', async () => {
 async function bootApp() {
   const snap = readBootSnapshot('boot', 180000);
   let renderedFromSnap = false;
-  if (snap?.health) {
+  const validSnap = snap?.health && (!snap.user || (snap.user.id && ['owner', 'admin', 'field_worker', 'customer'].includes(snap.user.role)));
+  if (validSnap) {
     health = snap.health;
     me = snap.user ?? null;
     renderedFromSnap = true;
     await route();
+  } else if (snap) {
+    clearBootSnapshots();
   }
   const boot = await api('/api/boot').catch(() => null);
   if (boot?.health) {
