@@ -156,6 +156,8 @@ test('frontend modules include navigation abort guards, drawer auto-close, non-b
   assert.match(appJs, /\/api\/boot/);
   assert.match(appJs, /\/api\/owner\/workspace/);
   assert.match(appJs, /function prefetchView\(/);
+  assert.match(appJs, /function redirectRoute\(/);
+  assert.match(appJs, /_depth/);
   const globalClickMatches = appJs.match(/document\.addEventListener\('click'/g) || [];
   assert.equal(globalClickMatches.length, 1);
 
@@ -216,4 +218,47 @@ test('server read-cache enables on PostgreSQL only and invalidates by tag, and c
   await swrLoad('swr:item', async () => ({ v: 'after-invalidate' }), { maxAgeMs: 5000, onData: d => seen.push(d.v) });
   assert.deepEqual(seen, ['initial', 'initial', 'after-invalidate']);
   clearCache();
+});
+
+test('app.js route guards prevent synchronous redirect loops on unexpected user roles', async () => {
+  const noop = () => {};
+  const makeEl = () => ({
+    innerHTML: '', textContent: '', value: '', hidden: false, disabled: false, dataset: {}, style: {},
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    setAttribute: noop, getAttribute: () => '', removeAttribute: noop, addEventListener: noop,
+    querySelector: () => makeEl(), querySelectorAll: () => [], closest: () => null,
+    focus: noop, scrollIntoView: noop
+  });
+  const appEl = makeEl();
+  const prevWin = globalThis.window, prevDoc = globalThis.document, prevFetch = globalThis.fetch, prevSess = globalThis.sessionStorage, prevLoc = globalThis.location;
+  try {
+    globalThis.window = {
+      location: { pathname: '/', search: '', hash: '#owner', origin: 'http://127.0.0.1' },
+      addEventListener: noop, scrollX: 0, scrollY: 0, scrollTo: noop
+    };
+    globalThis.location = globalThis.window.location;
+    globalThis.document = {
+      querySelector: sel => (sel === '#app' ? appEl : makeEl()),
+      querySelectorAll: () => [], getElementById: () => makeEl(), addEventListener: noop,
+      hidden: false, activeElement: null
+    };
+    globalThis.sessionStorage = {
+      _m: new Map(),
+      getItem(k) { return this._m.get(k) ?? null; },
+      setItem(k, v) { this._m.set(k, String(v)); },
+      removeItem(k) { this._m.delete(k); },
+      get length() { return this._m.size; },
+      key(i) { return [...this._m.keys()][i]; }
+    };
+    globalThis.fetch = async path => ({
+      ok: true, status: 200, headers: new Headers(),
+      json: async () => path === '/api/boot' ? { health: { mode: 'production', version: '1.0.2' }, user: { id: 'bad', role: 'unexpected_role' } } : {}
+    });
+    await import(`../public/app.js?t=${Date.now()}`);
+    await new Promise(r => setTimeout(r, 80));
+    assert.doesNotMatch(appEl.innerHTML, /Maximum call stack/);
+    assert.match(appEl.innerHTML, /Sign in/);
+  } finally {
+    globalThis.window = prevWin; globalThis.document = prevDoc; globalThis.fetch = prevFetch; globalThis.sessionStorage = prevSess; globalThis.location = prevLoc;
+  }
 });
