@@ -265,9 +265,59 @@ export const migrations = [
       await tx.query('SELECT object_key, byte_size FROM documents LIMIT 1');
       await tx.query('SELECT object_key FROM upload_chunks LIMIT 1');
     }
+  },
+  {
+    id: '0030_field_workers',
+    description: 'Field worker profiles, shop assignments, onboarding progress tracking, and activity log',
+    async up(tx, { postgres }) {
+      if (postgres) {
+        const rows = await tx.query("SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid=COALESCE(to_regclass('smartprint.users'), to_regclass('users')) AND contype='c' AND conname='users_role_check'");
+        if (rows.length && !String(rows[0].def).includes("'field_worker'")) {
+          throw new Error("users_role_check does not allow 'field_worker'; run npm run migrate with the database owner login");
+        }
+      }
+      await tx.query('SELECT user_id, full_name FROM field_worker_profiles LIMIT 1');
+      await tx.query('SELECT shop_id, worker_id FROM field_worker_shops LIMIT 1');
+      await tx.query('SELECT shop_id, test_print_status, razorpay_test_status FROM shop_onboarding_progress LIMIT 1');
+      await tx.query('SELECT id, worker_id, step_key FROM field_worker_activity LIMIT 1');
+    }
+  },
+  {
+    id: '0031_zero_install_print_and_bank_crypto',
+    description: 'Zero-install print station state and encrypted shop payout bank account numbers',
+    async up(tx) {
+      await tx.query('SELECT shop_id, mode, station_heartbeat, printer_email FROM shop_print_stations LIMIT 1');
+      await tx.query('SELECT account_number_enc, account_number_last4 FROM shop_payout_destinations LIMIT 1');
+      const rows = await tx.query("SELECT shop_id, account_number FROM shop_payout_destinations WHERE account_number IS NOT NULL AND account_number<>'' AND account_number_enc IS NULL");
+      if (rows.length) {
+        const master = loadKey();
+        for (const row of rows) {
+          const raw = String(row.account_number).trim();
+          const sealed = encrypt(Buffer.from(raw, 'utf8'), master);
+          await tx.query(
+            'UPDATE shop_payout_destinations SET account_number_enc=$1, account_number_last4=$2, account_number=NULL WHERE shop_id=$3',
+            [JSON.stringify({ payload: sealed.payload.toString('hex'), iv: sealed.iv, tag: sealed.tag }), raw.slice(-4), row.shop_id]
+          );
+        }
+      }
+    }
+  },
+  {
+    id: '0032_perf_indexes',
+    description: 'Composite indexes for fast workspace tab queries on notifications, connectors, and field worker assignments',
+    async up(tx) {
+      for (const ddl of [
+        'CREATE INDEX IF NOT EXISTS field_worker_shops_shop ON field_worker_shops(shop_id, status)',
+        'CREATE INDEX IF NOT EXISTS connectors_shop_created ON connectors(shop_id, created)',
+        'CREATE INDEX IF NOT EXISTS notifications_shop_unread ON notifications(shop_id, is_read, created)'
+      ]) {
+        await tx.query(ddl);
+      }
+    }
   }
 ];
 
+import { encrypt, loadKey } from './security.js';
 const now = () => new Date().toISOString();
 
 export async function appliedMigrations(db) {

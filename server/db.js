@@ -25,9 +25,9 @@ dns.lookup = (hostname, options, callback) => {
   });
 };
 import { schema } from './schema.js';
-const tableNames = 'users|shops|documents|quotes|orders|transactions|payment_events|audit|sessions|rate_limits|mfa|passkeys|devices|connectors|connector_pairings|print_leases|refunds|worker_status|shop_payments|upi_receipts|uploads|upload_chunks|preparations|idempotency_keys|order_history|notifications|schema_migrations|organizations|memberships|organization_registrations|invitations|auth_tokens|audit_log_v2|email_outbox|agents|agent_credentials|printers|printer_pools|pool_members|stored_objects|print_jobs|print_attempts|queue_events|agent_health_events|institution_settings|campuses|departments|edu_profiles|queue_classes|wallet_accounts|wallet_balances|ledger_entries|wallet_holds|offline_reservations|offline_sync_log|reconciliation_cases|offline_staff_pins|pool_departments|alerts|webhook_endpoints|webhook_deliveries|payment_settings|payment_intents|gateway_events|refunds_v2|shop_route_accounts|order_gateway_finance|order_refund_requests|order_gateway_refunds|order_gateway_disputes|order_gateway_signals|shop_payout_requests|shop_payout_items';
-const financeTables = 'shop_finance_postings|shop_fee_rules|shop_fee_snapshots|shop_bank_reviews|shop_payout_holds|shop_bank_settlement_evidence|shop_refund_amounts|shop_checkout_buyers|shop_reconciliation_runs|shop_reconciliation_items';
-const schemaTables = new RegExp(`\\b(FROM|JOIN|UPDATE|INTO|TABLE IF NOT EXISTS|REFERENCES|ON)\\s+(${tableNames}|${financeTables})\\b`, 'gi');
+const tableNames = 'users|shops|documents|quotes|orders|transactions|payment_events|audit|sessions|rate_limits|mfa|passkeys|devices|connectors|connector_pairings|print_leases|refunds|worker_status|shop_payments|upi_receipts|uploads|upload_chunks|preparations|idempotency_keys|order_history|notifications|schema_migrations|organizations|memberships|organization_registrations|invitations|auth_tokens|audit_log_v2|email_outbox|agents|agent_credentials|printers|printer_pools|pool_members|stored_objects|print_jobs|print_attempts|queue_events|agent_health_events|institution_settings|campuses|departments|edu_profiles|queue_classes|wallet_accounts|wallet_balances|ledger_entries|wallet_holds|offline_reservations|offline_sync_log|reconciliation_cases|offline_staff_pins|pool_departments|alerts|webhook_endpoints|webhook_deliveries|payment_settings|payment_intents|gateway_events|refunds_v2|shop_route_accounts|order_gateway_finance|order_refund_requests|order_gateway_refunds|order_gateway_disputes|order_gateway_signals|shop_payout_requests|shop_payout_items|connector_commands|field_worker_profiles|field_worker_shops|shop_onboarding_progress|field_worker_activity|shop_print_stations';
+const financeTables = 'shop_finance_postings|shop_fee_rules|shop_fee_snapshots|shop_bank_reviews|shop_payout_holds|shop_bank_settlement_evidence|shop_refund_amounts|shop_checkout_buyers|shop_reconciliation_runs|shop_reconciliation_items|shop_payout_destinations';
+const schemaTables = new RegExp(`\\b(FROM|JOIN|UPDATE|INTO|TABLE IF NOT EXISTS|ALTER TABLE|REFERENCES|ON)\\s+(${tableNames}|${financeTables})\\b`, 'gi');
 const qualify = sql => sql.replace(schemaTables, '$1 smartprint.$2');
 
 export async function openDatabase({ url = process.env.DATABASE_URL, path = process.env.SMARTPRINT_SQLITE_PATH || '.data/smartprint.sqlite' } = {}) {
@@ -152,7 +152,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['connector_pairings', 'link_code', 'TEXT'],
             ['documents', 'object_key', 'TEXT'],
             ['documents', 'byte_size', 'INTEGER'],
-            ['upload_chunks', 'object_key', 'TEXT']
+            ['upload_chunks', 'object_key', 'TEXT'],
+            ['shop_payout_destinations', 'account_number_enc', 'TEXT'],
+            ['shop_payout_destinations', 'account_number_last4', 'TEXT']
           ]) {
             try {
               await client.query(`SAVEPOINT sp_${table}_${column}`);
@@ -166,7 +168,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
           try {
             await client.query('SAVEPOINT sp_users_role_check');
             await client.query(`ALTER TABLE ${hasSmartprintSchema ? 'smartprint.' : ''}users DROP CONSTRAINT IF EXISTS users_role_check`);
-            await client.query(`ALTER TABLE ${hasSmartprintSchema ? 'smartprint.' : ''}users ADD CONSTRAINT users_role_check CHECK(role IN ('owner','admin','customer'))`);
+            await client.query(`ALTER TABLE ${hasSmartprintSchema ? 'smartprint.' : ''}users ADD CONSTRAINT users_role_check CHECK(role IN ('owner','admin','customer','field_worker'))`);
             await client.query('RELEASE SAVEPOINT sp_users_role_check');
           } catch (err) {
             await client.query('ROLLBACK TO SAVEPOINT sp_users_role_check').catch(() => {});
@@ -202,6 +204,26 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE mfa ADD COLUMN recovery_codes TEXT DEFAULT '[]';"); } catch {}
       try { sqlite.exec("ALTER TABLE mfa ADD COLUMN created TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active';"); } catch {}
+      try {
+        const row = sqlite.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
+        if (row?.sql && !row.sql.includes("'field_worker'")) {
+          sqlite.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+          try {
+            sqlite.exec(`CREATE TABLE users_next (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer','field_worker')), status TEXT NOT NULL DEFAULT 'active');
+              INSERT INTO users_next (id, email, password, role, status) SELECT id, email, password, role, COALESCE(status, 'active') FROM users;
+              DROP TABLE users;
+              ALTER TABLE users_next RENAME TO users;`);
+            sqlite.exec('COMMIT;');
+          } catch (err) {
+            try { sqlite.exec('ROLLBACK;'); } catch {}
+            throw err;
+          } finally {
+            sqlite.exec('PRAGMA foreign_keys = ON;');
+          }
+        }
+      } catch (err) {
+        console.warn('[SmartPrint DB] SQLite users role constraint update warning:', err.message);
+      }
       try { sqlite.exec("ALTER TABLE shop_payments ADD COLUMN qr_image TEXT;"); } catch {}
       try { sqlite.exec('ALTER TABLE shop_route_accounts ADD COLUMN fee_bps INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000);'); } catch {}
       try { sqlite.exec("ALTER TABLE sessions ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0;"); } catch {}
@@ -242,6 +264,8 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE documents ADD COLUMN object_key TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE documents ADD COLUMN byte_size INTEGER;"); } catch {}
       try { sqlite.exec("ALTER TABLE upload_chunks ADD COLUMN object_key TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE shop_payout_destinations ADD COLUMN account_number_enc TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE shop_payout_destinations ADD COLUMN account_number_last4 TEXT;"); } catch {}
     }),
     close: () => sqlite.close(),
     transaction: fn => serial(async () => {

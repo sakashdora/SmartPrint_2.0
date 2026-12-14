@@ -244,8 +244,8 @@ export function platformRoutes(app, { db, config }) {
       platformRole,
       organization: active ? { id: active.org_id, type: active.org_type, name: active.org_name, status: active.org_status, role: active.role } : null,
       memberships: memberships.map(m => ({ orgId: m.org_id, orgType: m.org_type, orgName: m.org_name, orgStatus: m.org_status, role: m.role })),
-      permissions: permissionsOf({ platformRole, memberships }),
-      redirect: req.user.mfaRequired ? '#security' : landingFor({ platformRole, memberships })
+      permissions: permissionsOf({ platformRole, role: req.user.role, memberships }),
+      redirect: req.user.mfaRequired ? '#security' : landingFor({ platformRole, role: req.user.role, memberships })
     });
   });
 }

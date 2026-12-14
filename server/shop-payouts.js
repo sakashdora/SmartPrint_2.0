@@ -1,4 +1,6 @@
+import QRCode from 'qrcode';
 import { createNotification } from './notifications.js';
+import { decrypt, loadKey } from './security.js';
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const now = () => new Date().toISOString();
@@ -29,21 +31,32 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
   }
 
   async function payoutDestinationOf(q, shopId, { maskAccount = false } = {}) {
-    const [dest] = await q.query('SELECT method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shopId]);
+    const [dest] = await q.query('SELECT method,upi_id,account_holder,bank_name,account_number,account_number_enc,account_number_last4,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shopId]);
     if (dest) {
+      let plainAccount = dest.account_number || null;
+      if (!plainAccount && dest.account_number_enc && !maskAccount) {
+        try {
+          const parsed = JSON.parse(dest.account_number_enc);
+          plainAccount = decrypt({ payload: Buffer.from(parsed.payload, 'hex'), iv: parsed.iv, tag: parsed.tag }, loadKey()).toString('utf8');
+        } catch {
+          plainAccount = null;
+        }
+      }
+      const last4 = dest.account_number_last4 || (plainAccount ? String(plainAccount).slice(-4) : null);
       return {
         method: dest.method,
         upi_id: dest.upi_id || null,
         account_holder: dest.account_holder || null,
         bank_name: dest.bank_name || null,
-        account_number: dest.account_number ? (maskAccount ? `••••${String(dest.account_number).slice(-4)}` : dest.account_number) : null,
+        account_number: maskAccount ? (last4 ? `••••${last4}` : null) : plainAccount,
+        account_number_last4: last4,
         ifsc: dest.ifsc || null,
         updated_at: dest.updated_at
       };
     }
     const [fallback] = await q.query("SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1 AND COALESCE(upi_id,'')<>''", [shopId]);
     if (!fallback) return null;
-    return { method: 'upi', upi_id: fallback.upi_id, account_holder: fallback.payee || null, bank_name: null, account_number: null, ifsc: null, inherited: true };
+    return { method: 'upi', upi_id: fallback.upi_id, account_holder: fallback.payee || null, bank_name: null, account_number: null, account_number_last4: null, ifsc: null, inherited: true };
   }
 
   async function available(shopId) {
@@ -110,7 +123,22 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
     const orders = await db.query(`SELECT i.order_id,i.gross,i.net,i.state,i.error_message,f.transfer_id,f.settlement_id,f.settlement_state,f.review_reason
       FROM shop_payout_items i JOIN order_gateway_finance f ON f.order_id=i.order_id WHERE i.payout_id=$1 ORDER BY i.order_id`, [id]);
     const payoutDestination = isRouteAccount(payout.account_id) ? null : await payoutDestinationOf(db, payout.shop_id, { maskAccount: Boolean(shopId) });
-    return { ...payout, payoutDestination, orders };
+    let upiPayUri = null;
+    let upiQr = null;
+    if (!shopId && payoutDestination?.method === 'upi' && payoutDestination.upi_id && payout.decision === 'requested') {
+      const amountRupees = (Number(payout.net) / 100).toFixed(2);
+      upiPayUri = `upi://pay?${new URLSearchParams({
+        pa: payoutDestination.upi_id,
+        pn: payoutDestination.account_holder || payout.shop_name || 'SmartPrint Shop',
+        am: amountRupees,
+        cu: 'INR',
+        tn: `SmartPrint Payout ${payout.id.slice(0, 8).toUpperCase()}`
+      }).toString()}`;
+      try {
+        upiQr = await QRCode.toDataURL(upiPayUri, { width: 280, margin: 2 });
+      } catch {}
+    }
+    return { ...payout, payoutDestination, upiPayUri, upiQr, orders };
   }
 
   async function counts() {
@@ -199,6 +227,7 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
     if (['decline','hold'].includes(decision) && (reason.length < 5 || reason.length > 300)) throw fail(400, 'Enter a reason between 5 and 300 characters.');
     let kickRoute = false;
     let settledNotice = null;
+    let statusNotice = null;
     await db.transaction(async tx => {
       const [payout] = await tx.query('UPDATE shop_payout_requests SET id=id WHERE id=$1 RETURNING *', [id]);
       if (!payout || (ownerShopId && payout.shop_id !== ownerShopId)) throw fail(404, 'Payout request not found.');
@@ -209,8 +238,10 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
       if (decision === 'hold' || decision === 'resume') {
         if (decision === 'hold' && !hold) {
           await tx.query('INSERT INTO shop_payout_holds (payout_id,reason,actor,created) VALUES ($1,$2,$3,$4)', [id, reason, actor, now()]);
+          statusNotice = { shopId: payout.shop_id, eventType: 'finance.payout_held', title: 'Payout placed on hold', body: `Payout #${id.slice(0, 8).toUpperCase()} is on hold: ${reason}` };
         } else if (decision === 'resume' && hold) {
           await tx.query('DELETE FROM shop_payout_holds WHERE payout_id=$1', [id]);
+          statusNotice = { shopId: payout.shop_id, eventType: 'finance.payout_resumed', title: 'Payout review resumed', body: `Payout #${id.slice(0, 8).toUpperCase()} is ready for review again.` };
         } else throw fail(409, 'The payout hold has already changed.');
         await audit(tx, actor, decision === 'hold' ? 'payout.held' : 'payout.hold_removed', id);
         for (const item of items) await syncLedger(tx, item.order_id);
@@ -266,6 +297,9 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
       await tx.query('UPDATE shop_payout_requests SET decision=$1,decided_by=$2,decided_at=$3,decision_reason=$4 WHERE id=$5', [status, actor, now(), decisionReason, id]);
       await audit(tx, actor, `payout.${decision === 'cancel' ? 'cancelled' : status}`, id);
       for (const item of items) await syncLedger(tx, item.order_id);
+      if (decision === 'decline') {
+        statusNotice = { shopId: payout.shop_id, eventType: 'finance.payout_declined', title: 'Payout request declined', body: `Payout #${id.slice(0, 8).toUpperCase()} was declined: ${decisionReason}` };
+      }
     });
     if (kickRoute) kick();
     if (settledNotice) {
@@ -275,6 +309,14 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
         title: 'Payout transferred',
         body: `₹${(settledNotice.net / 100).toFixed(2)} transferred after ₹${(settledNotice.fee / 100).toFixed(2)} platform charge. Ref: ${settledNotice.transferReference}`,
         data: { payoutId: id, transferReference: settledNotice.transferReference }
+      }).catch(() => {});
+    } else if (statusNotice) {
+      createNotification(db, {
+        shopId: statusNotice.shopId,
+        eventType: statusNotice.eventType,
+        title: statusNotice.title,
+        body: statusNotice.body,
+        data: { payoutId: id }
       }).catch(() => {});
     }
     return detail(id);

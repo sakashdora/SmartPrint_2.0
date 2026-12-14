@@ -18,12 +18,15 @@ export function shopFinanceReports({ db, config, audit, ledger, gateway, require
     const selected = mode(req.query.mode);
     const page = Number(req.query.page ?? 1);
     if (!Number.isSafeInteger(page) || page < 1 || page > 100000) throw fail(400, 'Invalid journal page.');
-    const { rows, hasMore } = await ledger.statement(selected, shopId, page);
     if (req.query.format === 'csv') {
+      const { rows } = await ledger.statement(selected, shopId, page);
       res.attachment('smartprint-journal-' + selected + '-page-' + page + '.csv');
       return res.type('text/csv').send([columns.join(','), ...rows.map(row => columns.map(column => csvCell(row[column])).join(','))].join('\r\n'));
     }
-    const balances = await ledger.summary(selected, shopId);
+    const [{ rows, hasMore }, balances] = await Promise.all([
+      ledger.statement(selected, shopId, page),
+      ledger.summary(selected, shopId)
+    ]);
     res.json({ mode: selected, balances, rows, page, hasMore });
   }
 
@@ -70,7 +73,11 @@ export function shopFinanceReports({ db, config, audit, ledger, gateway, require
     app.get('/api/admin/online-payments/ledger', async (req, res) => statement(req, res, req.query.shop));
     app.get('/api/admin/online-payments/reconciliation', async (req, res) => {
       const selected = mode(req.query.mode);
-      res.json({ mode: selected, cases: await discrepancies(selected, req.query.shop), company: await settlementRecon.latest(selected) });
+      const [cases, company] = await Promise.all([
+        discrepancies(selected, req.query.shop),
+        settlementRecon.latest(selected)
+      ]);
+      res.json({ mode: selected, cases, company });
     });
     app.post('/api/admin/online-payments/settlement-evidence', async (req, res) => {
       requireGateway();

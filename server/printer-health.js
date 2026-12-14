@@ -18,6 +18,7 @@ export function printerSupports(device, options) {
 
 export const CONNECTOR_FRESH_MS = 180000; // same window the rest of the app uses for "online"
 export const HEALTH_FRESH_MS = 300000;    // the connector reports every 60 s; allow a few missed scans
+export const STATION_FRESH_MS = 90000;    // browser print station heartbeats every ~30-45 s / SSE keepalive
 
 // PRINTER_STATUS_* flags from winspool.h, in the order they are judged when several are set.
 const FLAGS = [
@@ -139,20 +140,64 @@ export function describeAbilities(device) {
   };
 }
 
+export async function stationReadiness(db, shopId, nowMs = Date.now()) {
+  let station = null;
+  try {
+    [station] = await db.query('SELECT * FROM shop_print_stations WHERE shop_id=$1', [shopId]);
+  } catch {
+    station = null;
+  }
+  const mode = station?.mode || 'auto';
+  const beatMs = station?.station_heartbeat ? Date.parse(station.station_heartbeat) : NaN;
+  const browserOnline = ['auto', 'browser'].includes(mode) && Number.isFinite(beatMs) && nowMs - beatMs <= STATION_FRESH_MS;
+  const emailConfigured = Boolean(station?.printer_email) && (Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM) || process.env.NODE_ENV === 'test');
+  const emailReady = ['auto', 'email'].includes(mode) && emailConfigured;
+  const stationColor = Number(station?.station_color) === 1;
+  const stationDuplex = Number(station?.station_duplex) === 1;
+  return {
+    mode,
+    station,
+    browserOnline,
+    emailReady,
+    ready: browserOnline || emailReady,
+    stationColor,
+    stationDuplex,
+    printerEmail: station?.printer_email || null
+  };
+}
+
 // Can this shop print an order with these options right now? Shops with no registered printer print by hand
-// (the owner downloads the file), so there is nothing to check and the answer is "yes, manually".
+// (the owner downloads the file), so there is nothing to check and the answer is "yes, manually" — unless a
+// zero-install Browser Print Station or Cloud Email-to-Print station is active for automatic dispatch.
 export async function shopPrinterAvailability(db, shopId, options, nowMs = Date.now()) {
-  const devices = await db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shopId]);
-  if (!devices.length) return { available: true, manual: true, reason: null };
+  const [devices, station] = await Promise.all([
+    db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shopId]),
+    stationReadiness(db, shopId, nowMs)
+  ]);
   const evaluated = devices.map(device => ({ device, health: evaluateDevice(device, nowMs) }));
   const claimable = evaluated.filter(e => e.health.claimable);
-  if (!claimable.length) {
-    const why = evaluated.find(e => e.health.connector_online)?.health.label ?? 'No printer connector is running at this shop.';
-    return { available: false, manual: false, reason: `The shop's printer is not ready: ${why}.` };
+
+  if (claimable.length && station.mode !== 'browser' && station.mode !== 'email') {
+    if (claimable.some(e => printerSupports(e.device, options))) {
+      return { available: true, manual: false, reason: null };
+    }
+    if (!station.ready) {
+      const needs = [options.color === 'color' && 'colour', options.duplex && 'two-sided'].filter(Boolean).join(' and ');
+      return { available: false, manual: false, reason: `No ready printer at this shop supports ${needs || 'these'} printing.` };
+    }
   }
-  if (!claimable.some(e => printerSupports(e.device, options))) {
-    const needs = [options.color === 'color' && 'colour', options.duplex && 'two-sided'].filter(Boolean).join(' and ');
-    return { available: false, manual: false, reason: `No ready printer at this shop supports ${needs || 'these'} printing.` };
+
+  if (station.ready) {
+    const supportsColor = options.color !== 'color' || station.stationColor;
+    const supportsDuplex = !options.duplex || station.stationDuplex;
+    if (supportsColor && supportsDuplex) {
+      return { available: true, manual: false, reason: null };
+    }
+    const needs = [!supportsColor && 'colour', !supportsDuplex && 'two-sided'].filter(Boolean).join(' and ');
+    return { available: false, manual: false, reason: `This shop's print station does not support ${needs || 'these'} printing.` };
   }
-  return { available: true, manual: false, reason: null };
+
+  if (!devices.length) return { available: true, manual: true, reason: null };
+  const why = evaluated.find(e => e.health.connector_online)?.health.label ?? 'No printer connector or print station is active at this shop.';
+  return { available: false, manual: false, reason: `The shop's printer is not ready: ${why}.` };
 }

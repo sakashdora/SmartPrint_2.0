@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createNotification } from './notifications.js';
+import { encrypt, loadKey } from './security.js';
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const now = () => new Date().toISOString();
@@ -81,15 +82,16 @@ export function shopFinancePolicy({ db, config, audit }) {
     app.get('/api/owner/online-payments/bank', async (req, res) => {
       const shop = await ownerShop(req);
       const [destination] = await db.query('SELECT account_id,enabled,verified_at FROM shop_route_accounts WHERE shop_id=$1 AND mode=$2', [shop.id, config.paymentMode]);
-      const [payoutDest] = await db.query('SELECT shop_id,method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id]);
+      const [payoutDest] = await db.query('SELECT shop_id,method,upi_id,account_holder,bank_name,account_number,account_number_last4,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id]);
       const [fallbackPayment] = !payoutDest ? await db.query('SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1', [shop.id]) : [];
       const reviews = await db.query('SELECT id,status,account_id,requested_at,reviewed_at,reason FROM shop_bank_reviews WHERE shop_id=$1 AND mode=$2 ORDER BY requested_at DESC,id DESC LIMIT 25', [shop.id, config.paymentMode]);
+      const last4 = payoutDest?.account_number_last4 || (payoutDest?.account_number ? String(payoutDest.account_number).slice(-4) : null);
       const effectiveDest = payoutDest ? {
         method: payoutDest.method,
         upi_id: payoutDest.upi_id || null,
         account_holder: payoutDest.account_holder || null,
         bank_name: payoutDest.bank_name || null,
-        account_number_last4: payoutDest.account_number ? String(payoutDest.account_number).slice(-4) : null,
+        account_number_last4: last4,
         ifsc: payoutDest.ifsc || null,
         updated_at: payoutDest.updated_at
       } : fallbackPayment?.upi_id ? {
@@ -119,14 +121,22 @@ export function shopFinancePolicy({ db, config, audit }) {
           throw fail(400, 'Enter valid account holder name, 6-22 digit account number, and 11-character IFSC.');
         }
         const savedAt = now();
+        let accountNumberEnc = null;
+        let accountLast4 = null;
+        if (method === 'bank' && accountNumber) {
+          const sealed = encrypt(Buffer.from(accountNumber, 'utf8'), loadKey());
+          accountNumberEnc = JSON.stringify({ payload: sealed.payload.toString('hex'), iv: sealed.iv, tag: sealed.tag });
+          accountLast4 = accountNumber.slice(-4);
+        }
         await db.transaction(async tx => {
-          await tx.query(`INSERT INTO shop_payout_destinations (shop_id,method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+          await tx.query(`INSERT INTO shop_payout_destinations (shop_id,method,upi_id,account_holder,bank_name,account_number,account_number_enc,account_number_last4,ifsc,updated_at)
+            VALUES ($1,$2,$3,$4,$5,NULL,$6,$7,$8,$9)
             ON CONFLICT(shop_id) DO UPDATE SET method=excluded.method,upi_id=excluded.upi_id,account_holder=excluded.account_holder,
-            bank_name=excluded.bank_name,account_number=excluded.account_number,ifsc=excluded.ifsc,updated_at=excluded.updated_at`,
-          [shop.id, method, upiId, accountHolder || null, bankName || null, accountNumber, ifsc, savedAt]);
+            bank_name=excluded.bank_name,account_number=NULL,account_number_enc=excluded.account_number_enc,account_number_last4=excluded.account_number_last4,ifsc=excluded.ifsc,updated_at=excluded.updated_at`,
+          [shop.id, method, upiId, accountHolder || null, bankName || null, accountNumberEnc, accountLast4, ifsc, savedAt]);
           await audit(tx, req.user.id, 'payout_destination.updated', shop.id);
         });
+        await bankNotice(shop.id, 'Payout destination updated', method === 'upi' ? `Saved UPI ID ${upiId} for admin payout transfers.` : `Saved bank account ending ••••${accountLast4} (${ifsc}) for admin payout transfers.`);
         return res.json({
           ok: true,
           payoutDestination: {
@@ -134,7 +144,7 @@ export function shopFinancePolicy({ db, config, audit }) {
             upi_id: upiId,
             account_holder: accountHolder || null,
             bank_name: bankName || null,
-            account_number_last4: accountNumber ? accountNumber.slice(-4) : null,
+            account_number_last4: accountLast4,
             ifsc,
             updated_at: savedAt
           }

@@ -1,5 +1,5 @@
 export const schema = `
-CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer')), status TEXT NOT NULL DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer','field_worker')), status TEXT NOT NULL DEFAULT 'active');
 CREATE TABLE IF NOT EXISTS shops (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id), slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, location TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', bw INTEGER NOT NULL DEFAULT 200 CHECK(bw > 0), color INTEGER NOT NULL DEFAULT 1000 CHECK(color > 0), version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, expires TEXT NOT NULL, object_key TEXT, byte_size INTEGER);
 CREATE TABLE IF NOT EXISTS quotes (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, version INTEGER NOT NULL, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS shop_payout_destinations (
   account_holder TEXT,
   bank_name TEXT,
   account_number TEXT,
+  account_number_enc TEXT,
+  account_number_last4 TEXT,
   ifsc TEXT,
   updated_at TEXT NOT NULL
 );
@@ -231,4 +233,69 @@ CREATE TABLE IF NOT EXISTS departments (id TEXT PRIMARY KEY, org_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS pool_departments (pool_id TEXT NOT NULL REFERENCES printer_pools(id), department_id TEXT NOT NULL REFERENCES departments(id), PRIMARY KEY(pool_id, department_id));
 CREATE TABLE IF NOT EXISTS edu_profiles (user_id TEXT PRIMARY KEY REFERENCES users(id), org_id TEXT NOT NULL REFERENCES organizations(id), kind TEXT NOT NULL CHECK(kind IN ('staff','student')), college_id TEXT NOT NULL, name TEXT NOT NULL, department_id TEXT REFERENCES departments(id), campus_id TEXT REFERENCES campuses(id), status TEXT NOT NULL DEFAULT 'invited' CHECK(status IN ('invited','active','suspended','graduated')), created TEXT NOT NULL, UNIQUE(org_id, kind, college_id));
 CREATE INDEX IF NOT EXISTS edu_profiles_org ON edu_profiles(org_id, kind, department_id);
+CREATE TABLE IF NOT EXISTS field_worker_profiles (
+  user_id TEXT PRIMARY KEY REFERENCES users(id),
+  full_name TEXT NOT NULL,
+  phone TEXT,
+  region TEXT,
+  created_by TEXT REFERENCES users(id),
+  created TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS field_worker_shops (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  worker_id TEXT NOT NULL REFERENCES users(id),
+  assigned_by TEXT NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused')),
+  notes TEXT,
+  assigned_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS field_worker_shops_worker ON field_worker_shops(worker_id, status);
+CREATE TABLE IF NOT EXISTS shop_onboarding_progress (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  worker_id TEXT REFERENCES users(id),
+  pricing_configured_at TEXT,
+  connector_paired_at TEXT,
+  printer_connected_at TEXT,
+  test_print_status TEXT NOT NULL DEFAULT 'pending' CHECK(test_print_status IN ('pending','queued','passed','failed')),
+  test_print_order_id TEXT,
+  test_print_device_id TEXT,
+  test_print_at TEXT,
+  razorpay_test_status TEXT NOT NULL DEFAULT 'pending' CHECK(razorpay_test_status IN ('pending','created','passed','failed')),
+  razorpay_test_order_id TEXT,
+  razorpay_payment_id TEXT,
+  razorpay_mode TEXT,
+  razorpay_tested_at TEXT,
+  payout_ready INTEGER NOT NULL DEFAULT 0,
+  payout_checked_at TEXT,
+  submitted_at TEXT,
+  approved_at TEXT,
+  approved_by TEXT REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shop_onboarding_worker ON shop_onboarding_progress(worker_id, updated_at);
+CREATE TABLE IF NOT EXISTS field_worker_activity (
+  id TEXT PRIMARY KEY,
+  worker_id TEXT NOT NULL REFERENCES users(id),
+  shop_id TEXT REFERENCES shops(id),
+  step_key TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT,
+  created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS field_activity_worker ON field_worker_activity(worker_id, created);
+CREATE INDEX IF NOT EXISTS field_activity_shop ON field_worker_activity(shop_id, created);
+CREATE INDEX IF NOT EXISTS field_worker_shops_shop ON field_worker_shops(shop_id, status);
+CREATE INDEX IF NOT EXISTS connectors_shop_created ON connectors(shop_id, created);
+CREATE INDEX IF NOT EXISTS notifications_shop_unread ON notifications(shop_id, is_read, created);
+CREATE TABLE IF NOT EXISTS shop_print_stations (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  mode TEXT NOT NULL DEFAULT 'auto' CHECK(mode IN ('auto','browser','email','connector')),
+  station_heartbeat TEXT,
+  station_color INTEGER NOT NULL DEFAULT 0,
+  station_duplex INTEGER NOT NULL DEFAULT 0,
+  printer_email TEXT,
+  updated_at TEXT NOT NULL
+);
 `;

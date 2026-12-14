@@ -85,7 +85,7 @@ function actions(order, money) {
   `;
 }
 
-export function ownerDashboard({ view, head, store, orders, summary, devices, qr, filter, escape, money, time, badge, empty }) {
+export function ownerDashboard({ view, head, store, orders, summary, devices, qr, printStation = null, payoutConfigured = true, filter, escape, money, time, badge, empty }) {
   const activeDevices = devices.filter(device => device.active);
   const online = activeDevices.filter(device => device.heartbeat && Date.now() - Date.parse(device.heartbeat) < 180000);
   const filtered = orders.filter(order => filter === 'ready' ? order.status === 'queued' : filter === 'printing' ? order.status === 'printing' : filter === 'attention' ? attention(order) : filter === 'completed' ? order.status === 'completed' : true);
@@ -129,6 +129,16 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
       </div>
     ` : ''}
 
+    ${!payoutConfigured ? `
+      <div class="attention-banner banner-pending" style="margin-bottom:14px;">
+        ${icon('wallet')}
+        <div style="flex:1;">
+          <strong>Bank / UPI payout account not saved yet:</strong> Add your bank account (Account Number &amp; IFSC) or UPI ID so Admin can transfer your online payment earnings.
+        </div>
+        <a href="#shop-finance" class="primary small">Add Bank / UPI →</a>
+      </div>
+    ` : ''}
+
     <div class="overview-metrics-grid">
       <div class="metric-card">
         <div class="metric-card-icon-wrap icon-blue">
@@ -157,9 +167,9 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
           ${icon('printer')}
         </div>
         <span class="metric-card-label">Printers online</span>
-        <strong class="metric-card-value">${online.length} of ${activeDevices.length}</strong>
+        <strong class="metric-card-value">${online.length ? `${online.length} of ${activeDevices.length}` : printStation?.emailReady ? 'Cloud Email' : printStation?.browserOnline ? 'Browser Live' : `0 of ${activeDevices.length}`}</strong>
         <div class="metric-card-sub text-green">
-          <span class="status-dot dot-green"></span> <span>${activeDevices.length ? (online.length ? 'Connected to your shop' : 'Launch connector on shop PC') : 'Connect printer'}</span>
+          <span class="status-dot dot-green"></span> <span>${online.length ? 'Connector active' : printStation?.emailReady ? 'Cloud Email-to-Print ready' : printStation?.browserOnline ? 'Browser Auto-Print Station active' : 'Open Print Setup'}</span>
         </div>
       </div>
 
@@ -594,7 +604,7 @@ function renderOperationalChart(stats, money, escape) {
   `;
 }
 
-export function adminDashboard({ view, shops, events, stats, filter, escape, badge, time, empty, money }) {
+export function adminDashboard({ view, shops, events, stats, fieldWorkers = [], filter, escape, badge, time, empty, money }) {
   const pending = shops.filter(shop => shop.status === 'pending');
   const active = shops.filter(shop => shop.status === 'active');
   const suspended = shops.filter(shop => shop.status === 'suspended');
@@ -934,6 +944,31 @@ export function adminDashboard({ view, shops, events, stats, filter, escape, bad
               <span class="legend-dot dot-red"></span>
               <span class="legend-label">Suspended</span>
               <strong class="legend-value">${suspended.length}</strong>
+            </div>
+          </div>
+        </section>
+
+        <!-- Field Team Progress Card -->
+        <section class="panel utility-card">
+          <div class="utility-card-header">
+            <h3 class="aside-card-title">Field team progress</h3>
+            <a href="#field-workers" class="utility-header-link">Manage →</a>
+          </div>
+          <div class="access-breakdown-legend">
+            <div class="breakdown-legend-item">
+              <span class="legend-dot dot-green"></span>
+              <span class="legend-label">Field workers</span>
+              <strong class="legend-value">${fieldWorkers.length}</strong>
+            </div>
+            <div class="breakdown-legend-item">
+              <span class="legend-dot dot-amber"></span>
+              <span class="legend-label">Assigned shops</span>
+              <strong class="legend-value">${fieldWorkers.reduce((a, w) => a + (w.metrics?.assignedShops || 0), 0)}</strong>
+            </div>
+            <div class="breakdown-legend-item">
+              <span class="legend-dot dot-green"></span>
+              <span class="legend-label">Ready for approval</span>
+              <strong class="legend-value">${fieldWorkers.reduce((a, w) => a + (w.metrics?.readyForApproval || 0), 0)}</strong>
             </div>
           </div>
         </section>

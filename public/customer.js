@@ -14,6 +14,32 @@ import {
   renderLiveSheetPreview
 } from './studio.js';
 
+const pdfPreviewPagesCache = new WeakMap();
+const imageElementCache = new WeakMap();
+async function loadCachedImage(file) {
+  if (!file) return null;
+  let promise = imageElementCache.get(file);
+  if (!promise) {
+    promise = loadImageFromFile(file).catch(err => {
+      imageElementCache.delete(file);
+      throw err;
+    });
+    imageElementCache.set(file, promise);
+  }
+  return promise;
+}
+async function renderCachedPdfPages(file) {
+  let promise = pdfPreviewPagesCache.get(file);
+  if (!promise) {
+    promise = renderPdfPages(file, { scale: 0.85, maxPages: 12 }).catch(err => {
+      pdfPreviewPagesCache.delete(file);
+      throw err;
+    });
+    pdfPreviewPagesCache.set(file, promise);
+  }
+  return promise;
+}
+
 // Same rules as the server's print-options.js, so the on-screen page count and price match what is charged.
 export const PAGES_PER_SIDE = { single: 1, two: 2, four: 4, card: 1 };
 export const LAYOUT_NAMES = { single: 'Standard', two: '2 pages on 1', four: '4 pages on 1', card: 'ID Card (Fit)' };
@@ -987,8 +1013,14 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     if (banner) { banner.textContent = message; banner.hidden = !message; }
   }
   applyShopCapabilities();
+  let mobileBarObservers = [];
   const capabilityTimer = setInterval(async () => {
-    if (!form.isConnected) { clearInterval(capabilityTimer); return; }
+    if (!form.isConnected) {
+      clearInterval(capabilityTimer);
+      mobileBarObservers.forEach(o => o.disconnect());
+      mobileBarObservers = [];
+      return;
+    }
     try { Object.assign(shop, await api(`/api/shops/${encodeURIComponent(slug)}`)); applyShopCapabilities(); } catch {}
   }, 20000);
   capabilityTimer.unref?.();
@@ -1035,8 +1067,11 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       bar.hidden = real.disabled && !/\d/.test(total.textContent);
     };
     if (bar && real && total && typeof MutationObserver === 'function') {
-      new MutationObserver(sync).observe(total, { childList: true, characterData: true, subtree: true });
-      new MutationObserver(sync).observe(real, { attributes: true, attributeFilter: ['disabled'] });
+      const obs1 = new MutationObserver(sync);
+      const obs2 = new MutationObserver(sync);
+      obs1.observe(total, { childList: true, characterData: true, subtree: true });
+      obs2.observe(real, { attributes: true, attributeFilter: ['disabled'] });
+      mobileBarObservers.push(obs1, obs2);
       document.querySelector('#mobile-place-order').onclick = () => real.click();
       sync();
     }
@@ -1140,12 +1175,23 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     if (!picker) return;
     if (!total || total < 2 || studioMode !== 'document') {
       picker.hidden = true;
+      if (picker.dataset) picker.dataset.total = '';
       picker.innerHTML = '';
       return;
     }
     const maxButtons = Math.min(total, 30);
     const currentSet = parseRangeToSet(form.elements.range?.value ?? '', total);
     picker.hidden = false;
+    if (picker.dataset?.total === String(total) && picker.querySelector?.('[data-page-pick]')) {
+      picker.querySelectorAll('[data-page-pick]').forEach(btn => {
+        const p = Number(btn.dataset.pagePick);
+        const active = currentSet ? currentSet.has(p) : true;
+        btn.classList.toggle('is-selected', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+      return;
+    }
+    if (picker.dataset) picker.dataset.total = String(total);
     picker.innerHTML = `<span class="visual-picker-label">Tap pages:</span>` +
       Array.from({ length: maxButtons }, (_, idx) => {
         const p = idx + 1;
@@ -1170,40 +1216,48 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     });
   }
 
-  // Load image elements for live WYSIWYG A4 sheet rendering
+  let liveSourceSeq = 0;
+  let pendingLiveRaf = null;
+  // Load image elements for live WYSIWYG A4 sheet rendering (memoized per File object)
   async function rebuildLivePageSources() {
-    livePageSources = [];
+    const mySeq = ++liveSourceSeq;
+    const nextSources = [];
     if (typeof Image === 'undefined' || typeof URL?.createObjectURL !== 'function') return;
     try {
       if (studioMode === 'idcard') {
         const front = idCardState.frontEdited || idCardState.frontOrig;
         const back = idCardState.backEdited || idCardState.backOrig;
-        if (front) livePageSources.push(await loadImageFromFile(front));
-        if (back) livePageSources.push(await loadImageFromFile(back));
+        if (front) nextSources.push(await loadCachedImage(front));
+        if (back) nextSources.push(await loadCachedImage(back));
       } else if (imageItems.length) {
-        for (const item of imageItems) {
-          livePageSources.push(await loadImageFromFile(item.editedFile || item.origFile));
-        }
+        const loaded = await Promise.all(imageItems.map(item => loadCachedImage(item.editedFile || item.origFile)));
+        nextSources.push(...loaded);
       } else if (pdfPageItems.length) {
-        for (const item of pdfPageItems) {
-          livePageSources.push(await loadImageFromFile(item.editedFile || item.origFile));
-        }
+        const loaded = await Promise.all(pdfPageItems.map(item => loadCachedImage(item.editedFile || item.origFile)));
+        nextSources.push(...loaded);
       } else if (files.length === 1 && isImage(files[0])) {
-        livePageSources.push(await loadImageFromFile(files[0]));
+        nextSources.push(await loadCachedImage(files[0]));
       } else if (files.length === 1 && isPdfFile(files[0])) {
-        const rendered = await renderPdfPages(files[0], { scale: 0.85, maxPages: 12 });
-        for (const pf of rendered.pages) {
-          livePageSources.push(await loadImageFromFile(pf));
-        }
+        const rendered = await renderCachedPdfPages(files[0]);
+        if (mySeq !== liveSourceSeq) return;
+        const loaded = await Promise.all(rendered.pages.map(pf => loadCachedImage(pf)));
+        nextSources.push(...loaded);
       }
     } catch {
-      livePageSources = [];
+      if (mySeq === liveSourceSeq) livePageSources = [];
+      return;
     }
+    if (mySeq !== liveSourceSeq) return;
+    livePageSources = nextSources.filter(Boolean);
     liveSheetIndex = 0;
     await refreshLiveSheetPreview();
   }
 
   async function refreshLiveSheetPreview() {
+    if (typeof requestAnimationFrame === 'function') {
+      if (pendingLiveRaf) cancelAnimationFrame(pendingLiveRaf);
+      await new Promise(resolve => { pendingLiveRaf = requestAnimationFrame(() => { pendingLiveRaf = null; resolve(); }); });
+    }
     const wrap = document.querySelector('#live-sheet-wrap');
     const canvas = document.querySelector('#live-sheet-canvas');
     const pills = document.querySelector('#preview-mode-pills');

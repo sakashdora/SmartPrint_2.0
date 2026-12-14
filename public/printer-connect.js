@@ -1,8 +1,10 @@
 import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
+import { swrLoad, invalidatePrefix } from './cache.js';
 
 const CONNECTOR_ORIGINS = ['http://127.0.0.1:17631', 'http://localhost:17631'];
 let preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
+let lastFetchRef = null;
 const BRANDS = ['HP', 'Brother', 'Epson', 'Canon'];
 const SUPPORT = {
   HP: 'https://support.hp.com/in-en/drivers/printers',
@@ -55,7 +57,28 @@ const fmtTime = iso => {
   return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 };
 
-async function connectorCall(path, { method = 'GET', body, timeout = method === 'GET' ? 25000 : 40000 } = {}) {
+let connectorDeadUntil = 0;
+
+function combineSignals(timeoutMs, externalSignal) {
+  const timerSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timerSignal;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([timerSignal, externalSignal]);
+  const c = new AbortController();
+  const abort = () => c.abort();
+  timerSignal.addEventListener('abort', abort, { once: true });
+  externalSignal.addEventListener('abort', abort, { once: true });
+  return c.signal;
+}
+
+async function connectorCall(path, { method = 'GET', body, timeout = method === 'GET' ? 25000 : 40000, signal, skipCooldown = false } = {}) {
+  if (lastFetchRef && lastFetchRef !== globalThis.fetch) {
+    connectorDeadUntil = 0;
+    preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
+  }
+  lastFetchRef = globalThis.fetch;
+  if (!skipCooldown && connectorDeadUntil > Date.now() && timeout <= 1200) {
+    throw new Error('Could not reach the Windows Connector.');
+  }
   const candidates = [
     preferredConnector,
     { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true },
@@ -66,23 +89,27 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
 
   let lastErr;
   for (const candidate of candidates) {
+    if (signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
     try {
       const response = await fetch(candidate.origin + path, {
         method,
         ...(candidate.useAddressSpace ? { targetAddressSpace: 'loopback' } : {}),
         headers: body ? { 'Content-Type': 'application/json' } : {},
         ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(timeout)
+        signal: combineSignals(timeout, signal)
       });
       preferredConnector = candidate;
+      connectorDeadUntil = 0;
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
       return data;
     } catch (err) {
+      if (err?.name === 'AbortError' && signal?.aborted) throw err;
       if (err?.status || err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
       lastErr = err;
     }
   }
+  if (timeout <= 1200) connectorDeadUntil = Date.now() + 30000;
   throw lastErr || new Error('Could not reach the Windows Connector.');
 }
 
@@ -603,39 +630,83 @@ function renderDiagnosticsModal(diag, escape) {
   `;
 }
 
-export async function renderPrinterConnectPage({ api, workspace, escape, notify }) {
+function filterPrinterItems(allItems) {
+  const needle = uiState.search.trim().toLowerCase();
+  return allItems.filter(item => {
+    if (uiState.filterTab === 'usb' && !(item.scanned ? item.scanned.isWired : /usb/i.test(item.device?.connection_type || ''))) return false;
+    if (uiState.filterTab === 'network' && !(item.scanned ? item.scanned.isWifi : /wi-?fi|network|tcp|ethernet|shared/i.test(item.device?.connection_type || ''))) return false;
+    if (uiState.filterTab === 'connected' && !item.device?.active) return false;
+    if (needle) {
+      const hay = [item.name, item.scanned?.portName, item.device?.port_name, item.scanned?.driverName, item.device?.driver_name, item.scanned?.manufacturer, item.device?.manufacturer].join(' ').toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+export function prefetchPrinters(api, shopId = null, userId = '') {
+  const bundleKey = `printers:${globalThis.location?.origin || ''}:${userId}:${shopId || 'self'}`;
+  swrLoad(bundleKey, () => api('/api/owner/printers/bundle'), { maxAgeMs: 20000 }).catch(() => {});
+}
+
+export async function renderPrinterConnectPage({ api, workspace, escape, notify, shopId = null, userId = '', container = null, onStateChange = null, nav = null, forceRefresh = false }) {
   const freshScan = uiState.freshScan;
   uiState.freshScan = false;
-  let devices = [], reported = [], connectorsData = null, pc = null, diagData = null;
+  let devices = [], reported = [], connectorsData = null, pc = null, diagData = null, station = null;
   uiState.scanError = '';
+  const signal = nav?.signal;
+  if (freshScan) {
+    connectorDeadUntil = 0;
+  }
+  const useCache = Boolean(nav);
+  const bundleKey = `printers:${globalThis.location?.origin || ''}:${userId}:${shopId || 'self'}`;
+  const invalidateAll = () => {
+    invalidatePrefix('printers:');
+    invalidatePrefix('workspace:');
+  };
   try {
-    [devices, reported, connectorsData, pc] = await Promise.all([
-      api('/api/owner/devices'),
-      api('/api/owner/printers/scan').catch(() => []),
-      api('/api/owner/connectors').catch(() => null),
-      connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', { timeout: 45000 }).catch(async err => {
-        if (freshScan) {
-          if (err.name === 'TimeoutError') {
-            uiState.scanError = 'The connector did not finish scanning Windows printers. Check Print Spooler and try again.';
-          } else {
-            let denied = false;
-            try {
-              const perm = await globalThis.navigator?.permissions?.query?.({ name: 'local-network-access' });
-              denied = perm?.state === 'denied';
-            } catch { }
-            uiState.scanError = denied
-              ? 'Your browser blocked local network / loopback access for this site. Click the site settings (lock or tune) icon in your address bar, allow Local network access, then click Retry.'
-              : 'Could not reach the Windows Connector. Start it on this PC and allow local network or loopback access for this site.';
-          }
+    const bundleUrl = freshScan ? '/api/owner/printers/bundle?fresh=1' : '/api/owner/printers/bundle';
+    const pcPromise = connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', {
+      timeout: freshScan ? 45000 : 500,
+      signal,
+      skipCooldown: freshScan
+    }).catch(async err => {
+      if (err?.name === 'AbortError' && signal?.aborted) return null;
+      if (freshScan) {
+        if (err.name === 'TimeoutError') {
+          uiState.scanError = 'The connector did not finish scanning Windows printers. Check Print Spooler and try again.';
+        } else {
+          let denied = false;
+          try {
+            const perm = await globalThis.navigator?.permissions?.query?.({ name: 'local-network-access' });
+            denied = perm?.state === 'denied';
+          } catch { }
+          uiState.scanError = denied
+            ? 'Your browser blocked local network / loopback access for this site. Click the site settings (lock or tune) icon in your address bar, allow Local network access, then click Retry.'
+            : 'Could not reach the Windows Connector. Start it on this PC and allow local network or loopback access for this site.';
         }
-        return null;
-      })
+      }
+      return null;
+    });
+    const fetchBundle = () => api(bundleUrl, { signal });
+    let bundle;
+    [bundle, pc] = await Promise.all([
+      useCache
+        ? swrLoad(bundleKey, fetchBundle, { maxAgeMs: 20000, force: freshScan || forceRefresh, signal })
+        : fetchBundle(),
+      pcPromise
     ]);
+    devices = bundle?.devices || [];
+    reported = bundle?.reported || [];
+    connectorsData = bundle?.connectorsData || null;
+    station = bundle?.station || null;
+    if (nav?.isStale?.()) return;
     const relayConn = (connectorsData?.connectors || []).find(c => c.status === 'active' && c.online) || null;
     if (!pc && relayConn) {
       if (freshScan) {
         await runRelayCommand(api, relayConn.id, 'scan', { fresh: true }).catch(() => { });
-        reported = await api('/api/owner/printers/scan').catch(() => reported);
+        reported = await api('/api/owner/printers/scan', { signal }).catch(() => reported);
+        if (nav?.isStale?.()) return;
       }
       pc = {
         isCloudRelay: true,
@@ -664,64 +735,176 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     }
     uiState.lastShopId = currentShopId;
     if (pc?.connectorId && connectorsData && !connectorsData.connectors?.some(c => c.id === pc.connectorId && c.status === 'active')) {
-      const checked = await api(`/api/owner/connectors?connectorId=${encodeURIComponent(pc.connectorId)}`).catch(() => null);
+      const checked = await api(`/api/owner/connectors?connectorId=${encodeURIComponent(pc.connectorId)}`, { signal }).catch(() => null);
+      if (nav?.isStale?.()) return;
       if (checked) connectorsData = checked;
     }
   } catch (err) {
+    if (err?.name === 'AbortError' && signal?.aborted) return;
     uiState.scanError = err.message || 'Failed to load printer data.';
   } finally {
     if (freshScan) uiState.scanning = false;
   }
 
   if (uiState.diagDeviceId) {
-    diagData = await api(`/api/owner/devices/${uiState.diagDeviceId}/diagnostics`).catch(() => null);
+    diagData = await api(`/api/owner/devices/${uiState.diagDeviceId}/diagnostics`, { signal }).catch(() => null);
+    if (nav?.isStale?.()) return;
   }
 
   const allItems = buildUnifiedPrinters(pc, devices, reported);
   const connected = allItems.filter(i => i.device?.active);
   const connEval = evaluateConnectorPanel(pc, connectorsData, connected);
+  const filtered = filterPrinterItems(allItems);
 
-  const needle = uiState.search.trim().toLowerCase();
-  const filtered = allItems.filter(item => {
-    if (uiState.filterTab === 'usb' && !(item.scanned ? item.scanned.isWired : /usb/i.test(item.device?.connection_type || ''))) return false;
-    if (uiState.filterTab === 'network' && !(item.scanned ? item.scanned.isWifi : /wi-?fi|network|tcp|ethernet|shared/i.test(item.device?.connection_type || ''))) return false;
-    if (uiState.filterTab === 'connected' && !item.device?.active) return false;
-    if (needle) {
-      const hay = [item.name, item.scanned?.portName, item.device?.port_name, item.scanned?.driverName, item.device?.driver_name, item.scanned?.manufacturer, item.device?.manufacturer].join(' ').toLowerCase();
-      if (!hay.includes(needle)) return false;
-    }
-    return true;
-  });
-
-  workspace(`
+  const downloadHref = shopId ? `/api/owner/connector/download?shopId=${encodeURIComponent(shopId)}` : '/api/owner/connector/download';
+  const hasConnectorSetup = Boolean(devices.some(d => d.active) || connectorsData?.connectors?.some(c => c.status === 'active') || pc);
+  const stationCard = `
+    <section class="panel" style="margin-bottom:16px;" id="pc-zero-install">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+        <div>
+          <span class="pc-eyebrow">ZERO-INSTALL PRINTING · NO .ZIP REQUIRED</span>
+          <h2 style="margin:4px 0 2px;">Browser Auto-Print Station &amp; Cloud Email-to-Print</h2>
+          <p class="muted small" style="margin:0;">Accept Razorpay online payments and print paid orders immediately without installing any connector software.</p>
+        </div>
+        <span class="status-pill ${station?.ready ? 'status-ready' : 'status-payment'}">
+          <span class="status-dot"></span> ${station?.emailReady ? 'Email-to-Print Ready' : station?.browserOnline ? 'Browser Station Live' : 'Ready when dashboard is open'}
+        </span>
+      </div>
+      <form id="pc-station-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;align-items:end;">
+        <label class="field">Print Mode
+          <select name="mode">
+            <option value="auto" ${(station?.mode || 'auto') === 'auto' ? 'selected' : ''}>Auto (Browser Station / Email / Connector)</option>
+            <option value="browser" ${station?.mode === 'browser' ? 'selected' : ''}>Browser Auto-Print Station only</option>
+            <option value="email" ${station?.mode === 'email' ? 'selected' : ''}>Cloud Email-to-Print only</option>
+            <option value="connector" ${station?.mode === 'connector' ? 'selected' : ''}>Windows Connector only</option>
+          </select>
+        </label>
+        <label class="field">Cloud Printer Email (optional — HP ePrint / Epson Connect)
+          <input name="printerEmail" type="email" value="${escape(station?.printerEmail || '')}" placeholder="printer@hpeprint.com" maxlength="254">
+        </label>
+        <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding-bottom:6px;">
+          <label><input type="checkbox" name="stationColor" ${station?.stationColor ? 'checked' : ''}> Colour printer</label>
+          <label><input type="checkbox" name="stationDuplex" ${station?.stationDuplex ? 'checked' : ''}> Two-sided (Duplex)</label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="submit" class="primary small">Save Print Setup</button>
+          <button type="button" class="secondary small" id="pc-station-ping">Activate Browser Station Now</button>
+          ${station?.printerEmail ? '<button type="button" class="secondary small" id="pc-station-test-email">Send Test Email</button>' : ''}
+        </div>
+      </form>
+      <details style="margin-top:12px;">
+        <summary style="cursor:pointer;font-size:13px;font-weight:600;">Optional: 1-Click Silent Browser Printing (Chrome / Edge kiosk flag)</summary>
+        <p class="muted small" style="margin:6px 0 0;">Standard browsers open the print dialog once per order. For zero-click silent printing without any <code>.zip</code> file, create a Chrome desktop shortcut with Target:<br><code>chrome.exe --kiosk-printing ${escape(location.origin)}/#owner</code></p>
+      </details>
+    </section>
+  `;
+  const bodyHtml = `
+    ${container ? `<div style="display:flex;justify-content:flex-end;margin-bottom:12px;"><a class="secondary small" href="${downloadHref}" download="SmartPrint-Connector.zip">Download Connector (.zip)</a></div>` : `
     <div class="workhead">
       <div>
-        <h1>Printer Connect Setup</h1>
-        <p class="muted">Detect Windows printers, verify driver capabilities, and connect with one click.</p>
+        <h1>Print Setup</h1>
+        <p class="muted">Use Browser Auto-Print or Cloud Email-to-Print with zero downloads, or optionally pair the Windows Connector.</p>
       </div>
-      <a class="secondary small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip">Download Connector (.zip)</a>
-    </div>
-    ${renderOverview(allItems, pc, connEval, escape)}
-    ${renderConnectorBanner(pc, connEval, escape, connectorsData)}
-    ${renderShopConnectors(pc, connEval, devices, escape)}
-    ${renderDiscoveryBar(pc, allItems, escape)}
-    <section class="pc-cards-section">
-      ${filtered.length
-      ? `<div class="pc-cards-grid">${filtered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
-      : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`}
-    </section>
+    </div>`}
+    ${stationCard}
+    <details class="panel" ${hasConnectorSetup ? 'open' : ''}>
+      <summary style="cursor:pointer;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <span>Advanced: Windows Connector (Optional for multi-printer USB shops)</span>
+        <a class="secondary small" id="pc-adv-download" href="${downloadHref}" download="SmartPrint-Connector.zip">Download Connector (.zip)</a>
+      </summary>
+      <div style="margin-top:16px;">
+        ${renderOverview(allItems, pc, connEval, escape)}
+        ${renderConnectorBanner(pc, connEval, escape, connectorsData)}
+        ${renderShopConnectors(pc, connEval, devices, escape)}
+        ${renderDiscoveryBar(pc, allItems, escape)}
+        <section class="pc-cards-section">
+          ${filtered.length
+          ? `<div class="pc-cards-grid">${filtered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
+          : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`}
+        </section>
+      </div>
+    </details>
     ${renderConfigModal(allItems, escape)}
     ${renderNetworkModal(pc, escape)}
     ${renderDiagnosticsModal(diagData, escape)}
-  `, 'printers');
+  `;
+  if (nav?.isStale?.()) return;
+  if (container) container.innerHTML = bodyHtml;
+  else workspace(bodyHtml, 'printers');
 
-  const rerender = () => renderPrinterConnectPage({ api, workspace, escape, notify });
+  const rerender = ({ refresh = false } = {}) => {
+    if (nav?.isStale?.()) return;
+    if (container && !container.isConnected) return;
+    if (refresh) invalidateAll();
+    return renderPrinterConnectPage({ api, workspace, escape, notify, shopId, userId, container, onStateChange, nav, forceRefresh: refresh });
+  };
+
+  function updateFilteredCardsInPlace() {
+    const section = document.querySelector('.pc-cards-section');
+    if (!section) return;
+    const nextFiltered = filterPrinterItems(allItems);
+    section.innerHTML = nextFiltered.length
+      ? `<div class="pc-cards-grid">${nextFiltered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
+      : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`;
+    document.querySelectorAll('[data-pc-tab]').forEach(b => {
+      b.classList.toggle('is-active', b.dataset.pcTab === uiState.filterTab);
+    });
+    bindDynamicPrinterHandlers();
+  }
+
+  document.querySelector('#pc-station-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const btn = e.submitter;
+    if (btn) btn.disabled = true;
+    try {
+      await api('/api/owner/print-station', {
+        method: 'PUT',
+        body: {
+          mode: fd.get('mode'),
+          printerEmail: fd.get('printerEmail') || null,
+          stationColor: fd.get('stationColor') === 'on',
+          stationDuplex: fd.get('stationDuplex') === 'on',
+          active: true
+        }
+      });
+      notify('Print Station settings saved.');
+      onStateChange?.();
+      await rerender({ refresh: true });
+    } catch (err) {
+      notify(err.message);
+      if (btn) btn.disabled = false;
+    }
+  });
+  document.querySelector('#pc-adv-download')?.addEventListener('click', e => e.stopPropagation());
+  document.querySelector('#pc-station-ping')?.addEventListener('click', async e => {
+    e.currentTarget.disabled = true;
+    try {
+      await api('/api/owner/print-station/heartbeat', { method: 'POST', body: { active: true } });
+      notify('Browser Auto-Print Station activated.');
+      await rerender({ refresh: true });
+    } catch (err) {
+      notify(err.message);
+      e.currentTarget.disabled = false;
+    }
+  });
+  document.querySelector('#pc-station-test-email')?.addEventListener('click', async e => {
+    e.currentTarget.disabled = true;
+    try {
+      const res = await api('/api/owner/print-station/test-email', { method: 'POST', body: {} });
+      notify(res.sent ? 'Test PDF emailed to printer!' : `Test email queued (${res.error || 'configure RESEND_API_KEY'}).`);
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      e.currentTarget.disabled = false;
+    }
+  });
 
   document.querySelectorAll('[data-pc-tab]').forEach(btn => {
-    btn.onclick = () => { uiState.filterTab = btn.dataset.pcTab; rerender(); };
+    btn.onclick = () => { uiState.filterTab = btn.dataset.pcTab; updateFilteredCardsInPlace(); };
   });
   const searchInput = document.querySelector('#pc-search');
-  if (searchInput) searchInput.oninput = e => { uiState.search = e.target.value; rerender(); };
+  if (searchInput) searchInput.oninput = e => { uiState.search = e.target.value; updateFilteredCardsInPlace(); };
   const autoChk = document.querySelector('#pc-autorefresh');
   if (autoChk) autoChk.onchange = e => { uiState.autoRefresh = e.target.checked; };
 
@@ -786,7 +969,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     } finally {
       uiState.busy = false;
     }
-    await rerender();
+    await rerender({ refresh: true });
   });
 
   // Remove / release an old or remote PC connector from this shop
@@ -807,7 +990,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     } finally {
       uiState.busy = false;
     }
-    await rerender();
+    await rerender({ refresh: true });
   };
 
   document.querySelectorAll('[data-pc-release-conn]').forEach(btn => btn.onclick = async () => {
@@ -824,11 +1007,12 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     } finally {
       uiState.busy = false;
     }
-    await rerender();
+    await rerender({ refresh: true });
   });
 
-  // 1-Click Connect Printer
-  document.querySelectorAll('[data-pc-connect]').forEach(btn => btn.onclick = async () => {
+  // 1-Click Connect Printer & Card Actions (re-bound on local filter/search updates)
+  function bindDynamicPrinterHandlers() {
+    document.querySelectorAll('[data-pc-connect]').forEach(btn => btn.onclick = async () => {
     const name = btn.dataset.pcConnect;
     const itemKey = btn.dataset.pcKey;
     const replaceDeviceId = btn.dataset.replaceDevice || null;
@@ -958,7 +1142,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     } finally {
       uiState.busy = false;
     }
-    await rerender();
+    await rerender({ refresh: true });
   });
 
   // Disconnect Printer
@@ -972,7 +1156,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
       else if (pc) await connectorCall('/unpair', { method: 'POST', body: { printer: name } }).catch(() => { });
       notify(`${name} disconnected.`);
     } catch (err) { notify(err.message); }
-    await rerender();
+    await rerender({ refresh: true });
   });
 
   // Genuine Test Print with live stage polling
@@ -1000,6 +1184,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
         uiState.testPrints.set(id, { orderId: res.orderId, stage: st.stage, label: labels[st.stage] || st.status, detail: st.detail || '' });
         if (['spooler_accepted', 'completed', 'failed', 'cancelled'].includes(st.stage)) {
           notify(st.stage === 'failed' ? `Test print failed: ${st.detail || 'Check printer'}` : labels[st.stage]);
+          onStateChange?.();
           break;
         }
       }
@@ -1014,7 +1199,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
     try {
       await api(`/api/owner/devices/${btn.dataset.useDetected}`, { method: 'PATCH', body: { useDetected: true } });
       notify('Synced with Windows driver capabilities.');
-      rerender();
+      rerender({ refresh: true });
     } catch (err) { notify(err.message); }
   });
 
@@ -1034,14 +1219,14 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
         if (pc?.isCloudRelay) await runRelayCommand(api, pc.connectorId, 'set-default', { printer: name }).catch(() => { });
         else if (pc) await connectorCall('/set-default', { method: 'POST', body: { printer: name } }).catch(() => { });
         notify(`${name} set as default printer.`);
-        uiState.configPrinter = null; rerender();
+        uiState.configPrinter = null; rerender({ refresh: true });
       } catch (err) { notify(err.message); }
     });
     document.querySelector('#pc-cfg-sync')?.addEventListener('click', async () => {
       try {
         await api(`/api/owner/devices/${dev.id}`, { method: 'PATCH', body: { useDetected: true } });
         notify('Capabilities synced with Windows driver.');
-        uiState.configPrinter = null; rerender();
+        uiState.configPrinter = null; rerender({ refresh: true });
       } catch (err) { notify(err.message); }
     });
     cfgForm.onsubmit = async e => {
@@ -1058,7 +1243,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
           await api(`/api/owner/devices/${dev.id}/pause`, { method: 'POST' });
         }
         notify('Printer configuration saved.');
-        uiState.configPrinter = null; rerender();
+        uiState.configPrinter = null; rerender({ refresh: true });
       } catch (err) { notify(err.message); }
     };
   }
@@ -1066,6 +1251,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
   document.querySelectorAll('[data-pc-diag]').forEach(btn => btn.onclick = () => { uiState.diagDeviceId = btn.dataset.pcDiag; rerender(); });
   document.querySelector('#pc-close-diag')?.addEventListener('click', () => { uiState.diagDeviceId = null; rerender(); });
   document.querySelector('#pc-diag-backdrop')?.addEventListener('click', e => { if (e.target.id === 'pc-diag-backdrop') { uiState.diagDeviceId = null; rerender(); } });
+  }
+  bindDynamicPrinterHandlers();
 
   document.querySelector('#pc-close-net')?.addEventListener('click', () => { uiState.showNetworkModal = false; rerender(); });
   document.querySelector('#pc-net-backdrop')?.addEventListener('click', e => { if (e.target.id === 'pc-net-backdrop') { uiState.showNetworkModal = false; rerender(); } });
@@ -1102,18 +1289,22 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify 
   if (uiState.autoRefresh) {
     const pcSnapshot = pc ? { linked: pc.linked, needsRelink: pc.needsRelink, linkedHere: pc.linkedHere, shopId: pc.shopId, printer: pc.printer } : null;
     watchUpdates(
-      () => Promise.all([
-        api('/api/owner/devices'),
-        api('/api/owner/printers/scan').catch(() => []),
-        connectorCall('/status?printers=0').then(s => ({ linked: s.linked, needsRelink: s.needsRelink, linkedHere: s.linkedHere, shopId: s.shopId, printer: s.printer })).catch(() => null)
+      pollSignal => Promise.all([
+        api('/api/owner/devices', { signal: pollSignal }),
+        api('/api/owner/printers/scan', { signal: pollSignal }).catch(() => []),
+        connectorDeadUntil > Date.now()
+          ? Promise.resolve(null)
+          : connectorCall('/status?printers=0', { timeout: 1200, signal: pollSignal }).then(s => ({ linked: s.linked, needsRelink: s.needsRelink, linkedHere: s.linkedHere, shopId: s.shopId, printer: s.printer })).catch(() => null)
       ]),
       [devices, reported, pcSnapshot],
       () => {
+        if (nav?.isStale?.()) return;
+        if (container && !container.isConnected) return;
         if (!uiState.autoRefresh || uiState.scanning || uiState.busy || uiState.configPrinter || uiState.diagDeviceId || uiState.showNetworkModal) return;
         if (document.activeElement?.id === 'pc-search') return;
-        rerender();
+        rerender({ refresh: true });
       },
-      5000
+      7000
     );
   }
 }

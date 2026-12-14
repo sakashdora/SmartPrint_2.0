@@ -1,10 +1,11 @@
 // Organization registration, review, invitations and password reset screens. Loaded on demand so the
 // existing customer and shop screens are untouched.
+import { swrLoad, invalidatePrefix } from './cache.js';
 const field = (label, name, { type = 'text', required = true, attrs = '', hint = '' } = {}) =>
   `<label class="field">${label}<input name="${name}" type="${type}" ${required ? 'required' : ''} ${attrs}>${hint ? `<small class="muted">${hint}</small>` : ''}</label>`;
 const card = (eyebrow, title, body) => `<main class="auth panel"><span class="eyebrow">${eyebrow}</span><h1>${title}</h1>${body}</main>`;
 
-export async function orgPage(name, arg, { api, mount, escape, notify, me, route, setMe }) {
+export async function orgPage(name, arg, { api, mount, escape, notify, me, route, nav, setMe }) {
   const done = (eyebrow, title, message, linkHtml = '<a href="#login">Sign in</a>') => mount(card(eyebrow, title, `<p class="muted">${escape(message)}</p><p class="foot">${linkHtml}</p>`));
 
   if (name === 'register-org') {
@@ -126,7 +127,8 @@ export async function orgPage(name, arg, { api, mount, escape, notify, me, route
   if (name === 'edu') {
     if (!me) { location.hash = 'login'; return; }
     const workspace = await import('./edu.js');
-    return workspace.eduApp(arg, { api, mount, escape, notify, route });
+    if (nav?.isStale?.()) return;
+    return workspace.eduApp(arg, { api, mount, escape, notify, route, nav });
   }
   if (name === 'college-login') {
     const workspace = await import('./edu.js');
@@ -134,8 +136,12 @@ export async function orgPage(name, arg, { api, mount, escape, notify, me, route
   }
 }
 
-export async function registrationsView({ api, escape, time, notify, refresh }) {
-  const [rows, outbox] = await Promise.all([api('/api/v2/platform/registrations'), api('/api/v2/platform/outbox').catch(() => [])]);
+export async function registrationsView({ api, escape, time, notify, refresh, signal, forceRefresh = false }) {
+  const [rows, outbox] = await swrLoad(
+    'admin:registrations',
+    () => Promise.all([api('/api/v2/platform/registrations', { signal }), api('/api/v2/platform/outbox', { signal }).catch(() => [])]),
+    { maxAgeMs: 20000, force: forceRefresh, signal }
+  );
   const labels = { submitted: 'Unconfirmed e-mail', under_review: 'Under review', needs_info: 'Info requested', approved: 'Approved', rejected: 'Rejected' };
   const html = `<div class="workhead"><div><h1>Registrations</h1><p class="muted">Review organizations that applied through the common registration page.</p></div><button class="secondary" id="admin-refresh">Refresh</button></div>
     <section class="panel"><div class="panel-heading"><h2>Applications (${rows.length})</h2></div>
@@ -158,7 +164,7 @@ export async function registrationsView({ api, escape, time, notify, refresh }) 
       const body = action === 'approve' ? {} : { reason: window.prompt(action === 'reject' ? 'Reason for rejection (sent to the applicant):' : 'What information do you need?') };
       if (action !== 'approve' && !body.reason) return;
       button.disabled = true;
-      try { await api(`/api/v2/platform/registrations/${button.dataset.id}/${action}`, { method: 'POST', body }); notify(action === 'approve' ? 'Approved. The invitation e-mail is queued.' : 'Saved.'); await refresh(); }
+      try { await api(`/api/v2/platform/registrations/${button.dataset.id}/${action}`, { method: 'POST', body }); invalidatePrefix('admin:registrations'); notify(action === 'approve' ? 'Approved. The invitation e-mail is queued.' : 'Saved.'); await refresh(); }
       catch (err) { notify(err.message); button.disabled = false; }
     };
   });
