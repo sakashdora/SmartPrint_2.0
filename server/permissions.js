@@ -4,9 +4,13 @@
 const P = {
   platform_owner: [
     'registrations.review', 'organizations.activate', 'organizations.suspend', 'organizations.read_metadata',
-    'platform.outbox.read', 'platform.audit.read'
+    'platform.outbox.read', 'platform.audit.read', 'field_workers.manage', 'field_workers.progress.read'
   ],
   owner: ['shop.manage'],
+  field_worker: [
+    'field.shops.create', 'field.shops.maintain', 'field.printers.setup',
+    'field.test_print', 'field.razorpay.test'
+  ],
   institution_admin: [
     'institution.profile.edit', 'campuses.manage', 'departments.manage', 'users.read', 'users.create', 'users.import',
     'users.reset_password', 'policies.edit', 'pricing.edit', 'retention.edit', 'audit.read', 'reports.view_org',
@@ -22,8 +26,9 @@ const P = {
 export const ROLE_PERMISSIONS = Object.fromEntries(Object.entries(P).map(([role, list]) => [role, Object.freeze([...list])]));
 export const EDUCATION_ROLES = ['institution_admin', 'department_admin', 'staff', 'student', 'print_operator'];
 
-export function permissionsOf({ platformRole = false, memberships = [] } = {}) {
+export function permissionsOf({ platformRole = false, role = null, memberships = [] } = {}) {
   const set = new Set(platformRole ? P.platform_owner : []);
+  if (role && P[role]) for (const permission of P[role]) set.add(permission);
   for (const membership of memberships) for (const permission of P[membership.role] || []) set.add(permission);
   return [...set].sort();
 }
@@ -31,8 +36,9 @@ export function permissionsOf({ platformRole = false, memberships = [] } = {}) {
 export const can = (user, permission) => permissionsOf(user).includes(permission);
 
 // Where a signed-in user should land. One function so the rules live in one place.
-export function landingFor({ platformRole, memberships = [] }) {
+export function landingFor({ platformRole, role = null, memberships = [] }) {
   if (platformRole) return '#admin';
+  if (role === 'field_worker') return '#field';
   if (memberships.some(m => m.role === 'owner')) return '#owner';
   if (memberships.some(m => EDUCATION_ROLES.includes(m.role))) return '#edu';
   return '#print';

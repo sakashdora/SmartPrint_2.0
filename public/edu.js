@@ -36,14 +36,30 @@ export async function collegeLogin({ api, mount, escape, notify, setMe, route })
   };
 }
 
-export async function eduApp(view, { api, mount, escape, notify, route }) {
-  const context = await api('/api/v2/me');
+let cachedMeContext = null;
+
+export async function eduApp(view, { api: rawApi, mount, escape, notify, route, nav }) {
+  const signal = nav?.signal;
+  const api = (path, opts = {}) => rawApi(path, { ...opts, signal: opts.signal ?? signal });
+  const context = cachedMeContext || (cachedMeContext = await api('/api/v2/me'));
+  if (nav?.isStale?.()) return;
   const org = context.organization, can = p => context.permissions.includes(p);
   const tabs = TABS.filter(([, , permission]) => can(permission));
   if (!tabs.length) return mount(`<main class="auth panel"><h1>${escape(org?.name || 'Institution')}</h1><p class="muted">Your role has no screens yet.</p><button class="secondary" id="logout">Sign out</button></main>`);
   const current = tabs.find(([id]) => id === view) ? view : tabs[0][0];
-  const shell = body => mount(`<main class="container edu-shell"><div class="workhead edu-head"><div><span class="eyebrow">${escape(ROLE_LABEL(org.role)).toUpperCase()}</span><h1>${escape(org.name)}</h1></div><button class="secondary small" id="logout">Sign out</button></div>
+  const shell = body => {
+    if (nav?.isStale?.()) return;
+    mount(`<main class="container edu-shell"><div class="workhead edu-head"><div><span class="eyebrow">${escape(ROLE_LABEL(org.role)).toUpperCase()}</span><h1>${escape(org.name)}</h1></div><button class="secondary small" id="logout">Sign out</button></div>
     <nav class="edu-tabs" aria-label="Institution">${tabs.map(([id, label]) => `<a href="#edu/${id}" class="${id === current ? 'active' : ''}" ${id === current ? 'aria-current="page"' : ''}>${label}</a>`).join('')}</nav>${body}</main>`);
+  };
+  if (document.querySelector('.edu-shell')) {
+    document.querySelectorAll('.edu-tabs a').forEach(a => {
+      const isCur = a.getAttribute('href') === `#edu/${current}`;
+      a.classList.toggle('active', isCur);
+      if (isCur) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+  }
   const time = v => v ? new Date(v).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
   const act = (selector, fn) => document.querySelectorAll(selector).forEach(el => { el.onclick = async event => { event.preventDefault(); el.disabled = true; try { await fn(el); } catch (e) { notify(e.message); el.disabled = false; } }; });
   const refresh = () => route();

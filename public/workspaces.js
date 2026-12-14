@@ -1,6 +1,7 @@
 import { renderPrinterConnectPage } from './printer-connect.js';
 import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
+import { swrLoad } from './cache.js';
 export async function printersPage(ctx) {
   return renderPrinterConnectPage(ctx);
 }
@@ -481,10 +482,12 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
     if (openCheckout) void startCheckout();
   }
 }
-export async function accountPage({ api, workspace, notify, admin, onSignedOut, escape }) {
+export async function accountPage({ api, workspace, notify, admin, onSignedOut, escape, signal }) {
   const esc = escape || (v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])));
   let status = { totp: false, enabledAt: null, passkeys: [] };
-  try { status = await api('/api/auth/mfa/status'); } catch {}
+  try {
+    status = await swrLoad('account:mfa-status', () => api('/api/auth/mfa/status', { signal }), { maxAgeMs: 25000, signal });
+  } catch {}
   const hasTotp = Boolean(status.totp);
   const passkeys = Array.isArray(status.passkeys) ? status.passkeys : [];
 

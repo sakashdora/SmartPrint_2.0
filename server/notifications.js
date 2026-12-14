@@ -18,6 +18,10 @@ export function removeShopClient(shopId, res) {
   }
 }
 
+export function hasActiveShopStream(shopId) {
+  return Boolean(shopClients.get(shopId)?.size);
+}
+
 export async function createNotification(db, {
   shopId,
   userId = null,
@@ -67,7 +71,7 @@ export async function createNotification(db, {
   return payload;
 }
 
-export function notificationRoutes(app, { db, ownerShop, requireRole }) {
+export function notificationRoutes(app, { db, ownerShop, requireRole, onStationPing = null }) {
   const owner = requireRole('owner');
 
   // SSE stream endpoint
@@ -83,6 +87,7 @@ export function notificationRoutes(app, { db, ownerShop, requireRole }) {
     res.flushHeaders?.();
 
     addShopClient(shop.id, res);
+    onStationPing?.(shop.id);
 
     // Initial greeting and unread count
     const [unread] = await db.query(
@@ -95,15 +100,19 @@ export function notificationRoutes(app, { db, ownerShop, requireRole }) {
     const interval = setInterval(() => {
       try {
         res.write(': heartbeat\n\n');
+        onStationPing?.(shop.id);
       } catch {
         clearInterval(interval);
       }
     }, 20000);
+    interval.unref?.();
 
-    req.on('close', () => {
+    const cleanup = () => {
       clearInterval(interval);
       removeShopClient(shop.id, res);
-    });
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   });
 
   // REST list endpoint

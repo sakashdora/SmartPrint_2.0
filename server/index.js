@@ -5,8 +5,10 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import QRCode from 'qrcode';
 import { openDatabase } from './db.js';
+import { createReadCache } from './read-cache.js';
 import { token, digest, hashPassword, checkPassword, loadKey, encrypt, decrypt, mfaPolicy, clientIp } from './security.js';
-import { evaluateDevice, shopPrinterAvailability, describeAbilities } from './printer-health.js';
+import { evaluateDevice, shopPrinterAvailability, describeAbilities, stationReadiness } from './printer-health.js';
+import { sendPrintEmail } from './mailer.js';
 import { detectManufacturer } from './printer-capabilities.js';
 import { price, validateOptions } from './print-options.js';
 import { configuration } from './config.js';
@@ -22,6 +24,7 @@ import { getIdempotentResult, saveIdempotentResult } from './idempotency.js';
 import { requestLogger, logEvent } from './logger.js';
 import { applyMigrations } from './migrations.js';
 import { platformRoutes } from './platform.js';
+import { fieldWorkerRoutes, syncShopProgressFromEvent } from './field-workers.js';
 import { agentRoutes } from './agents.js';
 import { eduRoutes } from './edu.js';
 import { offlineRoutes, sweepReservations } from './offline.js';
@@ -47,6 +50,7 @@ export async function createApp({ database, seed = true } = {}) {
     } catch (error) { if (/REFUSE_REMOTE_DB_IN_DEV/.test(error.message)) throw error; }
   }
   const db = database ?? await openDatabase();
+  const readCache = createReadCache(db);
   try {
     await db.migrate();
     console.log(`[SmartPrint DB] Database schema verified and up to date (${db.kind}).`);
@@ -88,6 +92,7 @@ export async function createApp({ database, seed = true } = {}) {
       if (res.statusCode === 204 || res.statusCode === 206 || res.statusCode === 304) return;
       if (res.getHeader('content-encoding')) return;
       const ct = String(res.getHeader('content-type') || '');
+      if (/^text\/event-stream\b/i.test(ct)) return;
       if (!/^(text\/|application\/(json|javascript|ecmascript|wasm|xml)|image\/svg\+xml)/i.test(ct)) return;
       const cl = Number(res.getHeader('content-length'));
       if (Number.isFinite(cl) && cl > 0 && cl < 1024) return;
@@ -147,7 +152,7 @@ export async function createApp({ database, seed = true } = {}) {
       'X-Content-Type-Options': 'nosniff',
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; frame-src 'self' blob: https://api.razorpay.com; connect-src 'self' https://api.razorpay.com http://127.0.0.1:17631 http://localhost:17631; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com http://127.0.0.1:17631 http://localhost:17631; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     });
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
     if (config.production) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -190,7 +195,22 @@ export async function createApp({ database, seed = true } = {}) {
     const sessionId = req.headers.cookie ? req.headers.cookie.split(';').map(c => c.trim()).find(v => v.startsWith('sp_session='))?.slice(11) : null;
     if (sessionId) {
       req.sessionId = digest(sessionId);
-      const [user] = await db.query('SELECT u.*, s.mfa, s.last_seen FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.expires>$2', [req.sessionId, now()]);
+      const cachedAuth = await readCache.remember(`session:${req.sessionId}`, async () => {
+        const [row] = await db.query(
+          `SELECT u.*, s.mfa, s.last_seen, s.expires AS session_expires,
+                  sh.id AS _shop_id, sh.owner_id AS _shop_owner_id, sh.slug AS _shop_slug,
+                  sh.name AS _shop_name, sh.location AS _shop_location, sh.status AS _shop_status,
+                  sh.bw AS _shop_bw, sh.color AS _shop_color, sh.version AS _shop_version,
+                  sh.organization_id AS _shop_organization_id
+           FROM sessions s
+           JOIN users u ON u.id=s.user_id
+           LEFT JOIN shops sh ON sh.owner_id=u.id
+           WHERE s.id=$1 AND s.expires>$2`,
+          [req.sessionId, now()]
+        );
+        return row || null;
+      }, { tags: row => (row ? [`user:${row.id}`, ...(row._shop_id ? [`shop:${row._shop_id}`] : [])] : []), ttlMs: 4500 });
+      const user = cachedAuth && (!cachedAuth.session_expires || cachedAuth.session_expires > now()) ? { ...cachedAuth } : null;
       // Administrator accounts (platform admins and institution/department administrators) are signed out after a period
       // of inactivity. Shop owners, staff and students keep the plain 8-hour session, exactly as before. Activity is
       // written at most once a minute, and the role lookup only happens when a session has already been idle that long.
@@ -200,9 +220,11 @@ export async function createApp({ database, seed = true } = {}) {
         expired = user.role === 'admin' || (await db.query("SELECT 1 FROM memberships WHERE user_id=$1 AND role IN ('institution_admin','department_admin')", [user.id])).length > 0;
       }
       if (expired) {
+        readCache.invalidateSession(req.sessionId);
         await db.query('DELETE FROM sessions WHERE id=$1', [req.sessionId]);
       } else if (user) {
         if (!user.last_seen || Date.now() - Date.parse(user.last_seen) > 60000) {
+          if (cachedAuth) cachedAuth.last_seen = now();
           db.query('UPDATE sessions SET last_seen=$1 WHERE id=$2', [now(), req.sessionId]).catch(() => {});
         }
         delete user.password;
@@ -210,10 +232,36 @@ export async function createApp({ database, seed = true } = {}) {
           req.user = null;
         } else {
           const policy = mfaPolicy(user, user.mfa, config.production);
-          const [shop] = user.role === 'owner' ? await db.query('SELECT status FROM shops WHERE owner_id=$1', [user.id]) : [];
-          req.user = { id: user.id, email: user.email, role: user.role, status: user.status || 'active', shopStatus: shop?.status || null, mfa: Boolean(user.mfa), mfaRequired: policy.mfaRequired, ...(policy.graceEnds ? { mfaGraceEnds: policy.graceEnds } : {}) };
+          if (user.role === 'owner' && user._shop_id) {
+            req._shop = {
+              id: user._shop_id,
+              owner_id: user._shop_owner_id,
+              slug: user._shop_slug,
+              name: user._shop_name,
+              location: user._shop_location,
+              status: user._shop_status,
+              bw: (user._shop_bw ?? null) !== null ? Number(user._shop_bw) : user._shop_bw,
+              color: (user._shop_color ?? null) !== null ? Number(user._shop_color) : user._shop_color,
+              version: (user._shop_version ?? null) !== null ? Number(user._shop_version) : user._shop_version,
+              organization_id: user._shop_organization_id ?? null
+            };
+          }
+          req.user = { id: user.id, email: user.email, role: user.role, status: user.status || 'active', shopStatus: req._shop?.status || null, mfa: Boolean(user.mfa), mfaRequired: policy.mfaRequired, ...(policy.graceEnds ? { mfaGraceEnds: policy.graceEnds } : {}) };
         }
       }
+    }
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && readCache.enabled) {
+      res.on('finish', () => {
+        if (res.statusCode >= 500) return;
+        if (req.sessionId && (req.path.startsWith('/api/auth/') || req.path === '/api/me')) readCache.invalidateSession(req.sessionId);
+        if (req.user?.id) readCache.invalidateUser(req.user.id);
+        if (req._shop?.id) readCache.invalidateShop(req._shop.id);
+        const targetShopId = req.headers['x-shop-id'] || /^\/api\/admin\/shops\/([^/]+)/.exec(req.path)?.[1];
+        if (targetShopId) readCache.invalidateShop(String(targetShopId));
+        if (req.path.startsWith('/api/admin/') || req.path.startsWith('/api/owner/') || req.path.startsWith('/api/field-workers')) {
+          readCache.invalidateAdmin();
+        }
+      });
     }
     const callerIp = clientIp(req);
     if (['POST', 'PUT', 'DELETE'].includes(req.method) && !req.path.startsWith('/api/device/') && !req.path.startsWith('/api/agent/') && !req.path.startsWith('/api/v2/edu/') && !req.path.startsWith('/api/v2/payments/webhook/') && req.path !== '/api/payments/webhook' && !req.path.includes('/chunks/')) await limitRate(db, 'mutations', callerIp, 120);
@@ -223,11 +271,27 @@ export async function createApp({ database, seed = true } = {}) {
     if (req.path.startsWith('/api/auth/')) await limitRate(db, 'auth', callerIp, 40, 900);
     next();
   });
-  const requireRole = role => (req, res, next) => !req.user ? next(fail(401, 'Please sign in.')) : req.user.mfaRequired ? next(fail(403, 'Set up your authenticator before using this workspace.')) : req.user.role !== role ? next(fail(403, 'This action is not available for your account.')) : next();
+  const requireRole = (...roles) => (req, res, next) => !req.user ? next(fail(401, 'Please sign in.')) : req.user.mfaRequired ? next(fail(403, 'Set up your authenticator before using this workspace.')) : !roles.includes(req.user.role) ? next(fail(403, 'This action is not available for your account.')) : next();
   const audit = (tx, actor, action, target) => tx.query('INSERT INTO audit (id,actor,action,target,created) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), actor, action, target, now()]);
   const finance = shopFinance({ db, config, audit });
   const requireAutomaticPrinter = config.production || config.paymentMode === 'live' || config.route;
-  const ownerShop = async req => { if (req._shop) return req._shop; const [shop] = await db.query('SELECT * FROM shops WHERE owner_id=$1', [req.user.id]); if (!shop) throw fail(404, 'Shop not found.'); req._shop = shop; return shop; };
+  const ownerShop = async req => {
+    if (req._shop) return req._shop;
+    if (req.user?.role === 'field_worker') {
+      const shopId = String(req.headers['x-shop-id'] || req.query.shopId || '').trim();
+      if (!shopId) throw fail(400, 'Select a shop before managing it.');
+      const [assigned] = await db.query("SELECT 1 FROM field_worker_shops WHERE shop_id=$1 AND worker_id=$2 AND status='active'", [shopId, req.user.id]);
+      if (!assigned) throw fail(403, 'You are not assigned to maintain this shop.');
+      const [shop] = await db.query('SELECT * FROM shops WHERE id=$1', [shopId]);
+      if (!shop) throw fail(404, 'Shop not found.');
+      req._shop = shop;
+      return shop;
+    }
+    const [shop] = await db.query('SELECT * FROM shops WHERE owner_id=$1', [req.user.id]);
+    if (!shop) throw fail(404, 'Shop not found.');
+    req._shop = shop;
+    return shop;
+  };
   const ownerOrder = async req => { const shop = await ownerShop(req); const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]); if (!order) throw fail(404, 'Order not found.'); return order; };
   const bearer = req => req.headers.authorization?.replace(/^Bearer /, '') ?? '';
   const publicOrder = row => {
@@ -242,7 +306,7 @@ export async function createApp({ database, seed = true } = {}) {
   };
   const collect = async (tx, order, reference, review = false) => {
     const changed = await tx.query("UPDATE orders SET payment='paid', status=CASE WHEN $3=0 AND status='awaiting_payment' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$2) THEN 'queued' ELSE 'payment_review' END WHERE id=$1 AND payment='pending' RETURNING id, status", [order.id, now(), review ? 1 : 0]);
-    if (!changed.length) return;
+    if (!changed.length) return false;
     const targetStatus = changed[0].status;
     await tx.query('INSERT INTO transactions (id,order_id,shop_id,amount,method,reference,created) VALUES ($1,$2,$3,$4,$5,$6,$7)', [randomUUID(), order.id, order.shop_id, order.amount, order.method, reference, now()]);
     await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, targetStatus, 'system', 'payment.collected', reference, now()]);
@@ -251,6 +315,56 @@ export async function createApp({ database, seed = true } = {}) {
       await finance.captureReady(tx, order.id);
       await finance.syncLedger(tx, order.id);
     }
+    readCache.invalidateShop(order.shop_id);
+    readCache.invalidateAdmin();
+    return targetStatus === 'queued';
+  };
+  const dispatchPaidOrder = async order => {
+    if (!order?.id || !order?.shop_id) return;
+    readCache.invalidateShop(order.shop_id);
+    notifyShopJobReady(order.shop_id);
+    let parsed = {};
+    try { parsed = typeof order.options === 'string' ? JSON.parse(order.options) : (order.options || {}); } catch {}
+    const fileName = parsed.file_name || order.file_name || 'document.pdf';
+    const station = await stationReadiness(db, order.shop_id);
+    const activeConnectors = await db.query('SELECT id FROM devices WHERE shop_id=$1 AND active=1 AND heartbeat>$2 LIMIT 1', [order.shop_id, new Date(Date.now() - 180000).toISOString()]);
+    const useEmailToPrint = station.emailReady && (station.mode === 'email' || (station.mode === 'auto' && !activeConnectors.length && !station.browserOnline));
+
+    if (useEmailToPrint) {
+      try {
+        const [doc] = await db.query("SELECT d.* FROM documents d JOIN orders o ON o.document_id=d.id WHERE o.id=$1 AND o.status='queued' AND o.payment='paid' AND d.expires>$2", [order.id, now()]);
+        if (doc) {
+          const pdfBytes = await readShopDocumentBytes(doc, key);
+          const mailed = await sendPrintEmail(db, {
+            to: station.printerEmail,
+            subject: `SmartPrint Order #${order.id.slice(0, 8).toUpperCase()} - ${fileName}`,
+            text: `Paid SmartPrint order #${order.id.slice(0, 8).toUpperCase()} (${order.pages} pages, ${parsed.copies || 1} copy/copies).`,
+            filename: fileName,
+            bytes: pdfBytes
+          });
+          if (mailed.sent) {
+            await db.transaction(async tx => {
+              const changed = await tx.query("UPDATE orders SET status='awaiting_confirmation' WHERE id=$1 AND status='queued' AND payment='paid' RETURNING id", [order.id]);
+              if (changed.length) {
+                await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, 'queued', 'awaiting_confirmation', 'system', 'print.emailed', station.printerEmail, now()]);
+                await audit(tx, 'system', 'print.email_dispatched', order.id);
+              }
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[EmailToPrint] Dispatch warning:', err.message);
+      }
+    }
+
+    createNotification(db, {
+      shopId: order.shop_id,
+      orderId: order.id,
+      eventType: 'payment.confirmed',
+      title: 'Online Payment Confirmed',
+      body: `Order #${order.id.slice(0, 8).toUpperCase()} (₹${(order.amount / 100).toFixed(2)}) paid via Razorpay. ${useEmailToPrint ? 'Sent to Cloud Email Printer.' : 'Ready for automatic printing.'}`,
+      data: { orderId: order.id, method: 'online', amount: order.amount, fileName, autoPrint: !useEmailToPrint }
+    }).catch(() => {});
   };
   app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res) => {
     const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -265,7 +379,7 @@ export async function createApp({ database, seed = true } = {}) {
     const eventId = req.headers['x-razorpay-event-id'];
     if (!eventId) throw fail(400, 'Missing event id.');
     const payment = event.payload?.payment?.entity;
-    let notifyCapturedShopId = null;
+    let capturedOrder = null;
     await db.transaction(async tx => {
       const inserted = await tx.query('INSERT INTO payment_events (id,created) VALUES ($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id', [eventId, now()]);
       if (!inserted.length) return;
@@ -292,35 +406,52 @@ export async function createApp({ database, seed = true } = {}) {
         await audit(tx, 'gateway', 'payment.additional_capture_requires_review', order.id);
         return;
       }
-      await collect(tx, order, payment.id, payment.amount_refunded > 0);
+      const queued = await collect(tx, order, payment.id, payment.amount_refunded > 0);
       await audit(tx, 'gateway', 'payment.captured', order.id);
-      notifyCapturedShopId = order.shop_id;
+      if (queued) capturedOrder = order;
     });
-    if (notifyCapturedShopId) notifyShopJobReady(notifyCapturedShopId);
+    if (capturedOrder) await dispatchPaidOrder(capturedOrder);
     res.json({ received: true });
   });
   topupWebhook(app, { db });
   app.use(express.json({ limit: config.production ? '2mb' : '29mb' }));
   app.use((req, res, next) => { req.body ??= {}; next(); });
-  app.get('/api/health', (req, res) => res.json({
+  const buildHealth = () => ({
     mode: config.production ? 'production' : 'development',
     payments: config.payments,
     paymentMode: config.paymentMode || (config.payments ? 'test' : 'disabled'),
     settlementMode: config.route ? 'razorpay_route' : 'single_merchant',
+    razorpay: {
+      mode: config.paymentMode || (config.payments ? 'test' : 'disabled'),
+      settlement: config.route ? 'razorpay_route' : 'single_merchant',
+      webhookConfigured: Boolean(process.env.RAZORPAY_WEBHOOK_SECRET)
+    },
     automaticPrinting: true,
     office: Boolean(process.env.PROCESSOR_URL) || process.env.CONNECTOR_PROCESSING === 'true',
     demo: !process.env.DATABASE_URL && !config.production,
     commit: (process.env.RENDER_GIT_COMMIT || process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 7) || null,
     version: '1.0.2',
     timestamp: new Date().toISOString()
-  }));
+  });
+  app.get('/api/health', (req, res) => res.json(buildHealth()));
+  app.get('/api/boot', (req, res) => res.json({ health: buildHealth(), user: req.user ?? null }));
   let notifyShopJobReady = () => {};
   authRoutes(app, db, key, config);
   uploadRoutes(app, db, key);
-  const deviceApi = deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance: () => maintain() });
+  const deviceApi = deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance: () => maintain(), onProgress: evt => { if (evt?.shopId) readCache.invalidateShop(evt.shopId); return syncShopProgressFromEvent(db, evt); }, readCache });
   if (deviceApi?.notifyShopJobReady) notifyShopJobReady = deviceApi.notifyShopJobReady;
-  paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit, onOrderQueued: shopId => notifyShopJobReady(shopId) });
-  notificationRoutes(app, { db, ownerShop, requireRole });
+  paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit, onOrderQueued: shopId => { readCache.invalidateShop(shopId); notifyShopJobReady(shopId); } });
+  notificationRoutes(app, {
+    db, ownerShop, requireRole,
+    onStationPing: shopId => {
+      const ts = now();
+      readCache.invalidateShop(shopId);
+      db.query(
+        "INSERT INTO shop_print_stations (shop_id, mode, station_heartbeat, updated_at) VALUES ($1,'auto',$2,$2) ON CONFLICT(shop_id) DO UPDATE SET station_heartbeat=CASE WHEN shop_print_stations.mode IN ('auto','browser') THEN $2 ELSE shop_print_stations.station_heartbeat END, updated_at=$2",
+        [shopId, ts]
+      ).catch(() => {});
+    }
+  });
   app.post('/api/auth/register', async (req, res) => {
     const email = String(req.body.email ?? '').trim().toLowerCase(), password = String(req.body.password ?? ''), name = String(req.body.name ?? '').trim(), location = String(req.body.location ?? '').trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || password.length < 12 || password.length > 128 || name.length < 2 || name.length > 100 || !location || location.length > 200) throw fail(400, 'Use a valid email, 12–128 character password, shop name and location.');
@@ -341,17 +472,22 @@ export async function createApp({ database, seed = true } = {}) {
     if (!shop) throw fail(404, 'This shop is not accepting new orders.');
     // What the shop's printers can do, so the order page only offers options the shop can actually print.
     // Counts every connected (active) printer, so a printer that is briefly offline does not hide an option.
-    const [devices, allowOnline] = await Promise.all([
+    const [devices, allowOnline, station] = await Promise.all([
       db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shop.id]),
-      finance.allowCheckout(shop.id)
+      finance.allowCheckout(shop.id),
+      stationReadiness(db, shop.id)
     ]);
     // printersReady counts printers that are connected, not paused and not reporting a fault right now; customers only
     // see this count (never printer names, faults or paper/toner detail).
     const ready = devices.filter(d => evaluateDevice(d).claimable);
-    const printersReady = ready.length;
-    // colorAvailable / duplexAvailable: some connected printer CAN do it. colorReady / duplexReady: one that can is ready NOW.
+    const printersReady = ready.length + (station.ready ? 1 : 0);
+    // colorAvailable / duplexAvailable: some connected printer OR active print station CAN do it.
     const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && allowOnline;
-    res.json({ ...shop, onlinePayments, colorAvailable: devices.some(d => Number(d.color) === 1), duplexAvailable: devices.some(d => Number(d.duplex) === 1), colorReady: ready.some(d => Number(d.color) === 1), duplexReady: ready.some(d => Number(d.duplex) === 1), printerCount: devices.length, printersReady });
+    const colorAvailable = devices.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
+    const duplexAvailable = devices.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
+    const colorReady = ready.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
+    const duplexReady = ready.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
+    res.json({ ...shop, onlinePayments, colorAvailable, duplexAvailable, colorReady, duplexReady, printerCount: devices.length + (station.ready ? 1 : 0), printersReady, printMode: station.mode });
   });
   class ConcurrencyQueue {
     constructor(maxConcurrent = 8, timeoutMs = 30000) {
@@ -600,21 +736,34 @@ export async function createApp({ database, seed = true } = {}) {
     if (payment.status === 'authorized') return res.status(202).json({ verified: false, status: 'awaiting_capture' });
     if (payment.status !== 'captured') throw fail(409, 'Razorpay has not captured this payment.');
 
+    let queuedOrder = null;
     await db.transaction(async tx => {
       const inserted = await tx.query('INSERT INTO payment_events (id,created) VALUES ($1,$2) ON CONFLICT(id) DO NOTHING RETURNING id', [razorpay_payment_id, now()]);
       if (!inserted.length) return;
-      await collect(tx, order, razorpay_payment_id, payment.amount_refunded > 0);
+      const queued = await collect(tx, order, razorpay_payment_id, payment.amount_refunded > 0);
       await audit(tx, 'gateway.verify', 'payment.verified', order.id);
+      if (queued) queuedOrder = order;
     });
+    if (queuedOrder) await dispatchPaidOrder(queuedOrder);
 
     const [updated] = await db.query('SELECT status, payment FROM orders WHERE id=$1', [order.id]);
     res.json({ verified: updated.payment === 'paid', status: updated.status });
   });
-  app.use('/api/owner', requireRole('owner'));
-  app.get('/api/owner/shop', async (req, res) => res.json(await ownerShop(req)));
-  app.get('/api/owner/orders', async (req, res) => {
-    const shop = await ownerShop(req);
-    const rows = await db.query('SELECT o.*, CASE WHEN EXISTS (SELECT order_id FROM print_leases WHERE order_id=o.id) THEN 1 ELSE 0 END AS automatic, (SELECT name FROM devices d JOIN print_leases pl ON pl.device_id=d.id WHERE pl.order_id=o.id LIMIT 1) AS printer_name FROM orders o WHERE o.shop_id=$1 ORDER BY o.created DESC LIMIT 200', [shop.id]);
+  const shopMaintainer = requireRole('owner', 'field_worker');
+  const qrCache = new Map();
+  const getOwnerOrders = async shopId => {
+    const rows = await db.query(
+      `SELECT o.*,
+              CASE WHEN pl.order_id IS NOT NULL THEN 1 ELSE 0 END AS automatic,
+              d.name AS printer_name
+       FROM orders o
+       LEFT JOIN print_leases pl ON pl.order_id=o.id
+       LEFT JOIN devices d ON d.id=pl.device_id
+       WHERE o.shop_id=$1
+       ORDER BY o.created DESC
+       LIMIT 200`,
+      [shopId]
+    );
     const formatted = rows.map(publicOrder);
     const statusTier = status => {
       if (['printing', 'awaiting_confirmation'].includes(status)) return 1;
@@ -627,20 +776,123 @@ export async function createApp({ database, seed = true } = {}) {
       const tierA = statusTier(a.status);
       const tierB = statusTier(b.status);
       if (tierA !== tierB) return tierA - tierB;
-      if (tierA === 1) {
-        return a.created.localeCompare(b.created);
-      }
+      if (tierA === 1) return a.created.localeCompare(b.created);
       if (tierA === 2) {
         if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
         return a.created.localeCompare(b.created);
       }
-      if (tierA === 3) {
-        return b.created.localeCompare(a.created);
-      }
       return b.created.localeCompare(a.created);
     });
-    res.json(formatted);
+    return formatted;
+  };
+  const getOwnerSummary = async shopId => {
+    const [[collections], [refunds], [orders]] = await Promise.all([
+      db.query('SELECT COUNT(*) AS count,COALESCE(SUM(amount),0) AS amount FROM transactions WHERE shop_id=$1', [shopId]),
+      db.query('SELECT COALESCE(SUM(amount),0) AS amount FROM refunds WHERE shop_id=$1', [shopId]),
+      db.query("SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN status='awaiting_payment' THEN 1 ELSE 0 END),0) AS awaiting_payment,COALESCE(SUM(CASE WHEN status IN ('queued','printing','awaiting_confirmation','needs_review') THEN 1 ELSE 0 END),0) AS active,COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),0) AS completed FROM orders WHERE shop_id=$1", [shopId])
+    ]);
+    return { collected: Number(collections.amount), refunded: Number(refunds.amount), net: Number(collections.amount) - Number(refunds.amount), transactions: Number(collections.count), ...Object.fromEntries(Object.entries(orders).map(([k, v]) => [k, Number(v)])) };
+  };
+  app.get('/api/owner/shop', shopMaintainer, async (req, res) => res.json(await ownerShop(req)));
+  app.get('/api/owner/orders', shopMaintainer, async (req, res) => {
+    const shop = await ownerShop(req);
+    res.json(await readCache.remember(`shop:${shop.id}:orders`, () => getOwnerOrders(shop.id), { tags: [`shop:${shop.id}`] }));
   });
+  app.get('/api/owner/summary', shopMaintainer, async (req, res) => {
+    const shop = await ownerShop(req);
+    res.json(await readCache.remember(`shop:${shop.id}:summary`, () => getOwnerSummary(shop.id), { tags: [`shop:${shop.id}`] }));
+  });
+  app.get('/api/owner/workspace', shopMaintainer, async (req, res) => {
+    const shop = await ownerShop(req);
+    const data = await readCache.remember(`shop:${shop.id}:workspace`, async () => {
+      const [orders, summary, devices, printStation, availability, payoutDest] = await Promise.all([
+        getOwnerOrders(shop.id),
+        getOwnerSummary(shop.id),
+        deviceApi.listOwnerDevices(shop.id),
+        stationReadiness(db, shop.id),
+        shopPrinterAvailability(db, shop.id, {}),
+        config.route
+          ? db.query('SELECT enabled FROM shop_route_accounts WHERE shop_id=$1 AND mode=$2 LIMIT 1', [shop.id, config.paymentMode === 'live' ? 'live' : 'test'])
+          : db.query("SELECT 1 FROM shop_payout_destinations WHERE shop_id=$1 LIMIT 1", [shop.id])
+      ]);
+      let payoutConfigured = config.route ? Boolean(payoutDest[0]?.enabled) : Boolean(payoutDest.length);
+      if (!config.route && !payoutConfigured) {
+        const [fallback] = await db.query("SELECT 1 FROM shop_payments WHERE shop_id=$1 AND COALESCE(upi_id,'')<>'' LIMIT 1", [shop.id]);
+        payoutConfigured = Boolean(fallback);
+      }
+      return {
+        store: shop,
+        orders,
+        summary,
+        devices,
+        availability,
+        printStation,
+        payoutConfigured
+      };
+    }, { tags: [`shop:${shop.id}`], ttlMs: 3500 });
+    res.json(data);
+  });
+  app.put('/api/owner/prices', shopMaintainer, async (req, res) => {
+    const shop = await ownerShop(req), { bw, color } = req.body;
+    if (![bw, color].every(n => Number.isInteger(n) && n >= 1 && n <= 100000)) throw fail(400, 'Prices must be ₹0.01–₹1,000 per side.');
+    await db.transaction(async tx => { await tx.query('UPDATE shops SET bw=$1,color=$2,version=version+1 WHERE id=$3', [bw, color, shop.id]); await audit(tx, req.user.id, 'prices.updated', shop.id); });
+    qrCache.delete(shop.id);
+    await syncShopProgressFromEvent(db, { shopId: shop.id, actorId: req.user.id, event: 'pricing_qr', detail: `B&W ₹${(bw / 100).toFixed(2)}, Color ₹${(color / 100).toFixed(2)}` });
+    res.json({ ok: true });
+  });
+  app.get('/api/owner/qr', shopMaintainer, async (req, res) => {
+    const shop = await ownerShop(req);
+    const base = config.production ? config.origin : `${req.protocol}://${req.headers.host}`;
+    const url = new URL(`/?shop=${encodeURIComponent(shop.slug)}`, base).href;
+    const cacheKey = `${shop.id}:${url}`;
+    let cached = qrCache.get(cacheKey);
+    if (!cached) {
+      cached = { url, image: await QRCode.toDataURL(url, { width: 1200, margin: 4, errorCorrectionLevel: 'H' }) };
+      qrCache.set(cacheKey, cached);
+    }
+    res.json(cached);
+  });
+  app.post('/api/owner/orders/:id/complete', shopMaintainer, async (req, res) => {
+    const idempKey = req.headers['idempotency-key'];
+    if (idempKey) {
+      const cached = await getIdempotentResult(db, idempKey, req.user.id, 'order.complete');
+      if (cached) return res.status(cached.status).json(cached.body);
+    }
+    const order = await ownerOrder(req);
+    if (req.user.role === 'field_worker' && order.file_name !== 'SmartPrint_Diagnostic_Test.pdf') {
+      throw fail(403, 'Field workers can only confirm diagnostic test prints.');
+    }
+    if (req.body.confirmed !== true) throw fail(400, 'Confirm that the physical print is successful.');
+    const deletedKeys = [];
+    await db.transaction(async tx => {
+      const changed = await tx.query("UPDATE orders SET status='completed',deleted_at=$1 WHERE id=$2 AND status IN ('printing','awaiting_confirmation','needs_review') AND payment='paid' RETURNING id", [now(), order.id]);
+      if (!changed.length) {
+        if (idempKey && order.status === 'completed') return;
+        throw fail(409, 'Only a printing order can be completed.');
+      }
+      await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'completed', req.user.id, 'print.confirmed.file_deleted', 'physical_output_verified', now()]);
+      await deleteShopDocument(tx, order.document_id, { deferDeleteKeys: deletedKeys });
+      await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
+      await audit(tx, req.user.id, 'print.confirmed.file_deleted', order.id);
+      if (order.method === 'online') await finance.syncLedger(tx, order.id);
+    });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    if (order.file_name === 'SmartPrint_Diagnostic_Test.pdf') {
+      await syncShopProgressFromEvent(db, { shopId: order.shop_id, actorId: req.user.id, event: 'test_print_passed', orderId: order.id, deviceId: order.target_device_id, detail: 'Diagnostic test print confirmed' });
+    }
+    createNotification(db, {
+      shopId: order.shop_id,
+      orderId: order.id,
+      eventType: 'print.completed',
+      title: 'Print Confirmed & Completed',
+      body: `Order #${order.id.slice(0, 8).toUpperCase()} physical output verified. Live file securely deleted.`,
+      data: { orderId: order.id }
+    }).catch(() => {});
+    const result = { ok: true };
+    if (idempKey) await saveIdempotentResult(db, idempKey, req.user.id, 'order.complete', order.id, 200, result);
+    res.json(result);
+  });
+  app.use('/api/owner', requireRole('owner'));
   app.get('/api/owner/transactions', async (req, res) => {
     const shop = await ownerShop(req), limit = Number(req.query.limit || 100), offset = Number(req.query.offset || 0);
     const until = String(req.query.until || now());
@@ -648,15 +900,6 @@ export async function createApp({ database, seed = true } = {}) {
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(until) || !Number.isFinite(Date.parse(until))) throw fail(400, 'Invalid ledger snapshot.');
     res.set('X-Snapshot-At', until);
     res.json(await db.query('SELECT t.*,r.amount AS refund_amount,r.reference AS refund_reference FROM transactions t LEFT JOIN refunds r ON r.order_id=t.order_id WHERE t.shop_id=$1 AND t.created<=$4 ORDER BY t.created DESC,t.id DESC LIMIT $2 OFFSET $3', [shop.id, limit, offset, until]));
-  });
-  app.get('/api/owner/summary', async (req, res) => {
-    const shop = await ownerShop(req);
-    const [[collections], [refunds], [orders]] = await Promise.all([
-      db.query('SELECT COUNT(*) AS count,COALESCE(SUM(amount),0) AS amount FROM transactions WHERE shop_id=$1', [shop.id]),
-      db.query('SELECT COALESCE(SUM(amount),0) AS amount FROM refunds WHERE shop_id=$1', [shop.id]),
-      db.query("SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN status='awaiting_payment' THEN 1 ELSE 0 END),0) AS awaiting_payment,COALESCE(SUM(CASE WHEN status IN ('queued','printing','awaiting_confirmation','needs_review') THEN 1 ELSE 0 END),0) AS active,COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),0) AS completed FROM orders WHERE shop_id=$1", [shop.id])
-    ]);
-    res.json({ collected: Number(collections.amount), refunded: Number(refunds.amount), net: Number(collections.amount) - Number(refunds.amount), transactions: Number(collections.count), ...Object.fromEntries(Object.entries(orders).map(([k,v]) => [k, Number(v)])) });
   });
   app.post('/api/owner/orders/:id/cash', async (req, res) => {
     const idempKey = req.headers['idempotency-key'];
@@ -733,67 +976,15 @@ export async function createApp({ database, seed = true } = {}) {
     if (!doc) throw fail(404, 'File no longer available.');
     sendPdf(req, res, await readShopDocumentBytes(doc, key));
   });
-  app.post('/api/owner/orders/:id/complete', async (req, res) => {
-    const idempKey = req.headers['idempotency-key'];
-    if (idempKey) {
-      const cached = await getIdempotentResult(db, idempKey, req.user.id, 'order.complete');
-      if (cached) return res.status(cached.status).json(cached.body);
-    }
-    const order = await ownerOrder(req);
-    if (req.body.confirmed !== true) throw fail(400, 'Confirm that the physical print is successful.');
-    const deletedKeys = [];
-    await db.transaction(async tx => {
-      const changed = await tx.query("UPDATE orders SET status='completed',deleted_at=$1 WHERE id=$2 AND status IN ('printing','awaiting_confirmation','needs_review') AND payment='paid' RETURNING id", [now(), order.id]);
-      if (!changed.length) {
-        if (idempKey && order.status === 'completed') return;
-        throw fail(409, 'Only a printing order can be completed.');
-      }
-      await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'completed', req.user.id, 'print.confirmed.file_deleted', 'physical_output_verified', now()]);
-      await deleteShopDocument(tx, order.document_id, { deferDeleteKeys: deletedKeys });
-      await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
-      await audit(tx, req.user.id, 'print.confirmed.file_deleted', order.id);
-      if (order.method === 'online') await finance.syncLedger(tx, order.id);
-    });
-    deleteExternalObjectKeys(deletedKeys).catch(() => {});
-    createNotification(db, {
-      shopId: order.shop_id,
-      orderId: order.id,
-      eventType: 'print.completed',
-      title: 'Print Confirmed & Completed',
-      body: `Order #${order.id.slice(0, 8).toUpperCase()} physical output verified. Live file securely deleted.`,
-      data: { orderId: order.id }
-    }).catch(() => {});
-    const result = { ok: true };
-    if (idempKey) await saveIdempotentResult(db, idempKey, req.user.id, 'order.complete', order.id, 200, result);
-    res.json(result);
-  });
-  const qrCache = new Map();
-  app.put('/api/owner/prices', async (req, res) => {
-    const shop = await ownerShop(req), { bw, color } = req.body;
-    if (![bw, color].every(n => Number.isInteger(n) && n >= 1 && n <= 100000)) throw fail(400, 'Prices must be ₹0.01–₹1,000 per side.');
-    await db.transaction(async tx => { await tx.query('UPDATE shops SET bw=$1,color=$2,version=version+1 WHERE id=$3', [bw, color, shop.id]); await audit(tx, req.user.id, 'prices.updated', shop.id); });
-    qrCache.delete(shop.id);
-    res.json({ ok: true });
-  });
-  app.get('/api/owner/qr', async (req, res) => {
-    const shop = await ownerShop(req);
-    const base = config.production ? config.origin : `${req.protocol}://${req.headers.host}`;
-    const url = new URL(`/?shop=${encodeURIComponent(shop.slug)}`, base).href;
-    const cacheKey = `${shop.id}:${url}`;
-    let cached = qrCache.get(cacheKey);
-    if (!cached) {
-      cached = { url, image: await QRCode.toDataURL(url, { width: 1200, margin: 4, errorCorrectionLevel: 'H' }) };
-      qrCache.set(cacheKey, cached);
-    }
-    res.json(cached);
-  });
   app.use('/api/admin', requireRole('admin'));
   finance.routes(app, { ownerShop, collect });
   app.get('/api/admin/shops', async (req, res) => res.json(await db.query('SELECT s.*,u.email FROM shops s JOIN users u ON u.id=s.owner_id ORDER BY s.name')));
   app.get('/api/admin/audit', async (req, res) => res.json(await db.query('SELECT id,actor,action,target,created FROM audit ORDER BY created DESC LIMIT 100')));
   app.post('/api/admin/shops/:id/status', async (req, res) => {
     if (!['active', 'suspended'].includes(req.body.status)) throw fail(400, 'Choose active or suspended.');
-    await db.transaction(async tx => { const changed = await tx.query('UPDATE shops SET status=$1 WHERE id=$2 RETURNING id', [req.body.status, req.params.id]); if (!changed.length) throw fail(404, 'Shop not found.'); await tx.query('UPDATE organizations SET status=$1 WHERE legacy_shop_id=$2', [req.body.status, req.params.id]); await audit(tx, req.user.id, `shop.${req.body.status}`, req.params.id); }); res.json({ ok: true });
+    await db.transaction(async tx => { const changed = await tx.query('UPDATE shops SET status=$1 WHERE id=$2 RETURNING id', [req.body.status, req.params.id]); if (!changed.length) throw fail(404, 'Shop not found.'); await tx.query('UPDATE organizations SET status=$1 WHERE legacy_shop_id=$2', [req.body.status, req.params.id]); await audit(tx, req.user.id, `shop.${req.body.status}`, req.params.id); });
+    if (req.body.status === 'active') await syncShopProgressFromEvent(db, { shopId: req.params.id, actorId: req.user.id, event: 'shop_approved' });
+    res.json({ ok: true });
   });
   app.get('/api/admin/orders', async (req, res) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
@@ -844,6 +1035,7 @@ export async function createApp({ database, seed = true } = {}) {
     });
   });
   platformRoutes(app, { db, config });
+  fieldWorkerRoutes(app, { db, key, config, requireRole, audit, finance, collect });
   agentRoutes(app, { db, key });
   eduRoutes(app, { db, key, config });
   offlineRoutes(app, { db });

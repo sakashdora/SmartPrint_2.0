@@ -11,7 +11,8 @@ import { localProcess } from './process-client.js';
 import { logEvent } from './logger.js';
 import { classifyConnection, guessCapabilities, detectManufacturer } from './printer-capabilities.js';
 import { createNotification } from './notifications.js';
-import { printerSupports, evaluateDevice, classifyPrinterHealth, describeAbilities } from './printer-health.js';
+import { sendPrintEmail } from './mailer.js';
+import { printerSupports, evaluateDevice, classifyPrinterHealth, describeAbilities, stationReadiness } from './printer-health.js';
 import { buildConnectorZip, connectorBundlePayload, CONNECTOR_VERSION, CONNECTOR_BUNDLE_HASH } from './connector-bundle.js';
 
 const runExec = promisify(execFile);
@@ -154,53 +155,63 @@ export async function alertUnroutableJobs(db, shopId, skipped) {
   }
 }
 
-export async function scanWindowsPrinters() {
+let winPrintersCache = { at: 0, promise: null, value: null };
+export async function scanWindowsPrinters({ fresh = false } = {}) {
   if (process.platform !== 'win32') return [];
-  try {
-    // Registry reads are independent, so run them concurrently; sequential reg.exe calls exceeded
-    // the printers page's 1.2 s local-scan timeout once a PC had several printers installed.
-    const readValue = async (path, value, timeout) => {
-      try {
-        const { stdout } = await runExec('reg.exe', ['query', path, '/v', value], { timeout, windowsHide: true });
-        return stdout.match(new RegExp(`${value}\\s+REG_SZ\\s+(.*)`, 'i'))?.[1].trim() || '';
-      } catch { return ''; }
-    };
-    const [defDevice, { stdout }] = await Promise.all([
-      readValue('HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', 'Device', 3000),
-      runExec('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'], { timeout: 3000, windowsHide: true })
-    ]);
-    const defPrinter = defDevice.split(',')[0].trim();
-    if (!stdout || !stdout.trim()) return [];
-
-    const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('HKEY_'));
-    const entries = [];
-    for (const line of lines) {
-      const parts = line.split(/\s{2,}REG_SZ\s{2,}/);
-      if (!parts || !parts[0]) continue;
-      const name = parts[0].trim();
-      if (!name || /OneNote|Fax|Microsoft XPS/i.test(name)) continue;
-      entries.push({ name, parts });
-    }
-
-    const rawList = await Promise.all(entries.map(async ({ name, parts }) => {
-      const key = `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`;
-      let [port, driver] = await Promise.all([readValue(key, 'Port', 1500), readValue(key, 'Printer Driver', 1500)]);
-      if (!port && parts[1]) {
-        port = (parts[1].split(',')[1] || '').trim();
-      }
-      return {
-        Name: name,
-        PortName: port,
-        DriverName: driver || name,
-        PrinterStatus: 'Ready',
-        IsDefault: Boolean(defPrinter && (name.toLowerCase() === defPrinter.toLowerCase()))
+  if (!fresh && winPrintersCache.value && Date.now() - winPrintersCache.at < 20000) return winPrintersCache.value;
+  if (!fresh && winPrintersCache.promise) return winPrintersCache.promise;
+  const run = (async () => {
+    try {
+      // Registry reads are independent, so run them concurrently; sequential reg.exe calls exceeded
+      // the printers page's 1.2 s local-scan timeout once a PC had several printers installed.
+      const readValue = async (path, value, timeout) => {
+        try {
+          const { stdout } = await runExec('reg.exe', ['query', path, '/v', value], { timeout, windowsHide: true });
+          return stdout.match(new RegExp(`${value}\\s+REG_SZ\\s+(.*)`, 'i'))?.[1].trim() || '';
+        } catch { return ''; }
       };
-    }));
+      const [defDevice, { stdout }] = await Promise.all([
+        readValue('HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', 'Device', 3000),
+        runExec('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'], { timeout: 3000, windowsHide: true })
+      ]);
+      const defPrinter = defDevice.split(',')[0].trim();
+      if (!stdout || !stdout.trim()) return [];
 
-    return formatPrinterList(rawList);
-  } catch (err) {
-    return [];
-  }
+      const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('HKEY_'));
+      const entries = [];
+      for (const line of lines) {
+        const parts = line.split(/\s{2,}REG_SZ\s{2,}/);
+        if (!parts || !parts[0]) continue;
+        const name = parts[0].trim();
+        if (!name || /OneNote|Fax|Microsoft XPS/i.test(name)) continue;
+        entries.push({ name, parts });
+      }
+
+      const rawList = await Promise.all(entries.map(async ({ name, parts }) => {
+        const key = `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`;
+        let [port, driver] = await Promise.all([readValue(key, 'Port', 1500), readValue(key, 'Printer Driver', 1500)]);
+        if (!port && parts[1]) {
+          port = (parts[1].split(',')[1] || '').trim();
+        }
+        return {
+          Name: name,
+          PortName: port,
+          DriverName: driver || name,
+          PrinterStatus: 'Ready',
+          IsDefault: Boolean(defPrinter && (name.toLowerCase() === defPrinter.toLowerCase()))
+        };
+      }));
+
+      const list = formatPrinterList(rawList);
+      winPrintersCache = { at: Date.now(), promise: null, value: list };
+      return list;
+    } catch (err) {
+      winPrintersCache = { ...winPrintersCache, promise: null };
+      return [];
+    }
+  })();
+  winPrintersCache = { ...winPrintersCache, promise: run };
+  return run;
 }
 
 // Keys issued by Connect for an existing printer, waiting for their connector's first check-in.
@@ -258,8 +269,8 @@ export function isLocalRequest(req) {
   return ['localhost', '127.0.0.1', '::1'].includes(host);
 }
 
-export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance, notifyShopJobReady: externalNotify = null }) {
-  const owner = requireRole('owner');
+export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance, notifyShopJobReady: externalNotify = null, onProgress = null, readCache = null }) {
+  const owner = requireRole('owner', 'field_worker');
   const jobEvents = new EventEmitter();
   jobEvents.setMaxListeners(0);
   const notifyJob = shopId => {
@@ -270,20 +281,20 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   const connectorWriteThrottle = new Map();
   let lastMaintenancePing = 0;
 
-  app.get('/api/owner/printers/scan', owner, async (req, res) => {
-    const shop = await ownerShop(req);
-    let localList = [];
-    if (process.platform === 'win32' && isLocalRequest(req)) {
-      localList = await scanWindowsPrinters();
-    }
-    const connectorList = getScannedPrinters(shop.id);
+  const getScannedMergedPrinters = async (shopId, req, { fresh = false } = {}) => {
+    const localList = process.platform === 'win32' && isLocalRequest(req) ? await scanWindowsPrinters({ fresh }) : [];
+    const connectorList = getScannedPrinters(shopId);
     const merged = new Map();
     for (const p of [...localList, ...connectorList]) {
-      if (p && p.name && !merged.has(p.name)) {
-        merged.set(p.name, p);
-      }
+      if (p && p.name && !merged.has(p.name)) merged.set(p.name, p);
     }
-    res.json(Array.from(merged.values()));
+    return Array.from(merged.values());
+  };
+
+  app.get('/api/owner/printers/scan', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const fresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    res.json(await getScannedMergedPrinters(shop.id, req, { fresh }));
   });
 
   app.post('/api/owner/printers/scanned-report', owner, async (req, res) => {
@@ -316,6 +327,120 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     res.json({ ok: true });
   });
 
+  const getOwnerStationData = async shopId => {
+    const info = await stationReadiness(db, shopId);
+    return {
+      shopId,
+      mode: info.mode,
+      browserOnline: info.browserOnline,
+      emailReady: info.emailReady,
+      ready: info.ready,
+      stationColor: info.stationColor,
+      stationDuplex: info.stationDuplex,
+      printerEmail: info.printerEmail,
+      stationHeartbeat: info.station?.station_heartbeat || null,
+      emailProviderConfigured: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM)
+    };
+  };
+
+  app.get('/api/owner/print-station', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    res.json(await getOwnerStationData(shop.id));
+  });
+
+  app.put('/api/owner/print-station', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const mode = req.body.mode ? String(req.body.mode).trim() : 'auto';
+    if (!['auto', 'browser', 'email', 'connector'].includes(mode)) {
+      throw fail(400, 'Choose auto, browser, email, or connector print mode.');
+    }
+    const stationColor = req.body.stationColor === true ? 1 : 0;
+    const stationDuplex = req.body.stationDuplex === true ? 1 : 0;
+    const rawEmail = req.body.printerEmail ? String(req.body.printerEmail).trim().toLowerCase() : null;
+    if (rawEmail && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) || rawEmail.length > 254)) {
+      throw fail(400, 'Enter a valid printer email address (e.g. myprinter@hpeprint.com).');
+    }
+    const ts = now();
+    const beat = req.body.active === false ? null : ts;
+    await db.query(
+      `INSERT INTO shop_print_stations (shop_id, mode, station_heartbeat, station_color, station_duplex, printer_email, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT(shop_id) DO UPDATE SET mode=excluded.mode,
+         station_heartbeat=COALESCE(excluded.station_heartbeat, shop_print_stations.station_heartbeat),
+         station_color=excluded.station_color,
+         station_duplex=excluded.station_duplex,
+         printer_email=excluded.printer_email,
+         updated_at=excluded.updated_at`,
+      [shop.id, mode, beat, stationColor, stationDuplex, rawEmail, ts]
+    );
+    await audit(db, req.user.id, 'print_station.updated', `${shop.id}:${mode}`);
+    const info = await stationReadiness(db, shop.id);
+    res.json({
+      ok: true,
+      mode: info.mode,
+      browserOnline: info.browserOnline,
+      emailReady: info.emailReady,
+      ready: info.ready,
+      stationColor: info.stationColor,
+      stationDuplex: info.stationDuplex,
+      printerEmail: info.printerEmail
+    });
+  });
+
+  app.post('/api/owner/print-station/heartbeat', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const ts = now();
+    const active = req.body.active !== false;
+    await db.query(
+      `INSERT INTO shop_print_stations (shop_id, mode, station_heartbeat, updated_at)
+       VALUES ($1,'auto',$2,$3)
+       ON CONFLICT(shop_id) DO UPDATE SET station_heartbeat=$2, updated_at=$3`,
+      [shop.id, active ? ts : null, ts]
+    );
+    res.json({ ok: true, active, heartbeat: active ? ts : null });
+  });
+
+  app.post('/api/owner/print-station/test-email', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const info = await stationReadiness(db, shop.id);
+    const targetEmail = (req.body.printerEmail ? String(req.body.printerEmail).trim().toLowerCase() : info.printerEmail) || '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+      throw fail(400, 'Save a valid printer email address first.');
+    }
+    const pdfBytes = await generateTestPage(shop.name, 'Cloud Email-to-Print', {
+      summary: `Email target: ${targetEmail}`,
+      mode: info.stationColor ? 'colour' : 'black & white'
+    });
+    const sent = await sendPrintEmail(db, {
+      to: targetEmail,
+      subject: `SmartPrint Test Page - ${shop.name}`,
+      text: `Diagnostic test page for ${shop.name}.`,
+      filename: 'SmartPrint_Email_Test.pdf',
+      bytes: pdfBytes
+    });
+    await audit(db, req.user.id, 'print_station.email_tested', shop.id);
+    res.json({ ok: true, ...sent });
+  });
+
+  app.post('/api/owner/orders/:id/browser-claim', requireRole('owner'), async (req, res) => {
+    const shop = await ownerShop(req);
+    const claimed = await db.transaction(async tx => {
+      const [row] = await tx.query(
+        "UPDATE orders SET status='printing' WHERE id=$1 AND shop_id=$2 AND payment='paid' AND status='queued' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$3) RETURNING id",
+        [req.params.id, shop.id, now()]
+      );
+      if (!row) return null;
+      await tx.query(
+        'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+        [randomUUID(), row.id, 'queued', 'printing', req.user.id, 'print.started', 'browser_auto_print', now()]
+      );
+      await audit(tx, req.user.id, 'print.browser_claimed', row.id);
+      return row;
+    });
+    if (!claimed) throw fail(409, 'Order was already claimed by another tab or printer.');
+    res.json({ ok: true, claimed: true, orderId: claimed.id });
+  });
+
   app.post('/api/owner/devices/:id/heartbeat', owner, async (req, res) => {
     res.json({ ok: true });
   });
@@ -323,29 +448,23 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   // Links a printer of the shop PC. The Printers page, opened on that PC, gets a fresh device key here
   // and hands it straight to the connector through its local link, so the owner never copies a key.
   // A fresh key is issued every time: whichever connector received it is the one printing.
-  app.get('/api/owner/connectors', owner, async (req, res) => {
-    const shop = await ownerShop(req);
-    const rows = await db.query(
-      'SELECT id, shop_id, machine_id, machine_name, version, status, drivers_json, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, last_heartbeat DESC NULLS LAST, created DESC',
-      [shop.id]
-    ).catch(() => db.query('SELECT id, shop_id, machine_id, machine_name, version, status, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, created DESC', [shop.id]));
-    const checkId = req.query.connectorId ? String(req.query.connectorId).trim().slice(0, 100) : '';
-    let conflict = null;
-    if (checkId) {
-      const [other] = await db.query(
-        "SELECT c.id, c.shop_id, c.status, s.name AS shop_name FROM connectors c LEFT JOIN shops s ON s.id=c.shop_id WHERE c.id=$1 AND c.shop_id<>$2 AND c.status='active'",
-        [checkId, shop.id]
-      );
-      if (other) {
-        conflict = { connectorId: other.id, ownerShopName: other.shop_name || 'Another shop' };
-      }
-    }
+  const getOwnerConnectorsData = async (shop, checkId = '') => {
+    const [rows, other] = await Promise.all([
+      db.query(
+        'SELECT id, shop_id, machine_id, machine_name, version, status, drivers_json, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, last_heartbeat DESC NULLS LAST, created DESC',
+        [shop.id]
+      ).catch(() => db.query('SELECT id, shop_id, machine_id, machine_name, version, status, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, created DESC', [shop.id])),
+      checkId
+        ? db.query("SELECT c.id, c.shop_id, c.status, s.name AS shop_name FROM connectors c LEFT JOIN shops s ON s.id=c.shop_id WHERE c.id=$1 AND c.shop_id<>$2 AND c.status='active'", [checkId, shop.id]).then(r => r[0] || null)
+        : Promise.resolve(null)
+    ]);
+    const conflict = other ? { connectorId: other.id, ownerShopName: other.shop_name || 'Another shop' } : null;
     const nowMs = Date.now();
     const configuredInstallerUrl = String(process.env.CONNECTOR_INSTALLER_URL || '').trim();
     const installerUrl = /^(none|disabled|off)$/i.test(configuredInstallerUrl)
       ? null
       : (configuredInstallerUrl || 'https://github.com/sakashdora/SmartPrint_2.0/releases/latest/download/SmartPrint-Setup.exe');
-    res.json({
+    return {
       shop: { id: shop.id, name: shop.name, slug: shop.slug },
       latestConnectorVersion: CONNECTOR_VERSION,
       connectorBundleHash: CONNECTOR_BUNDLE_HASH,
@@ -359,7 +478,13 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         return { ...rest, drivers, online };
       }),
       ...(checkId ? { conflict } : {})
-    });
+    };
+  };
+
+  app.get('/api/owner/connectors', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const checkId = req.query.connectorId ? String(req.query.connectorId).trim().slice(0, 100) : '';
+    res.json(await getOwnerConnectorsData(shop, checkId));
   });
 
   app.get('/api/owner/connector/download', owner, async (req, res) => {
@@ -487,6 +612,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (releasedShopId) {
       clearScannedPrinters(releasedShopId, connectorId);
     }
+    onProgress?.({ shopId: shop.id, actorId: req.user.id, event: 'connector_paired', detail: connectorId });
     res.json({ ok: true, connectorId, shopId: shop.id, shopName: shop.name, transferred: Boolean(releasedShopId) });
   });
 
@@ -587,6 +713,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     }
     await db.query('UPDATE devices SET paused=0, paused_note=NULL WHERE id=$1', [device.id]);
     await audit(db, req.user.id, 'device.autoconnected', device.id);
+    onProgress?.({ shopId: shop.id, actorId: req.user.id, event: 'printer_connected', deviceId: device.id, detail: device.name });
     res.json({
       ok: true,
       id: device.id,
@@ -597,10 +724,9 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     });
   });
 
-  app.get('/api/owner/devices', owner, async (req, res) => {
-    const shop = await ownerShop(req);
-    const rows = await db.query('SELECT id,name,active,heartbeat,color,duplex,paused,paused_note,cap_source,health,health_detail,health_checked,health_source,det_color,det_duplex,det_at,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version,queue_jobs FROM devices WHERE shop_id=$1 ORDER BY active DESC, is_default DESC, name ASC', [shop.id]);
-    res.json(rows.map(row => {
+  const listOwnerDevices = async shopId => {
+    const rows = await db.query('SELECT id,name,active,heartbeat,color,duplex,paused,paused_note,cap_source,health,health_detail,health_checked,health_source,det_color,det_duplex,det_at,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version,queue_jobs FROM devices WHERE shop_id=$1 ORDER BY active DESC, is_default DESC, name ASC', [shopId]);
+    return rows.map(row => {
       const { paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s, det_color: _dc, det_duplex: _dd, det_at: _da, paper_sizes, ...d } = row;
       const health = evaluateDevice(row);
       let parsedPapers = [];
@@ -615,7 +741,32 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         // Never "Ready" just because the connector is alive: the note says what is actually known.
         status_note: health.connector_online || !d.active ? health.label + (health.detail ? ` (${health.detail})` : '') : 'Offline · connector not running'
       };
-    }));
+    });
+  };
+
+  app.get('/api/owner/devices', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    res.json(await listOwnerDevices(shop.id));
+  });
+
+  app.get('/api/owner/printers/bundle', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const checkId = req.query.connectorId ? String(req.query.connectorId).trim().slice(0, 100) : '';
+    const fresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const loadBundle = async () => {
+      const [devices, reported, connectorsData, station] = await Promise.all([
+        listOwnerDevices(shop.id),
+        getScannedMergedPrinters(shop.id, req, { fresh }),
+        getOwnerConnectorsData(shop, checkId),
+        getOwnerStationData(shop.id)
+      ]);
+      return { devices, reported, connectorsData, station };
+    };
+    if (readCache && !fresh && !checkId) {
+      res.json(await readCache.remember(`shop:${shop.id}:printers_bundle`, loadBundle, { tags: [`shop:${shop.id}`], ttlMs: 4500 }));
+      return;
+    }
+    res.json(await loadBundle());
   });
 
   app.post('/api/owner/devices', owner, async (req, res) => {
@@ -626,6 +777,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       id, shop.id, name, digest(secret), req.body.color === true ? 1 : 0, req.body.duplex === true ? 1 : 0, 'driver'
     ]);
     await audit(db, req.user.id, 'device.paired', id);
+    onProgress?.({ shopId: shop.id, actorId: req.user.id, event: 'printer_connected', deviceId: id, detail: name });
     res.status(201).json({ id, token: secret });
   });
 
@@ -724,6 +876,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await audit(tx, req.user.id, 'device.test_printed', device.id);
     });
     notifyJob(shop.id);
+    onProgress?.({ shopId: shop.id, actorId: req.user.id, event: 'test_print_queued', deviceId: device.id, orderId, detail: device.name });
     res.json({ ok: true, orderId, deviceId: device.id, deviceName: device.name, state: 'queued', message: `Test page queued specifically for ${device.name}. Waiting for Windows spooler acceptance...` });
   });
 
@@ -970,6 +1123,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await audit(tx, shop.id, 'connector.cloud_registered', connectorId);
     });
     if (releasedShopId) clearScannedPrinters(releasedShopId, connectorId);
+    onProgress?.({ shopId: shop.id, actorId: connectorId, event: 'connector_paired', detail: connectorId });
     res.json({ ok: true, connectorToken: connectorSecret, connectorId, shopId: shop.id, shopName: shop.name });
   });
 
@@ -1268,7 +1422,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         const [existing] = await tx.query("SELECT order_id FROM print_leases WHERE device_id=$1 AND state IN ('claimed','submitted') AND expires>$2", [req.device.id, now()]);
         if (existing) return null;
         claimable = true;
-        const candidates = await tx.query("SELECT o.* FROM orders o JOIN shops s ON s.id=o.shop_id WHERE o.shop_id=$1 AND o.status='queued' AND o.payment='paid' AND s.status='active' ORDER BY o.created ASC LIMIT 200", [req.device.shop_id]);
+        const candidates = await tx.query("SELECT o.* FROM orders o JOIN shops s ON s.id=o.shop_id WHERE o.shop_id=$1 AND o.status='queued' AND o.payment='paid' AND (s.status='active' OR (s.status='pending' AND o.amount=0 AND o.file_name='SmartPrint_Diagnostic_Test.pdf')) ORDER BY o.created ASC LIMIT 200", [req.device.shop_id]);
         const parsed = candidates.map(o => {
           try { return { order: o, options: typeof o.options === 'string' ? JSON.parse(o.options) : (o.options || {}) }; }
           catch { return { order: o, options: null }; }
@@ -1341,6 +1495,9 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, targetStatus, req.device.id, `device.${event}`, errorMsg || event, now()]);
       await audit(tx, req.device.id, `device.${event}`, order.id);
     });
+    if (order.file_name === 'SmartPrint_Diagnostic_Test.pdf' && event === 'failed') {
+      onProgress?.({ shopId: order.shop_id, actorId: req.device.id, event: 'test_print_failed', orderId: order.id, deviceId: req.device.id, detail: String(req.body.error || 'failed') });
+    }
     res.json({ ok: true });
   });
   app.post('/api/owner/orders/:id/resolve-failed', owner, async (req, res) => {
@@ -1387,7 +1544,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     deleteExternalObjectKeys(deletedKeys).catch(() => {});
     res.json(result);
   });
-  return { notifyShopJobReady: notifyJob };
+  return { notifyShopJobReady: notifyJob, listOwnerDevices };
 }
 const CANCEL_SENT_TO_PRINTER = 'This job was already sent to the printer, so it cannot be cancelled. Check the printer: confirm the output, or choose “Print failed / stop” and then cancel.';
 // Returns why an order cannot be cancelled safely, or null when it can.

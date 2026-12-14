@@ -1,5 +1,6 @@
 import { payoutPanel } from './shop-payouts.js';
 import { balanceCards, financeSupplement } from './shop-finance-views.js';
+import { swrLoad, invalidatePrefix } from './cache.js';
 
 const stopped = new Set(['failed', 'cancelled', 'expired', 'payment_review']);
 const refundLabels = {
@@ -7,23 +8,101 @@ const refundLabels = {
   pending: 'Processing at Razorpay', processed: 'Refund confirmed', failed: 'Refund failed', review: 'Needs reconciliation'
 };
 
-export async function financePage({ api, workspace, money, time, escape, notify, busy, admin,
-  section = 'payouts', query = '', attention = false, page = 1, payoutPage = 1, payoutShop = '', pending = false, reportMode }) {
+let sectionSeq = 0;
+let sectionAbort = null;
+const lastKnownMode = new Map();
+
+function sectionQueryKey(admin, { section, query, attention, page, payoutPage, payoutShop, pending, reportMode }) {
+  return `finance:${admin ? 'admin' : 'owner'}:${section}:${query}:${attention}:${page}:${payoutPage}:${payoutShop}:${pending}:${reportMode ?? 'auto'}`;
+}
+
+async function fetchFinancePayload({ api, base, admin, section, query, attention, page, payoutPage, payoutShop, pending, reportMode, signal }) {
+  const mainPath = `${base}?${new URLSearchParams({ section, q: query, attention: String(attention), page: String(page) })}`;
+  const mainPromise = api(mainPath, { signal });
+  const hintMode = reportMode ?? lastKnownMode.get(base) ?? 'test';
+  const preloaded = new Map();
+
+  if (section === 'payouts') {
+    const pPath = `/api/${admin ? 'admin' : 'owner'}/payout-requests?${new URLSearchParams({ page: payoutPage, shop: payoutShop, pending })}`;
+    preloaded.set(pPath, api(pPath, { signal }));
+  } else if (section === 'bank') {
+    preloaded.set(`${base}/bank`, api(`${base}/bank`, { signal }));
+  } else if (section === 'fees') {
+    preloaded.set(`${base}/fee-rules`, api(`${base}/fee-rules`, { signal }));
+  } else if (section === 'ledger') {
+    const lPath = `${base}/ledger?page=${page}&mode=${hintMode}`;
+    preloaded.set(lPath, api(lPath, { signal }));
+  } else if (section === 'reconcile') {
+    const rPath = `${base}/reconciliation?mode=${hintMode}`;
+    preloaded.set(rPath, api(rPath, { signal }));
+  }
+
+  // Wait for both main data and preloaded sub-endpoint in parallel.
+  const data = await mainPromise;
+  if (data?.mode) lastKnownMode.set(base, data.mode === 'test' ? 'test' : 'live');
+  const resolved = new Map();
+  await Promise.all(Array.from(preloaded.entries()).map(async ([k, p]) => {
+    resolved.set(k, await p);
+  }));
+  return { data, resolved };
+}
+
+export function prefetchFinance(api, { admin = false, section = 'payouts' } = {}) {
+  const base = `/api/${admin ? 'admin' : 'owner'}/online-payments`;
+  const opts = { section, query: '', attention: false, page: 1, payoutPage: 1, payoutShop: '', pending: false, reportMode: undefined };
+  const key = sectionQueryKey(admin, opts);
+  swrLoad(key, () => fetchFinancePayload({ api, base, admin, ...opts }), { maxAgeMs: 25000 }).catch(() => {});
+}
+
+export async function financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin, nav,
+  section = 'payouts', query = '', attention = false, page = 1, payoutPage = 1, payoutShop = '', pending = false, reportMode, forceRefresh = false }) {
   const view = admin ? 'admin-finance' : 'shop-finance';
   const base = `/api/${admin ? 'admin' : 'owner'}/online-payments`;
-  const data = await api(`${base}?${new URLSearchParams({ section, q: query, attention: String(attention), page: String(page) })}`);
-  if (location.hash !== `#${view}`) return;
+  sectionAbort?.abort();
+  sectionAbort = new AbortController();
+  const localSeq = ++sectionSeq;
+  const signal = (typeof AbortSignal?.any === 'function' && nav?.signal)
+    ? AbortSignal.any([sectionAbort.signal, nav.signal])
+    : (nav?.signal || sectionAbort.signal);
+  const isStale = () => localSeq !== sectionSeq || Boolean(nav?.isStale?.()) || location.hash !== `#${view}`;
 
-  const mode = data.mode === 'live' ? 'Live Mode' : data.mode === 'test' ? 'Test Mode' : 'Checkout disabled';
-  const reload = (next = {}) => financePage({ api, workspace, money, time, escape, notify, busy, admin,
-    section, query, attention, page, payoutPage, payoutShop, pending, reportMode, ...next });
-  const sections = [['payouts', admin ? 'Payout requests' : 'Payouts'], ['transactions', 'Transactions'], ['ledger', 'Journal'],
-    ...(admin ? [['shops', 'Listed shops'], ['fees', 'Fees'], ['reconcile', 'Reconciliation']] : [['bank', 'Bank settings']])];
-  const payouts = section === 'payouts' ? await payoutPanel({ api, admin, data, money, time, escape, reload, busy, notify, payoutPage, payoutShop, pending }) : null;
-  const selectedMode = reportMode ?? (data.mode === 'test' ? 'test' : 'live');
-  const supplement = await financeSupplement({ api, base, section, page, data, money, time, escape, reload, notify, busy, admin, selectedMode });
-  if (location.hash !== `#${view}`) return;
+  if (document.querySelector(`.finance-workspace`)) {
+    document.querySelectorAll('[data-finance-section]').forEach(t => {
+      if (t.dataset.financeSection === section) t.setAttribute('aria-current', 'page');
+      else t.removeAttribute('aria-current');
+    });
+    setNavProgress?.(true);
+  } else {
+    workspacePending?.(view, admin);
+  }
+
+  const cacheKey = sectionQueryKey(admin, { section, query, attention, page, payoutPage, payoutShop, pending, reportMode });
+  const wrappedApi = resolvedMap => (path, opts = {}) => {
+    if ((!opts.method || opts.method === 'GET') && resolvedMap?.has(path)) {
+      return Promise.resolve(resolvedMap.get(path));
+    }
+    return api(path, { ...opts, signal: opts.signal ?? signal });
+  };
+  const navigateTo = (next = {}) => financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin, nav,
+    section, query, attention, page, payoutPage, payoutShop, pending, reportMode, forceRefresh: false, ...next });
+  const refreshAfterMutation = (next = {}) => {
+    invalidatePrefix(`finance:${admin ? 'admin' : 'owner'}:`);
+    return financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin, nav,
+      section, query, attention, page, payoutPage, payoutShop, pending, reportMode, forceRefresh: true, ...next });
+  };
   const button = (action, label) => `<button type="button" class="secondary small" data-finance-action="${action}">${label}</button>`;
+
+  async function renderBundle(payload) {
+    if (isStale() || !payload?.data) return;
+    const { data, resolved } = payload;
+    const mode = data.mode === 'live' ? 'Live Mode' : data.mode === 'test' ? 'Test Mode' : 'Checkout disabled';
+    const selectedMode = reportMode ?? (data.mode === 'test' ? 'test' : 'live');
+    const panelApi = wrappedApi(resolved);
+    const [payouts, supplement] = await Promise.all([
+      section === 'payouts' ? payoutPanel({ api: panelApi, admin, data, money, time, escape, reload: refreshAfterMutation, busy, notify, payoutPage, payoutShop, pending }) : Promise.resolve(null),
+      financeSupplement({ api: panelApi, base, section, page, data, money, time, escape, reload: refreshAfterMutation, notify, busy, admin, selectedMode })
+    ]);
+    if (isStale()) return;
 
   function orderRow(order) {
     const refundLabel = refundLabels[order.refund_state];
@@ -76,6 +155,8 @@ export async function financePage({ api, workspace, money, time, escape, notify,
     </tr>`;
   }
 
+  const sections = [['payouts', admin ? 'Payout requests' : 'Payouts'], ['transactions', 'Transactions'], ['ledger', 'Journal'],
+    ...(admin ? [['shops', 'Listed shops'], ['fees', 'Fees'], ['reconcile', 'Reconciliation']] : [['bank', 'Bank settings']])];
   const canLink = admin && data.route && data.mode !== 'disabled';
   const shopSetup = canLink ? `<section class="panel finance-panel">
     <h2>Shop linked accounts</h2>
@@ -145,16 +226,19 @@ export async function financePage({ api, workspace, money, time, escape, notify,
   payouts?.bind();
   supplement?.bind?.();
   const modeSelect = document.querySelector('#finance-report-mode');
-  if (modeSelect) modeSelect.onchange = () => busy(modeSelect, () => reload({ reportMode: modeSelect.value, page: 1 }));
+  if (modeSelect) modeSelect.onchange = () => busy(modeSelect, () => navigateTo({ reportMode: modeSelect.value, page: 1 }));
   for (const tab of document.querySelectorAll('[data-finance-section]')) {
-    tab.onclick = () => busy(tab, () => reload({ section: tab.dataset.financeSection, page: 1 }));
+    const targetSection = tab.dataset.financeSection;
+    tab.onpointerenter = () => { prefetchFinance(api, { admin, section: targetSection }); };
+    tab.onfocus = () => { prefetchFinance(api, { admin, section: targetSection }); };
+    tab.onclick = () => navigateTo({ section: targetSection, page: 1 }).catch(err => { if (err?.name !== 'AbortError') notify(err.message); });
   }
-  for (const button of document.querySelectorAll('[data-bank-decline]')) {
-    button.onclick = () => busy(button, async () => {
+  for (const buttonEl of document.querySelectorAll('[data-bank-decline]')) {
+    buttonEl.onclick = () => busy(buttonEl, async () => {
       const reason = prompt('Why are you declining this bank verification?');
       if (!reason?.trim()) return;
-      await api(`${base}/bank/${button.dataset.bankDecline}/decline`, { method: 'POST', body: { reason } });
-      await reload();
+      await api(`${base}/bank/${buttonEl.dataset.bankDecline}/decline`, { method: 'POST', body: { reason } });
+      await refreshAfterMutation();
     });
   }
 
@@ -162,14 +246,14 @@ export async function financePage({ api, workspace, money, time, escape, notify,
   if (search) search.onsubmit = event => {
     event.preventDefault();
     const filters = new FormData(search);
-    busy(event.submitter, () => reload({ query: String(filters.get('q') ?? '').trim(), attention: filters.has('attention'), page: 1 }));
+    busy(event.submitter, () => navigateTo({ query: String(filters.get('q') ?? '').trim(), attention: filters.has('attention'), page: 1 }));
   };
   const refreshButton = document.querySelector('#finance-refresh');
-  refreshButton.onclick = () => busy(refreshButton, () => reload());
+  refreshButton.onclick = () => busy(refreshButton, () => refreshAfterMutation());
   const previousButton = document.querySelector('#finance-prev');
   const nextButton = document.querySelector('#finance-next');
-  if (previousButton) previousButton.onclick = () => busy(previousButton, () => reload({ page: page - 1 }));
-  if (nextButton) nextButton.onclick = () => busy(nextButton, () => reload({ page: page + 1 }));
+  if (previousButton) previousButton.onclick = () => busy(previousButton, () => navigateTo({ page: page - 1 }));
+  if (nextButton) nextButton.onclick = () => busy(nextButton, () => navigateTo({ page: page + 1 }));
 
   const linkForm = document.querySelector('#finance-link-form');
   if (linkForm) {
@@ -188,12 +272,12 @@ export async function financePage({ api, workspace, money, time, escape, notify,
         const productId = fields.productId.value.trim();
         await api(`${base}/shops/${encodeURIComponent(fields.shop.value)}`, { method: 'PUT', body: { enabled: true, accountId, productId } });
         notify('Shop account verified and checkout settings saved.');
-        await reload();
+        await refreshAfterMutation();
       });
     };
-    for (const button of document.querySelectorAll('[data-edit-finance-shop]')) {
-      button.onclick = () => {
-        fields.shop.value = button.dataset.editFinanceShop;
+    for (const buttonEl of document.querySelectorAll('[data-edit-finance-shop]')) {
+      buttonEl.onclick = () => {
+        fields.shop.value = buttonEl.dataset.editFinanceShop;
         fields.shop.onchange();
         fields.accountId.focus();
       };
@@ -202,7 +286,7 @@ export async function financePage({ api, workspace, money, time, escape, notify,
       if (!confirm('Pause new online checkout attempts and payout releases for this shop?')) return;
       await api(`${base}/shops/${encodeURIComponent(fields.shop.value)}`, { method: 'PUT', body: { enabled: false } });
       notify('New online checkout attempts are disabled.');
-      await reload();
+      await refreshAfterMutation();
     });
   }
 
@@ -239,7 +323,21 @@ export async function financePage({ api, workspace, money, time, escape, notify,
         await api(`${path}/reconcile`, { method: 'POST', body: { providerOrderId } });
         notify('Reconciliation checked Razorpay for updates.');
       }
-      await reload();
+      await refreshAfterMutation();
     });
   }
+  } // end renderBundle
+
+  let renderPromise = Promise.resolve();
+  await swrLoad(
+    cacheKey,
+    () => fetchFinancePayload({ api, base, admin, section, query, attention, page, payoutPage, payoutShop, pending, reportMode, signal }),
+    {
+      maxAgeMs: 25000,
+      force: forceRefresh,
+      signal,
+      onData: bundle => { renderPromise = renderBundle(bundle); }
+    }
+  );
+  await renderPromise;
 }

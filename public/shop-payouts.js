@@ -135,8 +135,19 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
           <strong>Transfer destination:</strong>
           ${pDest
             ? (pDest.method === 'bank'
-              ? `${escape(pDest.account_holder || '')} · ${escape(pDest.bank_name || 'Bank')} · A/C <code>${escape(pDest.account_number || '')}</code> · IFSC <code>${escape(pDest.ifsc || '')}</code>`
-              : `UPI ID <code>${escape(pDest.upi_id || '')}</code>${pDest.account_holder ? ` (${escape(pDest.account_holder)})` : ''}`)
+              ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
+                  <span>Holder: <strong>${escape(pDest.account_holder || '—')}</strong> · Bank: <strong>${escape(pDest.bank_name || 'Bank')}</strong></span>
+                  <span>Account No: <code>${escape(pDest.account_number || '')}</code> ${admin && pDest.account_number ? `<button type="button" class="secondary small" data-copy-text="${escape(pDest.account_number)}">Copy A/C</button>` : ''}</span>
+                  <span>IFSC: <code>${escape(pDest.ifsc || '')}</code> ${admin && pDest.ifsc ? `<button type="button" class="secondary small" data-copy-text="${escape(pDest.ifsc)}">Copy IFSC</button>` : ''}</span>
+                </div>`
+              : `<div style="margin-top:6px;">
+                  UPI ID: <code>${escape(pDest.upi_id || '')}</code>${pDest.account_holder ? ` (${escape(pDest.account_holder)})` : ''}
+                  ${admin && pDest.upi_id ? ` <button type="button" class="secondary small" data-copy-text="${escape(pDest.upi_id)}">Copy UPI</button>` : ''}
+                  ${admin && payout.upiQr ? `<div style="margin-top:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                    <img src="${payout.upiQr}" alt="UPI Pay QR" style="width:120px;height:120px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;padding:4px;">
+                    <div><strong>Scan to pay ${money(payout.net)}</strong><br><small class="muted">Scan with GPay, PhonePe, Paytm or BHIM, then enter the UTR below.</small>${payout.upiPayUri ? `<br><a href="${escape(payout.upiPayUri)}" class="secondary small" style="margin-top:6px;display:inline-block;">Open UPI App</a>` : ''}</div>
+                  </div>` : ''}
+                </div>`)
             : 'No payout destination saved yet'}
         </div>` : '';
         const controls = admin && payout.decision === 'requested'
@@ -163,6 +174,12 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
               ${order.error_message || order.review_reason ? `<span class="finance-subline">${escape(order.error_message || order.review_reason)}</span>` : ''}
             </td></tr>`).join('')}</tbody></table></div>
           ${controls}`);
+        dialog.querySelectorAll('[data-copy-text]').forEach(copyBtn => {
+          copyBtn.onclick = async () => {
+            await navigator.clipboard?.writeText(copyBtn.dataset.copyText).catch(() => {});
+            notify('Copied to clipboard.');
+          };
+        });
         const decide = async (decision, reason, transferReference) => {
           await api(`${path}/decision`, { method: 'POST', body: { decision, reason, ...(transferReference ? { transferReference } : {}), confirmed: true, expectedNet: payout.net } });
           dialog.close();

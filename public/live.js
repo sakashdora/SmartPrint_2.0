@@ -5,21 +5,70 @@ export function stopUpdates() { stop?.(); stop = undefined; }
 // re-rendered the page under the owner while they were reading it.
 const visible = value => JSON.stringify(value, (key, v) => key === 'heartbeat' ? Boolean(v && Date.now() - Date.parse(v) < 180000) : v);
 
-// Short polling works across Vercel instances and sleeping mobile browsers.
+const PAUSE_SELECTOR = [
+  'dialog[open]',
+  '.pc-modal-backdrop',
+  'button[data-action]:disabled',
+  'button[data-shop]:disabled',
+  '#nav-toggle[aria-expanded="true"]',
+  '.sidebar.is-open',
+  '.action-dropdown-menu:not([hidden])'
+].join(',');
+
+// Short polling works across instances and mobile browsers; cancels cleanly on tab switch.
 export function watchUpdates(load, initial, changed, milliseconds = 5000) {
   stopUpdates();
-  let cancelled = false, timer, signature = visible(initial);
-  const tick = async () => {
+  let cancelled = false;
+  let timer = null;
+  let activeAbort = null;
+  let inFlight = false;
+  let signature = visible(initial);
+
+  const scheduleNext = (delay = milliseconds) => {
     if (cancelled) return;
-    try {
-      // Preserve typed references and account forms while they are being edited.
-      if (!document.hidden && !document.querySelector('dialog[open],button[data-action]:disabled,button[data-shop]:disabled,#nav-toggle[aria-expanded="true"]') && !document.activeElement?.matches('input,select,textarea')) {
-        const next = await load(), value = visible(next);
-        if (!cancelled && value !== signature) { signature = value; await changed(next); }
-      }
-    } catch { /* Keep the last known state; explicit Refresh still reports errors. */ }
-    if (!cancelled) timer = setTimeout(tick, milliseconds);
+    clearTimeout(timer);
+    timer = setTimeout(tick, delay);
   };
+
+  const tick = async () => {
+    if (cancelled || inFlight) return;
+    try {
+      const paused =
+        document.hidden ||
+        Boolean(document.querySelector(PAUSE_SELECTOR)) ||
+        Boolean(document.activeElement?.matches('input,select,textarea'));
+      if (!paused) {
+        inFlight = true;
+        activeAbort?.abort();
+        activeAbort = new AbortController();
+        const next = await load(activeAbort.signal);
+        if (!cancelled) {
+          const value = visible(next);
+          if (value !== signature) {
+            signature = value;
+            await changed(next);
+          }
+        }
+      }
+    } catch {
+      /* Keep the last known state; AbortError or transient failure ignored. */
+    } finally {
+      inFlight = false;
+      activeAbort = null;
+    }
+    scheduleNext(milliseconds);
+  };
+
+  const onVisible = () => {
+    if (!cancelled && !document?.hidden) scheduleNext(120);
+  };
+  document?.addEventListener?.('visibilitychange', onVisible);
+
   timer = setTimeout(tick, milliseconds);
-  stop = () => { cancelled = true; clearTimeout(timer); };
+  stop = () => {
+    cancelled = true;
+    clearTimeout(timer);
+    activeAbort?.abort();
+    document?.removeEventListener?.('visibilitychange', onVisible);
+  };
 }

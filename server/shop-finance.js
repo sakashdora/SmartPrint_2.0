@@ -563,11 +563,21 @@ export function shopFinance({ db, config, audit }) {
     reports.routes(app, { ownerShop });
     app.get('/api/owner/online-payments', async (req, res) => {
       const shop = await ownerShop(req);
-      const account = await linkedAccount(shop.id);
-      const [payoutDest] = !config.route ? await db.query('SELECT method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id]) : [];
-      const [fallback] = !config.route && !payoutDest ? await db.query("SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1 AND COALESCE(upi_id,'')<>''", [shop.id]) : [];
-      const history = !req.query.section || req.query.section === 'transactions' ? await statement(shop.id, req.query.q, false, req.query.page) : {};
-      const balances = req.query.section === 'payouts' ? await ledger.summary(config.paymentMode, shop.id) : undefined;
+      const wantTransactions = !req.query.section || req.query.section === 'transactions';
+      const wantPayouts = req.query.section === 'payouts';
+      const [account, payoutDestRows, fallbackRows, history, balances] = await Promise.all([
+        linkedAccount(shop.id),
+        !config.route
+          ? db.query('SELECT method,upi_id,account_holder,bank_name,account_number,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id])
+          : Promise.resolve([]),
+        !config.route
+          ? db.query("SELECT upi_id,payee FROM shop_payments WHERE shop_id=$1 AND COALESCE(upi_id,'')<>''", [shop.id])
+          : Promise.resolve([]),
+        wantTransactions ? statement(shop.id, req.query.q, false, req.query.page) : Promise.resolve({}),
+        wantPayouts ? ledger.summary(config.paymentMode, shop.id) : Promise.resolve(undefined)
+      ]);
+      const payoutDest = payoutDestRows[0];
+      const fallback = !payoutDest ? fallbackRows[0] : undefined;
       res.json({
         mode: config.paymentMode,
         route: config.route,
@@ -583,24 +593,28 @@ export function shopFinance({ db, config, audit }) {
       res.json({ ok: true });
     });
     app.get('/api/admin/online-payments', async (req, res) => {
-      const shopRows = await db.query(`SELECT s.id,s.name,s.status,a.account_id,a.product_id,a.enabled,a.verified_at,a.fee_bps,b.id AS bank_review_id,
-        COALESCE(pd.method, CASE WHEN COALESCE(sp.upi_id,'')<>'' THEN 'upi' ELSE NULL END) AS payout_method,
-        COALESCE(pd.upi_id, sp.upi_id) AS payout_upi_id,
-        pd.bank_name AS payout_bank_name,
-        pd.ifsc AS payout_ifsc,
-        pd.account_number AS _payout_account_number
-        FROM shops s
-        LEFT JOIN shop_route_accounts a ON a.shop_id=s.id AND a.mode=$1
-        LEFT JOIN shop_bank_reviews b ON b.shop_id=s.id AND b.mode=$1 AND b.status='pending'
-        LEFT JOIN shop_payout_destinations pd ON pd.shop_id=s.id
-        LEFT JOIN shop_payments sp ON sp.shop_id=s.id
-        ORDER BY s.name`, [config.paymentMode]);
+      const wantTransactions = !req.query.section || req.query.section === 'transactions';
+      const wantPayouts = req.query.section === 'payouts';
+      const [shopRows, history, balances] = await Promise.all([
+        db.query(`SELECT s.id,s.name,s.status,a.account_id,a.product_id,a.enabled,a.verified_at,a.fee_bps,b.id AS bank_review_id,
+          COALESCE(pd.method, CASE WHEN COALESCE(sp.upi_id,'')<>'' THEN 'upi' ELSE NULL END) AS payout_method,
+          COALESCE(pd.upi_id, sp.upi_id) AS payout_upi_id,
+          pd.bank_name AS payout_bank_name,
+          pd.ifsc AS payout_ifsc,
+          pd.account_number AS _payout_account_number
+          FROM shops s
+          LEFT JOIN shop_route_accounts a ON a.shop_id=s.id AND a.mode=$1
+          LEFT JOIN shop_bank_reviews b ON b.shop_id=s.id AND b.mode=$1 AND b.status='pending'
+          LEFT JOIN shop_payout_destinations pd ON pd.shop_id=s.id
+          LEFT JOIN shop_payments sp ON sp.shop_id=s.id
+          ORDER BY s.name`, [config.paymentMode]),
+        wantTransactions ? statement(null, req.query.q, req.query.attention === 'true', req.query.page) : Promise.resolve({}),
+        wantPayouts ? ledger.summary(config.paymentMode) : Promise.resolve(undefined)
+      ]);
       const shops = shopRows.map(({ _payout_account_number, ...rest }) => ({
         ...rest,
         payout_account_last4: _payout_account_number ? String(_payout_account_number).slice(-4) : null
       }));
-      const history = !req.query.section || req.query.section === 'transactions' ? await statement(null, req.query.q, req.query.attention === 'true', req.query.page) : {};
-      const balances = req.query.section === 'payouts' ? await ledger.summary(config.paymentMode) : undefined;
       res.json({ mode: config.paymentMode, route: config.route, shops, balances, ...history });
     });
     app.put('/api/admin/online-payments/shops/:id', async (req, res) => {
