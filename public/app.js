@@ -1,9 +1,11 @@
 import { watchUpdates, stopUpdates } from './live.js';
 import { icon, brand } from './ui.js';
-import { downloadPdf } from './viewer.js';
-import { downloadQrPoster } from './qr-poster.js';
-import { playChime, sendRealNotification } from './notifications.js';
+import { playChime, sendRealNotification, initServiceWorker } from './notifications.js';
 import { swrLoad, getCached, setCached, invalidatePrefix, clearCache, readBootSnapshot, writeBootSnapshot, clearBootSnapshots } from './cache.js';
+
+let _viewerPromise = null;
+const loadDownloadPdf = () => (_viewerPromise ??= import('./viewer.js')).then(m => m.downloadPdf);
+const loadDownloadQrPoster = () => import('./qr-poster.js').then(m => m.downloadQrPoster);
 
 // Enable deferred Google Fonts stylesheet cleanly without inline HTML onload attributes (CSP compliant).
 document.querySelector('#sp-fonts')?.setAttribute('media', 'all');
@@ -579,6 +581,7 @@ async function triggerDirectPrint(id, { claimBrowser = false } = {}) {
     } else {
       await api(`/api/owner/orders/${id}/start`, { method: 'POST' }).catch(() => {});
     }
+    const downloadPdf = await loadDownloadPdf();
     const blob = await downloadPdf(`/api/owner/orders/${id}/document`);
     const url = URL.createObjectURL(blob);
     const iframe = document.createElement('iframe');
@@ -869,6 +872,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
       if (!shopQr || !shopQr.image) {
         throw new Error('QR code could not be loaded. Please try again.');
       }
+      const downloadQrPoster = await loadDownloadQrPoster();
       await downloadQrPoster(currentStore, shopQr);
       notify('Counter QR poster downloaded.');
     });
@@ -899,7 +903,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
         await owner(view, activeNavContext(), { force: true });
         return;
       }
-      if (action === 'document') { const blob = await downloadPdf(`/api/owner/orders/${id}/document`); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `smartprint-${id.slice(0,8)}.pdf`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 300000); return; }
+      if (action === 'document') { const downloadPdf = await loadDownloadPdf(); const blob = await downloadPdf(`/api/owner/orders/${id}/document`); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `smartprint-${id.slice(0,8)}.pdf`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 300000); return; }
       if (action === 'complete' && !confirm('Have you checked that all pages printed successfully? This permanently deletes the live file.')) return;
       if (action === 'resolve-failed' && !confirm('Check the printed pages and cancel any remaining job in the Windows print queue first. Confirm this order was not fulfilled and printing has stopped.')) return;
       let reference;
@@ -1586,6 +1590,9 @@ async function bootApp() {
     sessionStorage.setItem('mfa-reminded', '1');
     notify(`Set up two-factor sign-in (Account > Security) before ${new Date(me.mfaGraceEnds).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}; it will be required after that date.`);
   }
+  const registerSw = () => initServiceWorker();
+  if ('requestIdleCallback' in window) requestIdleCallback(registerSw, { timeout: 2500 });
+  else setTimeout(registerSw, 1200);
 }
 bootApp().catch(error => { app.textContent = `Unable to connect: ${error.message}`; });
 

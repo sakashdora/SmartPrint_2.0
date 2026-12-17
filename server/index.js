@@ -1079,10 +1079,18 @@ export async function createApp({ database, seed = true } = {}) {
   app.use('/vendor/pdfjs-fonts', express.static('node_modules/pdfjs-dist/standard_fonts', { index: false, maxAge: '7d', etag: true }));
   app.use('/vendor/pdfjs-wasm', express.static('node_modules/pdfjs-dist/wasm', { index: false, maxAge: '7d', etag: true }));
   app.use(express.static('public', {
-    maxAge: '1h',
-    setHeaders: (res, path) => {
-      if (/\.(html|js|css)$/.test(path)) {
+    maxAge: '7d',
+    setHeaders: (res, filePath) => {
+      if (/\.html$/.test(filePath) || /[\\/](sw\.js|manifest\.json)$/.test(filePath)) {
         res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      } else if (/\.(js|css)$/.test(filePath)) {
+        const hasVersion = /\?v=/.test(res.req?.originalUrl || '');
+        res.setHeader(
+          'Cache-Control',
+          hasVersion
+            ? 'public, max-age=604800, immutable'
+            : 'public, max-age=300, stale-while-revalidate=86400'
+        );
       }
     }
   }));
