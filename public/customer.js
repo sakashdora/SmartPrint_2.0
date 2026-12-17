@@ -314,6 +314,54 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         </div>
       </section>
 
+      <!-- SERVICES & PRICING SECTION -->
+      <section class="home-why-section" id="services-pricing">
+        <div class="home-container">
+          <div class="why-choose-card support-shell">
+            <div class="support-header">
+              <span class="support-eyebrow">SERVICES &amp; PRICING</span>
+              <h2 class="support-title">Transparent per-page document printing</h2>
+              <p class="support-sub">Self-service cloud printing at local partner shops. Exact total is calculated and shown in INR before you pay.</p>
+            </div>
+            <div class="support-grid">
+              <article class="support-card">
+                <div class="support-icon blue">${icon('file')}</div>
+                <h3 class="support-card-title">B&amp;W Document Print &middot; From &#8377;2/page</h3>
+                <p class="support-card-desc">A4 single-sided or duplex monochrome printing for PDFs, notes, assignments, resumes, and official forms.</p>
+              </article>
+              <article class="support-card">
+                <div class="support-icon green">${icon('print')}</div>
+                <h3 class="support-card-title">Color Document Print &middot; From &#8377;10/page</h3>
+                <p class="support-card-desc">High-resolution color printing for presentations, certificates, charts, and project reports.</p>
+              </article>
+              <article class="support-card">
+                <div class="support-icon amber">${icon('crop')}</div>
+                <h3 class="support-card-title">ID Card &amp; Photo Sheets &middot; &#8377;10&ndash;&#8377;20/sheet</h3>
+                <p class="support-card-desc">Front-and-back ID card layout and 2/4/6/9-up photo collage sheets with instant layout preview before checkout.</p>
+              </article>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="home-why-section" style="padding-top:16px;padding-bottom:36px;">
+        <div class="home-container">
+          <div class="why-choose-card" style="padding:20px 24px;display:flex;flex-wrap:wrap;gap:14px 24px;align-items:center;justify-content:space-between;">
+            <div>
+              <strong>SmartPrint</strong> <span class="muted">by AssetMagnets &middot; Self-Service Cloud Printing</span>
+              <div class="muted" style="font-size:0.88rem;margin-top:4px;">Support: <a href="mailto:assetmagnets@gmail.com">assetmagnets@gmail.com</a></div>
+            </div>
+            <nav aria-label="Legal and support" style="display:flex;flex-wrap:wrap;gap:14px 18px;font-size:0.92rem;">
+              <a href="#services-pricing">Pricing</a>
+              <a href="/contact">Contact Us</a>
+              <a href="/privacy">Privacy Policy</a>
+              <a href="/terms">Terms &amp; Conditions</a>
+              <a href="/refund-policy">Refund &amp; Cancellation Policy</a>
+            </nav>
+          </div>
+        </div>
+      </footer>
+
       <!-- Shop Finder Dialog -->
       <dialog class="crop-dialog shop-finder-dialog" id="shop-finder-modal">
         <div class="shop-finder-modal-content">

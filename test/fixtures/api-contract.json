@@ -5,6 +5,7 @@
   "DELETE /api/v2/edu/payments/settings",
   "DELETE /api/v2/edu/wallet/reservations/:id",
   "DELETE /api/v2/edu/webhooks/:id",
+  "GET /^\\/(privacy|terms|refund-policy|contact)(\\/.*)?$/",
   "GET /^\\/(workspace|login)(\\/.*)?$/",
   "GET /api/admin/audit",
   "GET /api/admin/devices",
