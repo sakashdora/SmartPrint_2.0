@@ -5,7 +5,7 @@ import { decrypt, loadKey } from './security.js';
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const now = () => new Date().toISOString();
 const retryAfter = () => new Date(Date.now() + 120_000).toISOString();
-const batchLimit = 25;
+const batchLimit = 200;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const isRouteAccount = id => /^acc_[A-Za-z0-9_]{1,64}$/.test(String(id || ''));
 
@@ -23,7 +23,7 @@ const amounts = rows => rows.reduce((total, row) => ({
   gross: total.gross + row.gross, fee: total.fee + row.gross - row.net, net: total.net + row.net
 }), { gross: 0, fee: 0, net: 0 });
 
-export function shopPayouts({ db, config, audit, release, syncLedger }) {
+export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeRule = null }) {
   const configured = () => config.payments && (config.route ? Boolean(process.env.RAZORPAY_WEBHOOK_SECRET) : true);
   function requireMode(mode = config.paymentMode) {
     if (!configured()) throw fail(503, 'Configure Razorpay checkout before processing payouts.');
@@ -120,9 +120,12 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
   async function detail(id, shopId) {
     const { rows: [payout] } = await list({ id, shopId });
     if (!payout) throw fail(404, 'Payout request not found.');
-    const orders = await db.query(`SELECT i.order_id,i.gross,i.net,i.state,i.error_message,f.transfer_id,f.settlement_id,f.settlement_state,f.review_reason
-      FROM shop_payout_items i JOIN order_gateway_finance f ON f.order_id=i.order_id WHERE i.payout_id=$1 ORDER BY i.order_id`, [id]);
-    const payoutDestination = isRouteAccount(payout.account_id) ? null : await payoutDestinationOf(db, payout.shop_id, { maskAccount: Boolean(shopId) });
+    const [orderRows, payoutDestination] = await Promise.all([
+      db.query(`SELECT i.order_id,i.gross,(i.gross - i.net) AS fee,i.net,i.state,i.error_message,f.transfer_id,f.settlement_id,f.settlement_state,f.review_reason
+        FROM shop_payout_items i JOIN order_gateway_finance f ON f.order_id=i.order_id WHERE i.payout_id=$1 ORDER BY i.order_id`, [id]),
+      isRouteAccount(payout.account_id) ? Promise.resolve(null) : payoutDestinationOf(db, payout.shop_id, { maskAccount: Boolean(shopId) })
+    ]);
+    const orders = orderRows.map(row => ({ ...row, gross: Number(row.gross), fee: Number(row.fee), net: Number(row.net) }));
     let upiPayUri = null;
     let upiQr = null;
     if (!shopId && payoutDestination?.method === 'upi' && payoutDestination.upi_id && payout.decision === 'requested') {
@@ -382,14 +385,25 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
 
   function routes(app, { ownerShop }) {
     app.get('/api/owner/payout-requests', async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const shop = await ownerShop(req);
+      const [avail, payoutDestination, listData, feeRule] = await Promise.all([
+        available(shop.id),
+        payoutDestinationOf(db, shop.id, { maskAccount: true }),
+        list({ shopId: shop.id, page: req.query.page }),
+        activeFeeRule ? activeFeeRule(db, shop.id) : Promise.resolve(null)
+      ]);
       res.json({
-        available: await available(shop.id),
-        payoutDestination: await payoutDestinationOf(db, shop.id, { maskAccount: true }),
-        ...await list({ shopId: shop.id, page: req.query.page })
+        available: avail,
+        payoutDestination,
+        activeFeeRule: feeRule,
+        ...listData
       });
     });
-    app.get('/api/owner/payout-requests/:id', async (req, res) => res.json(await detail(req.params.id, (await ownerShop(req)).id)));
+    app.get('/api/owner/payout-requests/:id', async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(await detail(req.params.id, (await ownerShop(req)).id));
+    });
     app.post('/api/owner/payout-requests', async (req, res) => {
       const shop = await ownerShop(req);
       res.status(201).json(await request(shop.id, req.user.id, req.body));
@@ -399,9 +413,20 @@ export function shopPayouts({ db, config, audit, release, syncLedger }) {
       res.json(await decide(req.params.id, { decision: 'cancel', confirmed: req.body.confirmed }, req.user.id, shop.id));
     });
     app.get('/api/admin/payout-requests', async (req, res) => {
-      res.json({ counts: await counts(), ...await list({ shopId: req.query.shop, decision: req.query.pending === 'true' ? 'requested' : null, page: req.query.page }) });
+      const [countMap, listData] = await Promise.all([
+        counts(),
+        list({ shopId: req.query.shop, decision: req.query.pending === 'true' ? 'requested' : null, page: req.query.page })
+      ]);
+      res.json({ counts: countMap, ...listData });
     });
-    app.get('/api/admin/payout-requests/:id', async (req, res) => res.json(await detail(req.params.id)));
+    app.get('/api/admin/payout-requests/:id', async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const result = await detail(req.params.id);
+      if (result.payoutDestination?.method === 'bank' && result.payoutDestination.account_number) {
+        audit(db, req.user.id, 'payout.bank_details_viewed', req.params.id).catch(() => {});
+      }
+      res.json(result);
+    });
     app.post('/api/admin/payout-requests/:id/decision', async (req, res) => res.json(await decide(req.params.id, req.body, req.user.id)));
     app.post('/api/admin/payout-requests/:id/retry', async (req, res) => res.json(await retry(req.params.id, req.user.id)));
   }

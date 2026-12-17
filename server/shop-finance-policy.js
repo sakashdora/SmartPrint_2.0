@@ -7,10 +7,26 @@ const now = () => new Date().toISOString();
 const fields = 'id,shop_id,mode,percentage_bps,fixed_paise,min_paise,max_paise,effective_at,created';
 
 export function shopFinancePolicy({ db, config, audit }) {
-  async function fee(q, shopId, amount, legacyBps) {
+  async function activeRule(q, shopId) {
+    if (!config.paymentMode || config.paymentMode === 'disabled') return null;
     const [rule] = await q.query(`SELECT ${fields} FROM shop_fee_rules WHERE mode=$1 AND (shop_id=$2 OR shop_id IS NULL)
       AND effective_at<=$3 ORDER BY CASE WHEN shop_id IS NULL THEN 1 ELSE 0 END,effective_at DESC,created DESC,id DESC LIMIT 1`,
     [config.paymentMode, shopId, now()]);
+    if (!rule) return null;
+    return {
+      id: rule.id,
+      shop_id: rule.shop_id,
+      scope: rule.shop_id ? 'shop' : 'company',
+      percentage_bps: Number(rule.percentage_bps),
+      fixed_paise: Number(rule.fixed_paise),
+      min_paise: Number(rule.min_paise),
+      max_paise: rule.max_paise === null || rule.max_paise === undefined ? null : Number(rule.max_paise),
+      effective_at: rule.effective_at
+    };
+  }
+
+  async function fee(q, shopId, amount, legacyBps) {
+    const rule = await activeRule(q, shopId);
     const percentage = Math.floor(amount * (rule?.percentage_bps ?? legacyBps) / 10000);
     const charge = Math.min(rule?.max_paise ?? Number.MAX_SAFE_INTEGER,
       Math.max(rule?.min_paise ?? 0, (rule?.fixed_paise ?? 0) + percentage));
@@ -80,6 +96,7 @@ export function shopFinancePolicy({ db, config, audit }) {
       res.status(201).json({ id });
     });
     app.get('/api/owner/online-payments/bank', async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       const shop = await ownerShop(req);
       const [destination] = await db.query('SELECT account_id,enabled,verified_at FROM shop_route_accounts WHERE shop_id=$1 AND mode=$2', [shop.id, config.paymentMode]);
       const [payoutDest] = await db.query('SELECT shop_id,method,upi_id,account_holder,bank_name,account_number,account_number_last4,ifsc,updated_at FROM shop_payout_destinations WHERE shop_id=$1', [shop.id]);
@@ -106,6 +123,7 @@ export function shopFinancePolicy({ db, config, audit }) {
       res.json({ destination: destination ?? null, payoutDestination: effectiveDest, route: config.route, reviews });
     });
     app.post('/api/owner/online-payments/bank', async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       if (!config.route) {
         const shop = await ownerShop(req);
         const method = req.body.method === 'bank' ? 'bank' : 'upi';
@@ -184,5 +202,5 @@ export function shopFinancePolicy({ db, config, audit }) {
     });
   }
 
-  return { fee, appendFee, assertNoSendingPayout, bankReview, bankNotice, routes };
+  return { activeRule, fee, appendFee, assertNoSendingPayout, bankReview, bankNotice, routes };
 }
