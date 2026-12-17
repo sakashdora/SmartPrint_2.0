@@ -248,7 +248,32 @@ export async function securityPage({ api, mount, escape, notify, onVerified, onS
   }
 }
 
-export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode, openCheckout }) {
+let razorpayScriptPromise = null;
+function ensureRazorpayLoaded() {
+  if (typeof window !== 'undefined' && window.Razorpay) return Promise.resolve();
+  if (razorpayScriptPromise) return razorpayScriptPromise;
+  razorpayScriptPromise = new Promise((resolve, reject) => {
+    const existing = typeof document !== 'undefined' && document.querySelector('script[src="https://checkout.razorpay.com/v1/checkout.js"]');
+    if (existing) {
+      if (window.Razorpay) return resolve();
+      existing.addEventListener('load', resolve, { once: true });
+      existing.addEventListener('error', () => { razorpayScriptPromise = null; reject(new Error('Failed to load online payment gateway. Please check internet connection.')); }, { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+    script.onload = resolve;
+    script.onerror = () => {
+      razorpayScriptPromise = null;
+      reject(new Error('Failed to load online payment gateway. Please check internet connection.'));
+    };
+    document.head.appendChild(script);
+  });
+  return razorpayScriptPromise;
+}
+
+export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode, openCheckout, initialOrder = null, initialPaymentData = null }) {
   if (!receipt) {
     mount(`<main class="customer-order-shell" style="max-width: 580px; margin: 40px auto; padding: 24px;">
       <div style="text-align: center; margin-bottom: 24px;">
@@ -288,7 +313,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
     });
     return;
   }
-  const order = await api(`/api/orders/${receipt.id}`, { token: receipt.token });
+  const order = initialOrder?.id === receipt.id ? initialOrder : await api(`/api/orders/${receipt.id}`, { token: receipt.token });
   const labels = {
     awaiting_payment: 'Waiting for payment',
     queued: 'Ready in print queue',
@@ -416,7 +441,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
       payOnlineBtn.textContent = 'Verifying payment…';
       errorEl.textContent = '';
       try {
-        for (const delay of [0, 1000, 2000, 4000]) {
+        for (const delay of [0, 600, 1200, 2500]) {
           if (delay) await new Promise(resolve => setTimeout(resolve, delay));
           const result = await api(`/api/orders/${receipt.id}/payment/verify`, { method: 'POST', token: receipt.token, body });
           if (result.verified) {
@@ -436,21 +461,18 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
 
     const startCheckout = async () => {
       payOnlineBtn.disabled = true;
-      payOnlineBtn.textContent = 'Loading checkout…';
+      payOnlineBtn.textContent = 'Opening Razorpay…';
       errorEl.textContent = '';
 
       try {
-        const orderData = await api(`/api/orders/${receipt.id}/payment`, { method: 'POST', token: receipt.token });
-
-        if (!window.Razorpay) {
-          await new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-            script.onload = resolve;
-            script.onerror = () => reject(new Error('Failed to load online payment gateway. Please check internet connection.'));
-            document.head.appendChild(script);
-          });
-        }
+        const preloaded = initialPaymentData;
+        initialPaymentData = null;
+        const payPromise = preloaded
+          ? Promise.resolve(preloaded)
+          : api(`/api/orders/${receipt.id}/payment`, { method: 'POST', token: receipt.token });
+        const orderData = window.Razorpay
+          ? await payPromise
+          : (await Promise.all([payPromise, ensureRazorpayLoaded()]))[0];
 
         const rzp = new window.Razorpay({
           key: orderData.key,

@@ -262,8 +262,11 @@ test('zero-install browser print station, real-time Razorpay SSE auto-print, clo
   const up2 = await call('/api/uploads', { method: 'POST', body: { slug: 'campus-print', name: 'email-doc.pdf', size: pdfBytes.length } });
   await call(`/api/uploads/${up2.data.id}/chunks/0`, { method: 'PUT', token: up2.data.token, body: { data: pdfBytes.toString('base64') } });
   const q2 = await call('/api/quotes', { method: 'POST', body: { slug: 'campus-print', files: [{ uploadId: up2.data.id, token: up2.data.token }], options: { color: 'bw' }, preferServer: true } });
-  const o2 = await call('/api/orders', { method: 'POST', token: q2.data.token, body: { quoteId: q2.data.id, method: 'online', fileName: 'email-doc.pdf' } });
-  const p2 = await call(`/api/orders/${o2.data.id}/payment`, { method: 'POST', token: o2.data.token });
+  const o2 = await call('/api/orders', { method: 'POST', token: q2.data.token, body: { quoteId: q2.data.id, method: 'online', fileName: 'email-doc.pdf', preparePayment: true } });
+  assert.equal(o2.status, 201);
+  assert.ok(o2.data.payment?.order_id?.startsWith('order_'), 'preparePayment returns Razorpay order in the same roundtrip');
+  assert.equal(o2.data.order?.id, o2.data.id);
+  const p2 = { data: o2.data.payment };
 
   const whPayload = JSON.stringify({
     event: 'payment.captured',
