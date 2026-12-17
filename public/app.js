@@ -1463,6 +1463,8 @@ async function route(opts = {}) {
         } else {
           view = 'login';
         }
+      } else if (['/privacy', '/terms', '/refund-policy', '/contact'].includes(path)) {
+        view = path.slice(1);
       } else {
         view = 'print';
       }
@@ -1530,10 +1532,15 @@ async function route(opts = {}) {
         onSignedOut: async () => { me = null; clearBootSnapshots(); await redirectRoute('login', opts); }
       });
     }
-    if (view === 'print' || ['how-it-works', 'for-shop-owners', 'support'].includes(view)) {
+    if (['privacy', 'terms', 'refund-policy', 'contact'].includes(view)) {
+      const { renderLegalPage } = await import('./legal.js');
+      if (nav.isStale()) return;
+      return renderLegalPage(view, { mount, escape });
+    }
+    if (view === 'print' || ['how-it-works', 'for-shop-owners', 'support', 'services-pricing'].includes(view)) {
       await customer();
       if (nav.isStale()) return;
-      if (['how-it-works', 'for-shop-owners', 'support'].includes(view)) {
+      if (['how-it-works', 'for-shop-owners', 'support', 'services-pricing'].includes(view)) {
         setTimeout(() => {
           const el = document.getElementById(view);
           if (el) el.scrollIntoView({ behavior: 'smooth' });

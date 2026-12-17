@@ -1105,6 +1105,7 @@ export async function createApp({ database, seed = true } = {}) {
   }));
   const publicIndex = resolve(fileURLToPath(new URL('../public/index.html', import.meta.url)));
   app.get(/^\/(workspace|login)(\/.*)?$/, (req, res) => res.sendFile(publicIndex));
+  app.get(/^\/(privacy|terms|refund-policy|contact)(\/.*)?$/, (req, res) => res.sendFile(publicIndex));
   const cleanup = async () => {
     const deletedKeys = [];
     await db.transaction(async tx => {
