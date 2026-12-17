@@ -467,29 +467,33 @@ export async function createApp({ database, seed = true } = {}) {
     res.status(201).json({ message: 'Shop registered successfully! Platform admin approval is required before your shop can accept customer orders. Sign in to configure prices and connect printers.' });
   });
   app.get('/api/shops', async (req, res) => {
-    res.json(await db.query("SELECT s.slug, s.name, s.location, s.bw, s.color FROM shops s WHERE s.status='active' ORDER BY s.name LIMIT 10"));
+    res.json(await readCache.remember('public:shops', () => db.query("SELECT s.slug, s.name, s.location, s.bw, s.color FROM shops s WHERE s.status='active' ORDER BY s.name LIMIT 10"), { ttlMs: 10000 }));
   });
   app.get('/api/shops/:slug', async (req, res) => {
-    const [shop] = await db.query("SELECT s.id,s.slug,s.name,s.location,s.bw,s.color,s.version,s.status,p.upi_id FROM shops s LEFT JOIN shop_payments p ON p.shop_id=s.id WHERE s.slug=$1 AND s.status='active'", [req.params.slug]);
-    if (!shop) throw fail(404, 'This shop is not accepting new orders.');
-    // What the shop's printers can do, so the order page only offers options the shop can actually print.
-    // Counts every connected (active) printer, so a printer that is briefly offline does not hide an option.
-    const [devices, allowOnline, station] = await Promise.all([
-      db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shop.id]),
-      finance.allowCheckout(shop.id),
-      stationReadiness(db, shop.id)
-    ]);
-    // printersReady counts printers that are connected, not paused and not reporting a fault right now; customers only
-    // see this count (never printer names, faults or paper/toner detail).
-    const ready = devices.filter(d => evaluateDevice(d).claimable);
-    const printersReady = ready.length + (station.ready ? 1 : 0);
-    // colorAvailable / duplexAvailable: some connected printer OR active print station CAN do it.
-    const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && allowOnline;
-    const colorAvailable = devices.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
-    const duplexAvailable = devices.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
-    const colorReady = ready.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
-    const duplexReady = ready.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
-    res.json({ ...shop, onlinePayments, colorAvailable, duplexAvailable, colorReady, duplexReady, printerCount: devices.length + (station.ready ? 1 : 0), printersReady, printMode: station.mode });
+    const slug = String(req.params.slug || '');
+    const payload = await readCache.remember(`shop-slug:${slug}`, async () => {
+      const [shop] = await db.query("SELECT s.id,s.slug,s.name,s.location,s.bw,s.color,s.version,s.status,p.upi_id FROM shops s LEFT JOIN shop_payments p ON p.shop_id=s.id WHERE s.slug=$1 AND s.status='active'", [slug]);
+      if (!shop) throw fail(404, 'This shop is not accepting new orders.');
+      // What the shop's printers can do, so the order page only offers options the shop can actually print.
+      // Counts every connected (active) printer, so a printer that is briefly offline does not hide an option.
+      const [devices, allowOnline, station] = await Promise.all([
+        db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1', [shop.id]),
+        finance.allowCheckout(shop.id),
+        stationReadiness(db, shop.id)
+      ]);
+      // printersReady counts printers that are connected, not paused and not reporting a fault right now; customers only
+      // see this count (never printer names, faults or paper/toner detail).
+      const ready = devices.filter(d => evaluateDevice(d).claimable);
+      const printersReady = ready.length + (station.ready ? 1 : 0);
+      // colorAvailable / duplexAvailable: some connected printer OR active print station CAN do it.
+      const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && allowOnline;
+      const colorAvailable = devices.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
+      const duplexAvailable = devices.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
+      const colorReady = ready.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
+      const duplexReady = ready.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
+      return { ...shop, onlinePayments, colorAvailable, duplexAvailable, colorReady, duplexReady, printerCount: devices.length + (station.ready ? 1 : 0), printersReady, printMode: station.mode };
+    }, { ttlMs: 4000 });
+    res.json(payload);
   });
   class ConcurrencyQueue {
     constructor(maxConcurrent = 8, timeoutMs = 30000) {
@@ -1010,8 +1014,8 @@ export async function createApp({ database, seed = true } = {}) {
   });
   app.use('/api/admin', requireRole('admin'));
   finance.routes(app, { ownerShop, collect });
-  app.get('/api/admin/shops', async (req, res) => res.json(await db.query('SELECT s.*,u.email FROM shops s JOIN users u ON u.id=s.owner_id ORDER BY s.name')));
-  app.get('/api/admin/audit', async (req, res) => res.json(await db.query('SELECT id,actor,action,target,created FROM audit ORDER BY created DESC LIMIT 100')));
+  app.get('/api/admin/shops', async (req, res) => res.json(await readCache.remember('admin:shops', () => db.query('SELECT s.*,u.email FROM shops s JOIN users u ON u.id=s.owner_id ORDER BY s.name'))));
+  app.get('/api/admin/audit', async (req, res) => res.json(await readCache.remember('admin:audit', () => db.query('SELECT id,actor,action,target,created FROM audit ORDER BY created DESC LIMIT 100'))));
   app.post('/api/admin/shops/:id/status', async (req, res) => {
     if (!['active', 'suspended'].includes(req.body.status)) throw fail(400, 'Choose active or suspended.');
     await db.transaction(async tx => { const changed = await tx.query('UPDATE shops SET status=$1 WHERE id=$2 RETURNING id', [req.body.status, req.params.id]); if (!changed.length) throw fail(404, 'Shop not found.'); await tx.query('UPDATE organizations SET status=$1 WHERE legacy_shop_id=$2', [req.body.status, req.params.id]); await audit(tx, req.user.id, `shop.${req.body.status}`, req.params.id); });
@@ -1020,51 +1024,56 @@ export async function createApp({ database, seed = true } = {}) {
   });
   app.get('/api/admin/orders', async (req, res) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
-    const rows = await db.query('SELECT o.*, s.name as shop_name, s.slug as shop_slug FROM orders o JOIN shops s ON s.id=o.shop_id ORDER BY o.created DESC LIMIT $1', [limit]);
-    res.json(rows.map(publicOrder));
+    res.json(await readCache.remember(`admin:orders:${limit}`, async () => {
+      const rows = await db.query('SELECT o.*, s.name as shop_name, s.slug as shop_slug FROM orders o JOIN shops s ON s.id=o.shop_id ORDER BY o.created DESC LIMIT $1', [limit]);
+      return rows.map(publicOrder);
+    }));
   });
   app.get('/api/admin/devices', async (req, res) => {
-    const rows = await db.query('SELECT d.id, d.shop_id, d.name, d.active, d.heartbeat, d.color, d.duplex, d.cap_source, d.det_color, d.det_duplex, d.det_at, d.paused, d.paused_note, d.health, d.health_detail, d.health_checked, d.health_source, s.name as shop_name, s.slug as shop_slug FROM devices d JOIN shops s ON s.id=d.shop_id ORDER BY d.active DESC, d.heartbeat DESC');
-    res.json(rows.map(({ paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s, det_color, det_duplex, det_at, ...row }) => ({ ...row, manufacturer: detectManufacturer(row.name), abilities: describeAbilities({ ...row, det_color, det_duplex, det_at }), is_paused: Number(paused) ? 1 : 0, health: evaluateDevice({ ...row, paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s }) })));
+    res.json(await readCache.remember('admin:devices', async () => {
+      const rows = await db.query('SELECT d.id, d.shop_id, d.name, d.active, d.heartbeat, d.color, d.duplex, d.cap_source, d.det_color, d.det_duplex, d.det_at, d.paused, d.paused_note, d.health, d.health_detail, d.health_checked, d.health_source, s.name as shop_name, s.slug as shop_slug FROM devices d JOIN shops s ON s.id=d.shop_id ORDER BY d.active DESC, d.heartbeat DESC');
+      return rows.map(({ paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s, det_color, det_duplex, det_at, ...row }) => ({ ...row, manufacturer: detectManufacturer(row.name), abilities: describeAbilities({ ...row, det_color, det_duplex, det_at }), is_paused: Number(paused) ? 1 : 0, health: evaluateDevice({ ...row, paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s }) }));
+    }));
   });
   app.get('/api/admin/payments', async (req, res) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50)));
-    const rows = await db.query('SELECT t.*, s.name as shop_name, r.amount as refund_amount FROM transactions t JOIN shops s ON s.id=t.shop_id LEFT JOIN refunds r ON r.order_id=t.order_id ORDER BY t.created DESC LIMIT $1', [limit]);
-    res.json(rows);
+    res.json(await readCache.remember(`admin:payments:${limit}`, () => db.query('SELECT t.*, s.name as shop_name, r.amount as refund_amount FROM transactions t JOIN shops s ON s.id=t.shop_id LEFT JOIN refunds r ON r.order_id=t.order_id ORDER BY t.created DESC LIMIT $1', [limit])));
   });
   app.get('/api/admin/stats', async (req, res) => {
-    const today = now().slice(0, 10);
-    const [[shopCounts], [orderCounts], [transCounts], [refundTotals], deviceRows, dailyOrders] = await Promise.all([
-      db.query("SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0) AS active, COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0) AS pending, COALESCE(SUM(CASE WHEN status='suspended' THEN 1 ELSE 0 END),0) AS suspended FROM shops"),
-      db.query("SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),0) AS completed, COALESCE(SUM(CASE WHEN status IN ('queued','printing') THEN 1 ELSE 0 END),0) AS active_jobs, COALESCE(SUM(CASE WHEN status='printing' THEN 1 ELSE 0 END),0) AS printing, COALESCE(SUM(CASE WHEN status IN ('awaiting_payment','awaiting_confirmation') THEN 1 ELSE 0 END),0) AS awaiting, COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) AS failed, COALESCE(SUM(CASE WHEN status IN ('needs_review','payment_review') THEN 1 ELSE 0 END),0) AS review, COALESCE(SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END),0) AS cancelled, COALESCE(SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END),0) AS expired, COALESCE(SUM(CASE WHEN substr(created, 1, 10)=$1 THEN 1 ELSE 0 END),0) AS today FROM orders", [today]),
-      db.query("SELECT COUNT(*) AS count, COALESCE(SUM(amount),0) AS total_collected FROM transactions"),
-      db.query("SELECT COALESCE(SUM(amount),0) AS total_refunded, COUNT(*) AS count FROM refunds"),
-      db.query("SELECT * FROM devices"),
-      db.query("SELECT substr(created, 1, 10) AS day, COUNT(*) AS count, COALESCE(SUM(amount),0) AS volume FROM orders GROUP BY substr(created, 1, 10) ORDER BY day DESC LIMIT 7")
-    ]);
-    res.json({
-      shops: { total: Number(shopCounts.total), active: Number(shopCounts.active), pending: Number(shopCounts.pending), suspended: Number(shopCounts.suspended) },
-      orders: {
-        total: Number(orderCounts.total),
-        completed: Number(orderCounts.completed),
-        active: Number(orderCounts.active_jobs),
-        awaiting: Number(orderCounts.awaiting),
-        failed: Number(orderCounts.failed),
-        printing: Number(orderCounts.printing),
-        review: Number(orderCounts.review),
-        cancelled: Number(orderCounts.cancelled),
-        expired: Number(orderCounts.expired),
-        today: Number(orderCounts.today)
-      },
-      // online = the connector checked in within 3 minutes (not "ever checked in"); ready = also not paused and not
-      // reporting a fault; attention = connector alive but Windows reports a blocking problem.
-      devices: (() => {
-        const states = deviceRows.filter(d => Number(d.active) === 1).map(d => evaluateDevice(d));
-        return { total: states.length, online: states.filter(s => s.connector_online).length, ready: states.filter(s => s.claimable).length, attention: states.filter(s => s.connector_online && s.blocking && s.state !== 'paused_by_owner').length, verified: states.filter(s => s.verified).length };
-      })(),
-      transactions: { count: Number(transCounts.count), volume: Number(transCounts.total_collected), refunded: Number(refundTotals.total_refunded), refunds: Number(refundTotals.count), net: Number(transCounts.total_collected) - Number(refundTotals.total_refunded) },
-      daily: dailyOrders.reverse()
-    });
+    res.json(await readCache.remember('admin:stats', async () => {
+      const today = now().slice(0, 10);
+      const [[shopCounts], [orderCounts], [transCounts], [refundTotals], deviceRows, dailyOrders] = await Promise.all([
+        db.query("SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0) AS active, COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0) AS pending, COALESCE(SUM(CASE WHEN status='suspended' THEN 1 ELSE 0 END),0) AS suspended FROM shops"),
+        db.query("SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),0) AS completed, COALESCE(SUM(CASE WHEN status IN ('queued','printing') THEN 1 ELSE 0 END),0) AS active_jobs, COALESCE(SUM(CASE WHEN status='printing' THEN 1 ELSE 0 END),0) AS printing, COALESCE(SUM(CASE WHEN status IN ('awaiting_payment','awaiting_confirmation') THEN 1 ELSE 0 END),0) AS awaiting, COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) AS failed, COALESCE(SUM(CASE WHEN status IN ('needs_review','payment_review') THEN 1 ELSE 0 END),0) AS review, COALESCE(SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END),0) AS cancelled, COALESCE(SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END),0) AS expired, COALESCE(SUM(CASE WHEN substr(created, 1, 10)=$1 THEN 1 ELSE 0 END),0) AS today FROM orders", [today]),
+        db.query("SELECT COUNT(*) AS count, COALESCE(SUM(amount),0) AS total_collected FROM transactions"),
+        db.query("SELECT COALESCE(SUM(amount),0) AS total_refunded, COUNT(*) AS count FROM refunds"),
+        db.query("SELECT * FROM devices"),
+        db.query("SELECT substr(created, 1, 10) AS day, COUNT(*) AS count, COALESCE(SUM(amount),0) AS volume FROM orders GROUP BY substr(created, 1, 10) ORDER BY day DESC LIMIT 7")
+      ]);
+      return {
+        shops: { total: Number(shopCounts.total), active: Number(shopCounts.active), pending: Number(shopCounts.pending), suspended: Number(shopCounts.suspended) },
+        orders: {
+          total: Number(orderCounts.total),
+          completed: Number(orderCounts.completed),
+          active: Number(orderCounts.active_jobs),
+          awaiting: Number(orderCounts.awaiting),
+          failed: Number(orderCounts.failed),
+          printing: Number(orderCounts.printing),
+          review: Number(orderCounts.review),
+          cancelled: Number(orderCounts.cancelled),
+          expired: Number(orderCounts.expired),
+          today: Number(orderCounts.today)
+        },
+        // online = the connector checked in within 3 minutes (not "ever checked in"); ready = also not paused and not
+        // reporting a fault; attention = connector alive but Windows reports a blocking problem.
+        devices: (() => {
+          const states = deviceRows.filter(d => Number(d.active) === 1).map(d => evaluateDevice(d));
+          return { total: states.length, online: states.filter(s => s.connector_online).length, ready: states.filter(s => s.claimable).length, attention: states.filter(s => s.connector_online && s.blocking && s.state !== 'paused_by_owner').length, verified: states.filter(s => s.verified).length };
+        })(),
+        transactions: { count: Number(transCounts.count), volume: Number(transCounts.total_collected), refunded: Number(refundTotals.total_refunded), refunds: Number(refundTotals.count), net: Number(transCounts.total_collected) - Number(refundTotals.total_refunded) },
+        daily: dailyOrders.reverse()
+      };
+    }));
   });
   platformRoutes(app, { db, config });
   fieldWorkerRoutes(app, { db, key, config, requireRole, audit, finance, collect });

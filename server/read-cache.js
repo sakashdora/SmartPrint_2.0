@@ -55,12 +55,19 @@ export function createReadCache(db, { defaultTtlMs = 4500 } = {}) {
     invalidateShop(shopId) {
       if (!shopId) return;
       delPrefix(`shop:${shopId}:`);
+      delPrefix('shop-slug:');
+      store.delete('public:shops');
+      inflight.delete('public:shops');
       delPrefix('admin:');
     },
     invalidateUser(userId) {
       if (!userId) return;
       delPrefix(`user:${userId}:`);
-      delPrefix('session:');
+      for (const [key, entry] of store) {
+        if (key.startsWith('session:') && entry.value?.id === userId) {
+          store.delete(key);
+        }
+      }
     },
     invalidateSession(sessionDigest) {
       if (!sessionDigest) return;
@@ -69,6 +76,9 @@ export function createReadCache(db, { defaultTtlMs = 4500 } = {}) {
     },
     invalidateAdmin() {
       delPrefix('admin:');
+      store.delete('public:shops');
+      inflight.delete('public:shops');
+      delPrefix('shop-slug:');
     },
     clear() {
       store.clear();
