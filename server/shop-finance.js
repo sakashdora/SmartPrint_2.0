@@ -20,7 +20,7 @@ export function shopFinance({ db, config, audit }) {
   const policy = shopFinancePolicy({ db, config, audit });
   const settlementRecon = shopSettlementRecon({ db, config, gateway });
   const reports = shopFinanceReports({ db, config, audit, ledger, gateway, requireGateway, settlementRecon });
-  const payouts = shopPayouts({ db, config, audit, release, syncLedger: ledger.sync });
+  const payouts = shopPayouts({ db, config, audit, release, syncLedger: ledger.sync, activeFeeRule: policy.activeRule });
   function requireGateway() {
     if (!config.payments || !process.env.RAZORPAY_WEBHOOK_SECRET) throw fail(503, 'Configure Razorpay and its dedicated webhook secret first.');
   }
@@ -601,7 +601,8 @@ export function shopFinance({ db, config, audit }) {
           COALESCE(pd.upi_id, sp.upi_id) AS payout_upi_id,
           pd.bank_name AS payout_bank_name,
           pd.ifsc AS payout_ifsc,
-          pd.account_number AS _payout_account_number
+          pd.account_number AS _payout_account_number,
+          pd.account_number_last4 AS _payout_account_number_last4
           FROM shops s
           LEFT JOIN shop_route_accounts a ON a.shop_id=s.id AND a.mode=$1
           LEFT JOIN shop_bank_reviews b ON b.shop_id=s.id AND b.mode=$1 AND b.status='pending'
@@ -611,9 +612,9 @@ export function shopFinance({ db, config, audit }) {
         wantTransactions ? statement(null, req.query.q, req.query.attention === 'true', req.query.page) : Promise.resolve({}),
         wantPayouts ? ledger.summary(config.paymentMode) : Promise.resolve(undefined)
       ]);
-      const shops = shopRows.map(({ _payout_account_number, ...rest }) => ({
+      const shops = shopRows.map(({ _payout_account_number, _payout_account_number_last4, ...rest }) => ({
         ...rest,
-        payout_account_last4: _payout_account_number ? String(_payout_account_number).slice(-4) : null
+        payout_account_last4: _payout_account_number_last4 || (_payout_account_number ? String(_payout_account_number).slice(-4) : null)
       }));
       res.json({ mode: config.paymentMode, route: config.route, shops, balances, ...history });
     });

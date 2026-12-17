@@ -236,10 +236,37 @@ test('zero-install browser print station, real-time Razorpay SSE auto-print, clo
     body: { email: 'admin@smartprint.local', password: 'SmartPrintDemo!2026' }
   });
   const adminCookie = adminLogin.cookie;
-  const adminDetail = await call(`/api/admin/payout-requests/${payoutReqId}`, { cookie: adminCookie });
-  assert.equal(adminDetail.status, 200);
+  const adminFinanceList = await call('/api/admin/online-payments', { cookie: adminCookie });
+  assert.equal(adminFinanceList.status, 200);
+  const demoShopRow = adminFinanceList.data.shops.find(s => s.id === 'shop-demo');
+  assert.equal(demoShopRow?.payout_account_last4, '9012', 'Admin shop list exposes masked last4 for encrypted bank account');
+
+  const adminDetailRes = await realFetch(base + `/api/admin/payout-requests/${payoutReqId}`, { headers: { Cookie: adminCookie } });
+  assert.equal(adminDetailRes.status, 200);
+  assert.equal(adminDetailRes.headers.get('cache-control'), 'no-store');
+  const adminDetail = { status: adminDetailRes.status, data: await adminDetailRes.json() };
   assert.equal(adminDetail.data.payoutDestination.account_number, '123456789012');
   assert.equal(adminDetail.data.payoutDestination.ifsc, 'SBIN0001234');
+  assert.equal(adminDetail.data.orders[0].gross, 200);
+  assert.equal(adminDetail.data.orders[0].fee, 0);
+  assert.equal(adminDetail.data.orders[0].net, 200);
+
+  const [bankAudit] = await db.query("SELECT action FROM audit WHERE target=$1 AND action='payout.bank_details_viewed'", [payoutReqId]);
+  assert.ok(bankAudit, 'Viewing decrypted bank details is audited');
+
+  // Admin publishes a 5% platform fee rule -> Shop owner sees it reflected on payout-requests
+  const feeRuleRes = await call('/api/admin/online-payments/fee-rules', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { percentageBps: 500, fixedPaise: 0, minPaise: 0 }
+  });
+  assert.equal(feeRuleRes.status, 201);
+  const ownerPayoutsRes = await realFetch(base + '/api/owner/payout-requests', { headers: { Cookie: ownerCookie } });
+  assert.equal(ownerPayoutsRes.status, 200);
+  assert.equal(ownerPayoutsRes.headers.get('cache-control'), 'no-store');
+  const ownerPayouts = await ownerPayoutsRes.json();
+  assert.equal(ownerPayouts.activeFeeRule?.percentage_bps, 500);
+  assert.equal(ownerPayouts.activeFeeRule?.scope, 'company');
 
   const approvePayout = await call(`/api/admin/payout-requests/${payoutReqId}/decision`, {
     method: 'POST',

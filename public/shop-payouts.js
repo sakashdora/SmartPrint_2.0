@@ -25,10 +25,24 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
       ? `Bank ${dest.bank_name ? dest.bank_name + ' ' : ''}${dest.account_number || ''}`
       : `UPI ${dest.upi_id}`)
     : 'Not configured (set in Bank settings)';
+  const feeRule = result.activeFeeRule;
+  const formatFeeRule = rule => {
+    if (!rule) return '0% (No platform charge configured)';
+    const parts = [];
+    if (rule.percentage_bps) parts.push(`${(rule.percentage_bps / 100).toFixed(rule.percentage_bps % 100 === 0 ? 0 : 2)}%`);
+    if (rule.fixed_paise) parts.push(money(rule.fixed_paise));
+    const baseText = parts.length ? parts.join(' + ') : '0%';
+    const bounds = [
+      rule.min_paise ? `min ${money(rule.min_paise)}` : '',
+      rule.max_paise !== null && rule.max_paise !== undefined ? `max ${money(rule.max_paise)}` : ''
+    ].filter(Boolean).join(', ');
+    return `${baseText}${bounds ? ` (${bounds})` : ''} · ${rule.scope === 'shop' ? 'Shop rule' : 'Company rate'}`;
+  };
   const balance = !admin ? `<section class="panel finance-balance" aria-label="Available payout">
     <header class="finance-heading"><div><h2>Available to request</h2><strong class="finance-total">${money(available)}</strong></div></header>
     <p class="muted">${batches.length ? 'Completed online/UPI prints are ready to request after platform fees.' :
       'A paid online/UPI order becomes available as soon as the physical print is confirmed completed.'}</p>
+    ${data.mode !== 'disabled' ? `<p class="muted small" style="margin-top:-4px;"><strong>Platform charge:</strong> ${escape(formatFeeRule(feeRule))}</p>` : ''}
     ${batches.map((batch, index) => {
       const isRoute = batch.accountId.startsWith('acc_');
       const batchTarget = isRoute ? `Linked account ending ${escape(batch.accountId.slice(-6))}` : `Payout to: ${escape(destLabel)}`;
@@ -166,9 +180,11 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
           ${payout.transfer_reference ? `<p class="muted"><strong>Transfer reference / UTR:</strong> <code>${escape(payout.transfer_reference)}</code></p>` : ''}
           ${payout.decision_reason ? `<p class="muted">${escape(payout.decision_reason)}</p>` : ''}
           ${payout.hold_reason ? `<p class="muted">${escape(payout.hold_reason)}</p>` : ''}
-          <div class="table-wrap"><table class="finance-table"><thead><tr><th>Order</th><th class="finance-number">Net</th><th>Settlement</th></tr></thead>
+          <div class="table-wrap"><table class="finance-table"><thead><tr><th>Order</th><th class="finance-number">Gross</th><th class="finance-number">Charge</th><th class="finance-number">Net</th><th>Settlement</th></tr></thead>
           <tbody>${payout.orders.map(order => `<tr><td>#${escape(order.order_id.slice(0, 8).toUpperCase())}</td>
-            <td class="finance-number">${money(order.net)}</td>
+            <td class="finance-number">${money(order.gross)}</td>
+            <td class="finance-number">${money(order.fee ?? (order.gross - order.net))}</td>
+            <td class="finance-number"><strong>${money(order.net)}</strong></td>
             <td>${escape(order.settlement_id && order.settlement_state === 'settled' && order.state === 'released' ? 'Settled' : itemStatuses[order.state])}
               ${order.settlement_id ? `<span class="finance-subline">${escape(order.settlement_id)}</span>` : ''}
               ${order.error_message || order.review_reason ? `<span class="finance-subline">${escape(order.error_message || order.review_reason)}</span>` : ''}
