@@ -393,6 +393,19 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   const isPdfFile = file => /\.pdf$/i.test(file?.name || '');
 
   const onlinePayments = shop.onlinePayments ?? health.payments;
+  let razorpayWarmStarted = false;
+  const warmCheckoutAssets = () => {
+    if (razorpayWarmStarted || !(shop.onlinePayments ?? health?.payments)) return;
+    razorpayWarmStarted = true;
+    import('./workspaces.js').catch(() => {});
+    if (typeof document !== 'undefined' && typeof window !== 'undefined' && !window.Razorpay && !document.querySelector('script[src="https://checkout.razorpay.com/v1/checkout.js"]')) {
+      const s = document.createElement('script');
+      s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      s.async = true;
+      s.onerror = () => {};
+      document.head?.appendChild?.(s);
+    }
+  };
   // Core order state
   let files = [], originalFiles = [], editedFiles = [], activeDocumentMode = 'original';
   let quote = null, isCalculating = false, isOrdering = false, knownPageCount = null, pageTotalKnown = false;
@@ -1014,12 +1027,14 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         : 'Razorpay UPI (GPay, PhonePe, Paytm) / Card';
       sel.prepend(opt);
       if (!userChoseMethod) sel.value = 'online';
+      warmCheckoutAssets();
     } else if (!allowed && hasOnline) {
       sel.querySelector('option[value="online"]')?.remove();
       sel.value = 'cash';
     } else if (allowed && !userChoseMethod && prevValue !== 'online') {
       sel.value = 'online';
     }
+    if (allowed) warmCheckoutAssets();
   }
   function applyShopCapabilities() {
     syncPaymentOptions();
@@ -2595,11 +2610,11 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     form.inert = true;
     methodSelect.disabled = true;
     placeBtn.disabled = true;
-    placeBtn.innerHTML = `Submitting order...`;
+    const method = methodSelect.value;
+    placeBtn.innerHTML = method === 'online' ? 'Opening Razorpay…' : 'Submitting order…';
     errorEl.textContent = '';
 
     quote.idempotencyKey ??= (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : 'idemp-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-    const method = methodSelect.value;
 
     try {
       const fileName = files.map(f => f.name).join(' + ') || 'document.pdf';
@@ -2612,7 +2627,8 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         body: {
           quoteId: quote.id,
           method,
-          fileName
+          fileName,
+          ...(method === 'online' ? { preparePayment: true } : {})
         }
       });
       onOrder(result, method);

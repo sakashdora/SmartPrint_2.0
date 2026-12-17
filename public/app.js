@@ -15,6 +15,8 @@ const statusLabels = { awaiting_payment: 'Awaiting payment', queued: 'Ready', aw
 const badge = value => `<span class="badge ${escape(value)}">${escape(statusLabels[value] || value.replaceAll('_', ' '))}</span>`;
 let health, me, receipt, transactionOffset = 0, queueFilter = 'all', shopFilter = 'all';
 let checkoutOrderId;
+let pendingCheckoutOrder = null;
+let pendingPaymentData = null;
 let navSeq = 0;
 let navController = null;
 const swrCache = {
@@ -188,17 +190,23 @@ async function busy(button, action) {
 async function customer() {
   const { renderCustomer } = await import('./customer.js');
   return renderCustomer({ api, mount, money, escape, health, notify, onOrder: (result, method) => {
-    receipt = result;
+    receipt = { id: result.id, token: result.token };
     checkoutOrderId = method === 'online' ? result.id : undefined;
-    sessionStorage.setItem('receipt', JSON.stringify(result));
+    pendingCheckoutOrder = result.order || null;
+    pendingPaymentData = method === 'online' ? (result.payment || null) : null;
+    sessionStorage.setItem('receipt', JSON.stringify(receipt));
     location.hash = 'track';
   } });
 }
 async function tracking() {
   const { trackingPage } = await import('./workspaces.js');
   const openCheckout = Boolean(receipt && checkoutOrderId === receipt.id);
+  const initialOrder = pendingCheckoutOrder?.id === receipt?.id ? pendingCheckoutOrder : null;
+  const initialPaymentData = openCheckout ? pendingPaymentData : null;
   checkoutOrderId = undefined;
-  return trackingPage({ api, mount, money, escape, receipt, notify, refresh: route, paymentMode: health?.paymentMode, openCheckout });
+  pendingCheckoutOrder = null;
+  pendingPaymentData = null;
+  return trackingPage({ api, mount, money, escape, receipt, notify, refresh: route, paymentMode: health?.paymentMode, openCheckout, initialOrder, initialPaymentData });
 }
 // Preserve page scroll plus scrollable tables/lists and open <details> without walking every DOM node.
 function keepPosition(slot) {
