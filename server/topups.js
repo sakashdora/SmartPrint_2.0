@@ -1,5 +1,6 @@
 import { randomUUID, randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import express from 'express';
+import { razorpayBreaker } from './circuit-breaker.js';
 import { requirePermission } from './tenant.js';
 import { auditV2 } from './orgs.js';
 import { policiesOf } from './edu.js';
@@ -30,10 +31,14 @@ const same = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(Strin
 const sign = (secret, data) => createHmac('sha256', secret).update(data).digest('hex');
 
 async function razorpay(settings, path, body) {
-  const response = await fetch(`${apiBase()}${path}`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${settings.key_id}:${settings.secret}`).toString('base64')}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw fail(502, data?.error?.description || `The payment provider answered ${response.status}.`, 'gateway.error');
-  return data;
+  return razorpayBreaker.exec(async () => {
+    const response = await fetch(`${apiBase()}${path}`, { method: 'POST', headers: { Authorization: `Basic ${Buffer.from(`${settings.key_id}:${settings.secret}`).toString('base64')}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw Object.assign(fail(502, data?.error?.description || `The payment provider answered ${response.status}.`, 'gateway.error'), { upstreamStatus: response.status });
+    }
+    return data;
+  }, { isFailure: err => !err.upstreamStatus || err.upstreamStatus >= 500 || err.upstreamStatus === 429 });
 }
 
 async function loadSettings(q, orgId, { requireEnabled = true } = {}) {

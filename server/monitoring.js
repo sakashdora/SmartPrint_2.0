@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { agentOnline } from './queue.js';
+import { isPrinterStatusBlocking } from './printer-health.js';
 import { verifyLedger } from './wallet.js';
 import { sendMail } from './mailer.js';
 import { requirePermission } from './tenant.js';
@@ -34,7 +35,7 @@ export async function collectFindings(db, orgId, at = Date.now()) {
   const waiting = await db.query("SELECT j.pool_id, p.name AS pool_name, COUNT(*) AS n, MIN(j.enqueued_at) AS oldest FROM print_jobs j JOIN printer_pools p ON p.id=j.pool_id WHERE j.org_id=$1 AND j.status='queued' AND j.enqueued_at<=$2 GROUP BY j.pool_id, p.name", [orgId, iso(t.waitingMs)]);
   for (const pool of waiting) {
     const printers = await db.query("SELECT pr.device_status, pr.paused, pr.status, a.last_seen AS agent_seen FROM pool_members m JOIN printers pr ON pr.id=m.printer_id JOIN agents a ON a.id=pr.agent_id WHERE m.pool_id=$1 AND pr.status='active' AND a.status='active'", [pool.pool_id]);
-    const usable = printers.filter(p => !Number(p.paused) && agentOnline(p.agent_seen) && String(p.device_status ?? '').toLowerCase() !== 'offline');
+    const usable = printers.filter(p => !Number(p.paused) && agentOnline(p.agent_seen) && !isPrinterStatusBlocking(p.device_status));
     if (!usable.length) findings.push({ kind: 'printer_offline_with_work', subject: pool.pool_id, message: `${Number(pool.n)} job(s) in "${pool.pool_name}" are waiting and no printer in that group is available (offline, paused or its PC is not connected).` });
   }
 

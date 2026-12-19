@@ -38,6 +38,7 @@
   "GET /api/local/printers",
   "GET /api/me",
   "GET /api/orders/:id",
+  "GET /api/orders/:id/stream",
   "GET /api/orders/:id/upi",
   "GET /api/owner/connector-commands/:id",
   "GET /api/owner/connector/download",

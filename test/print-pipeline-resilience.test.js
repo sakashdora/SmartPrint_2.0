@@ -181,9 +181,19 @@ test('Lease sweeper marks expired in-flight leases as uncertain and needs_review
   await db.query("INSERT INTO documents (id,shop_id,payload,iv,tag,expires) VALUES ($1,$2,'p','i','t','2099-01-01')", [docId, shopId]);
   await db.query("INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created) VALUES ($1,$2,$3,'t','{}',1,1,1,200,'cash','paid','printing','2020-01-01')", [orderId, shopId, docId]);
 
-  // Insert expired lease
+  // Insert expired claimed lease (nothing sent to spooler yet -> auto re-queue)
   await db.query("INSERT INTO print_leases (order_id,device_id,token,expires,state) VALUES ($1,$2,'t','2020-01-01','claimed')", [orderId, devId]);
 
+  await sweepLeases(db);
+
+  const [requeuedOrder] = await db.query("SELECT status FROM orders WHERE id=$1", [orderId]);
+  assert.equal(requeuedOrder.status, 'queued');
+  const claimedLeases = await db.query("SELECT state FROM print_leases WHERE order_id=$1", [orderId]);
+  assert.equal(claimedLeases.length, 0);
+
+  // Now test expired submitted lease (may have printed -> needs_review + uncertain)
+  await db.query("UPDATE orders SET status='printing' WHERE id=$1", [orderId]);
+  await db.query("INSERT INTO print_leases (order_id,device_id,token,expires,state) VALUES ($1,$2,'t2','2020-01-01','submitted')", [orderId, devId]);
   await sweepLeases(db);
 
   const [order] = await db.query("SELECT status FROM orders WHERE id=$1", [orderId]);

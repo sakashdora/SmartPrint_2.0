@@ -6,6 +6,7 @@ import { auditV2 } from './orgs.js';
 import { requirePermission } from './tenant.js';
 import { readObject } from './storage.js';
 import { readFileSync } from 'node:fs';
+import { isPrinterStatusBlocking, classifyPrinterHealth } from './printer-health.js';
 import { ensureDefaultPool, storeObject, enqueueJob, claimJobs, recordEvent, renewLeases, releaseAgentWork, retryJob, cancelJob, resolveUncertain, jobSignal, agentOnline, LEASE_MS } from './queue.js';
 
 const now = () => new Date().toISOString();
@@ -55,7 +56,7 @@ export function agentRoutes(app, { db, key }) {
 
   app.get('/api/v2/edu/printers', managePrinters, async (req, res) => {
     const rows = await db.query('SELECT p.*, a.name AS agent_name, a.last_seen AS agent_seen, a.status AS agent_status FROM printers p JOIN agents a ON a.id=p.agent_id WHERE p.org_id=$1 ORDER BY p.display_name', [req.org.id]);
-    res.json(rows.map(({ agent_seen, ...p }) => ({ ...p, online: p.status === 'active' && p.agent_status === 'active' && agentOnline(agent_seen) && String(p.device_status ?? '').toLowerCase() !== 'offline' })));
+    res.json(rows.map(({ agent_seen, ...p }) => ({ ...p, online: p.status === 'active' && p.agent_status === 'active' && agentOnline(agent_seen) && !isPrinterStatusBlocking(p.device_status), health: classifyPrinterHealth(p.device_status) })));
   });
   app.patch('/api/v2/edu/printers/:id', managePrinters, async (req, res) => {
     const p = await printer(req), b = req.body;
@@ -224,26 +225,44 @@ export function agentRoutes(app, { db, key }) {
     res.json({ credential: secret, previousValidHours: 24 });
   });
 
+  const readRelease = () => {
+    if (!process.env.AGENT_RELEASE_FILE) return null;
+    try { return JSON.parse(readFileSync(process.env.AGENT_RELEASE_FILE, 'utf8')); } catch { return null; }
+  };
+  const recordHealthTransition = async (tx, { orgId, agentId, printerId, previousStatus, nextStatus }) => {
+    const prev = classifyPrinterHealth(previousStatus);
+    const next = classifyPrinterHealth(nextStatus);
+    if (prev.state === next.state) return;
+    await tx.query(
+      'INSERT INTO agent_health_events (id,org_id,agent_id,printer_id,kind,data,created) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [randomUUID(), orgId, agentId, printerId, next.blocking ? 'printer.fault' : 'printer.recovered', JSON.stringify({ previous: prev.state, next: next.state, status: nextStatus, label: next.label }), now()]
+    );
+  };
+
   app.get('/api/agent/v2/config', async (req, res) => {
     const printers = await db.query('SELECT id, windows_name, display_name, status, paused FROM printers WHERE agent_id=$1 AND org_id=$2', [req.agent.id, req.agent.org_id]);
     // The signed release the operator published (AGENT_RELEASE_FILE, written by scripts/sign-agent-release.mjs). The server
     // only passes it on; agents verify the signature themselves, so the server cannot make an agent run unsigned code.
-    let release = null;
-    if (process.env.AGENT_RELEASE_FILE) { try { release = JSON.parse(readFileSync(process.env.AGENT_RELEASE_FILE, 'utf8')); } catch { release = null; } }
+    const release = readRelease();
     res.json({ minVersion: MIN_AGENT_VERSION, latestVersion: release?.manifest?.version ?? LATEST_AGENT_VERSION, heartbeatSeconds: 15, maxClaimWaitSeconds: 25, leaseSeconds: LEASE_MS / 1000, printers, ...(release ? { release } : {}) });
   });
 
   app.post('/api/agent/v2/heartbeat', async (req, res) => {
     const version = String(req.body.version ?? '').slice(0, 30);
+    const release = readRelease();
     await db.transaction(async tx => {
       if (version) await tx.query('UPDATE agents SET version=$1 WHERE id=$2', [version, req.agent.id]);
       for (const item of (Array.isArray(req.body.printers) ? req.body.printers : []).slice(0, 50)) {
-        await tx.query('UPDATE printers SET device_status=$1, last_seen=$2 WHERE id=$3 AND agent_id=$4 AND org_id=$5', [String(item.status ?? '').slice(0, 40), now(), String(item.id ?? ''), req.agent.id, req.agent.org_id]);
+        const id = String(item.id ?? ''), status = String(item.status ?? '').slice(0, 40);
+        const [prev] = await tx.query('SELECT device_status FROM printers WHERE id=$1 AND agent_id=$2 AND org_id=$3', [id, req.agent.id, req.agent.org_id]);
+        if (!prev) continue;
+        await tx.query('UPDATE printers SET device_status=$1, last_seen=$2 WHERE id=$3 AND agent_id=$4 AND org_id=$5', [status, now(), id, req.agent.id, req.agent.org_id]);
+        await recordHealthTransition(tx, { orgId: req.agent.org_id, agentId: req.agent.id, printerId: id, previousStatus: prev.device_status, nextStatus: status });
       }
     });
     await renewLeases(db, req.agent);
     const outdated = Boolean(version) && version.localeCompare(MIN_AGENT_VERSION, undefined, { numeric: true }) < 0;
-    res.json({ ok: true, updateRequired: outdated, latestVersion: LATEST_AGENT_VERSION });
+    res.json({ ok: true, updateRequired: outdated, latestVersion: release?.manifest?.version ?? LATEST_AGENT_VERSION });
   });
 
   // Discovery report. New printers join the organization's default pool automatically, so a one-printer college
@@ -254,17 +273,21 @@ export function agentRoutes(app, { db, key }) {
       const poolId = await ensureDefaultPool(tx, req.agent.org_id), result = [];
       for (const item of list) {
         const name = item.name.trim().slice(0, 200), connection = item.connection === 'network' ? 'network' : 'usb';
+        const status = String(item.status ?? '').slice(0, 40);
         let [existing] = await tx.query('SELECT * FROM printers WHERE org_id=$1 AND agent_id=$2 AND windows_name=$3', [req.agent.org_id, req.agent.id, name]);
         if (!existing) {
           const id = randomUUID();
           await tx.query('INSERT INTO printers (id,org_id,agent_id,windows_name,display_name,cap_color,cap_duplex,cap_source,connection_class,device_status,last_seen,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',
-            [id, req.agent.org_id, req.agent.id, name, name.slice(0, 100), flag(item.color), flag(item.duplex), 'driver', connection, String(item.status ?? '').slice(0, 40), now(), now()]);
+            [id, req.agent.org_id, req.agent.id, name, name.slice(0, 100), flag(item.color), flag(item.duplex), 'driver', connection, status, now(), now()]);
           await tx.query('INSERT INTO pool_members (pool_id,printer_id) VALUES ($1,$2)', [poolId, id]);
+          await recordHealthTransition(tx, { orgId: req.agent.org_id, agentId: req.agent.id, printerId: id, previousStatus: '', nextStatus: status });
           existing = { id };
         } else if (existing.cap_source !== 'admin') {
-          await tx.query('UPDATE printers SET cap_color=$1, cap_duplex=$2, cap_source=$3, connection_class=$4, device_status=$5, last_seen=$6 WHERE id=$7', [flag(item.color), flag(item.duplex), 'driver', connection, String(item.status ?? '').slice(0, 40), now(), existing.id]);
+          await tx.query('UPDATE printers SET cap_color=$1, cap_duplex=$2, cap_source=$3, connection_class=$4, device_status=$5, last_seen=$6 WHERE id=$7', [flag(item.color), flag(item.duplex), 'driver', connection, status, now(), existing.id]);
+          await recordHealthTransition(tx, { orgId: req.agent.org_id, agentId: req.agent.id, printerId: existing.id, previousStatus: existing.device_status, nextStatus: status });
         } else {
-          await tx.query('UPDATE printers SET connection_class=$1, device_status=$2, last_seen=$3 WHERE id=$4', [connection, String(item.status ?? '').slice(0, 40), now(), existing.id]);
+          await tx.query('UPDATE printers SET connection_class=$1, device_status=$2, last_seen=$3 WHERE id=$4', [connection, status, now(), existing.id]);
+          await recordHealthTransition(tx, { orgId: req.agent.org_id, agentId: req.agent.id, printerId: existing.id, previousStatus: existing.device_status, nextStatus: status });
         }
         result.push({ id: existing.id, name });
       }

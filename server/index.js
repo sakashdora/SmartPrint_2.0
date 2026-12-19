@@ -1,42 +1,42 @@
 import express from 'express';
 import { randomUUID, createHmac, timingSafeEqual } from 'node:crypto';
-import { createGzip } from 'node:zlib';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import QRCode from 'qrcode';
 import { openDatabase } from './db.js';
 import { createReadCache } from './read-cache.js';
-import { token, digest, hashPassword, checkPassword, loadKey, encrypt, decrypt, mfaPolicy, clientIp } from './security.js';
+import { token, digest, hashPassword, loadKey, encrypt } from './security.js';
 import { evaluateDevice, shopPrinterAvailability, describeAbilities, stationReadiness } from './printer-health.js';
 import { sendPrintEmail } from './mailer.js';
 import { detectManufacturer } from './printer-capabilities.js';
 import { price, validateOptions } from './print-options.js';
 import { configuration } from './config.js';
 import { authRoutes } from './auth.js';
-import { limitRate } from './security.js';
 import { processDocument, localProcess, supportsLocalPreparation } from './process-client.js';
-import { deviceRoutes, sweepLeases, queuePreparation } from './devices.js';
+import { deviceRoutes, queuePreparation } from './devices.js';
 import { paymentRoutes } from './payments.js';
 import { shopFinance } from './shop-finance.js';
-import { notificationRoutes, createNotification } from './notifications.js';
+import { notificationRoutes, createNotification, notifyOrderUpdate, closeAllStreams } from './notifications.js';
 import { uploadRoutes, resolveUploads, sendPdf } from './uploads.js';
 import { getIdempotentResult, saveIdempotentResult } from './idempotency.js';
-import { requestLogger, logEvent } from './logger.js';
+import { requestLogger } from './logger.js';
 import { applyMigrations } from './migrations.js';
 import { platformRoutes } from './platform.js';
 import { fieldWorkerRoutes, syncShopProgressFromEvent } from './field-workers.js';
 import { agentRoutes } from './agents.js';
 import { eduRoutes } from './edu.js';
-import { offlineRoutes, sweepReservations } from './offline.js';
+import { offlineRoutes } from './offline.js';
 import { topupWebhook, topupRoutes } from './topups.js';
-import { monitoringRoutes, runMonitoring } from './monitoring.js';
-import { webhookRoutes, runDeliveries } from './webhooks.js';
-import { configureStorage, sweepObjectStore, saveShopDocument, readShopDocumentBytes, deleteShopDocument, deleteExternalObjectKeys } from './storage.js';
-import { sweepAttempts } from './queue.js';
+import { monitoringRoutes } from './monitoring.js';
+import { webhookRoutes } from './webhooks.js';
+import { configureStorage, saveShopDocument, readShopDocumentBytes, deleteShopDocument, deleteExternalObjectKeys } from './storage.js';
 import { createBusinessOrg, backfillBusinessOrgs } from './orgs.js';
+import { razorpayBreaker } from './circuit-breaker.js';
+import { gzipMiddleware, securityAndSessionMiddleware, errorHandlerMiddleware } from './http-middleware.js';
+import { createMaintenance } from './maintenance.js';
 
 const now = () => new Date().toISOString();
-const fail = (status, message) => Object.assign(new Error(message), { status });
+const fail = (status, message, code) => Object.assign(new Error(message), { status, ...(code ? { code } : {}) });
 export async function createApp({ database, seed = true } = {}) {
   const config = configuration();
   // A developer machine whose .env points at the real database writes real customer data. Say so loudly.
@@ -44,8 +44,12 @@ export async function createApp({ database, seed = true } = {}) {
     try {
       const host = new URL(process.env.DATABASE_URL).hostname;
       if (!['localhost', '127.0.0.1', '::1', 'db'].includes(host)) {
-        console.warn(`[SmartPrint DB] WARNING: this non-production server is using the remote database "${host}". Anything you do here changes that database. Use a separate Neon branch for development and testing.`);
-        if (process.env.REFUSE_REMOTE_DB_IN_DEV === 'true') throw new Error('REFUSE_REMOTE_DB_IN_DEV is set: not starting a development server against a remote database.');
+        const allowProd = process.env.ALLOW_PROD_DB === '1';
+        const refuseDev = process.env.REFUSE_REMOTE_DB_IN_DEV === 'true';
+        if (!allowProd) {
+          console.warn(`[SmartPrint DB] WARNING: this non-production server is using the remote database "${host}". Anything you do here changes that database. Use a separate Neon branch for development and testing, or set ALLOW_PROD_DB=1 to acknowledge.`);
+          if (refuseDev) throw new Error('REFUSE_REMOTE_DB_IN_DEV is set: not starting a development server against a remote database. Set ALLOW_PROD_DB=1 to override.');
+        }
       }
     } catch (error) { if (/REFUSE_REMOTE_DB_IN_DEV/.test(error.message)) throw error; }
   }
@@ -78,199 +82,10 @@ export async function createApp({ database, seed = true } = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.use(requestLogger);
-  app.use((req, res, next) => {
-    const accept = String(req.headers['accept-encoding'] || '');
-    if (req.method === 'HEAD' || !/\bgzip\b/i.test(accept)) return next();
-    let decided = false;
-    let gzip = null;
-    const origWriteHead = res.writeHead.bind(res);
-    const origWrite = res.write.bind(res);
-    const origEnd = res.end.bind(res);
-    const decide = (firstLen = 0) => {
-      if (decided) return;
-      decided = true;
-      if (res.statusCode === 204 || res.statusCode === 206 || res.statusCode === 304) return;
-      if (res.getHeader('content-encoding')) return;
-      const ct = String(res.getHeader('content-type') || '');
-      if (/^text\/event-stream\b/i.test(ct)) return;
-      if (!/^(text\/|application\/(json|javascript|ecmascript|wasm|xml)|image\/svg\+xml)/i.test(ct)) return;
-      const cl = Number(res.getHeader('content-length'));
-      if (Number.isFinite(cl) && cl > 0 && cl < 1024) return;
-      if (!Number.isFinite(cl) && firstLen > 0 && firstLen < 1024) return;
-      res.removeHeader('content-length');
-      const etag = res.getHeader('etag');
-      if (typeof etag === 'string' && !etag.startsWith('W/')) res.setHeader('etag', `W/${etag}`);
-      res.setHeader('Content-Encoding', 'gzip');
-      const prevVary = res.getHeader('vary');
-      res.setHeader('Vary', prevVary ? `${prevVary}, Accept-Encoding` : 'Accept-Encoding');
-      gzip = createGzip({ level: 4, chunkSize: 32 * 1024 });
-      const onResDrain = () => { if (gzip) gzip.resume(); };
-      res.on('drain', onResDrain);
-      gzip.on('data', chunk => {
-        if (!origWrite(chunk)) gzip.pause();
-      });
-      gzip.on('drain', () => res.emit('drain'));
-      gzip.on('end', () => {
-        res.removeListener('drain', onResDrain);
-        origEnd();
-      });
-      gzip.on('error', () => {
-        res.removeListener('drain', onResDrain);
-        gzip = null;
-        origEnd();
-      });
-    };
-    res.writeHead = function (statusCode, reasonPhrase, headers) {
-      if (typeof reasonPhrase === 'object' && reasonPhrase !== null) { headers = reasonPhrase; reasonPhrase = undefined; }
-      res.statusCode = statusCode;
-      if (headers) for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
-      decide(Number(res.getHeader('content-length')) || 2048);
-      return origWriteHead(statusCode, reasonPhrase);
-    };
-    res.write = function (chunk, encoding, cb) {
-      if (!decided) decide(chunk ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8') : 0);
-      if (gzip) return gzip.write(chunk, encoding, cb);
-      return origWrite(chunk, encoding, cb);
-    };
-    res.end = function (chunk, encoding, cb) {
-      if (!decided) decide(chunk ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8') : 0);
-      if (gzip) {
-        if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-        if (cb) gzip.once('end', cb);
-        if (chunk) gzip.write(chunk, encoding);
-        gzip.end();
-        return res;
-      }
-      return origEnd(chunk, encoding, cb);
-    };
-    next();
-  });
+  app.use(gzipMiddleware());
   if (config.production) app.set('trust proxy', 1);
 
-  app.use(async (req, res, next) => {
-    res.set({
-      'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'DENY',
-      'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; frame-src 'self' blob: https://api.razorpay.com https://checkout.razorpay.com; connect-src 'self' https://api.razorpay.com https://checkout.razorpay.com http://127.0.0.1:17631 http://localhost:17631; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-    });
-    if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
-    if (config.production) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.path !== '/api/payments/webhook' && !req.path.startsWith('/api/device/') && !req.path.startsWith('/api/connector/') && !req.path.startsWith('/api/agent/') && !req.path.startsWith('/api/v2/payments/webhook/')) {
-      let origin = req.headers.origin;
-      if (!origin && req.headers.referer) {
-        try { origin = new URL(req.headers.referer).origin; } catch {}
-      }
-      if (config.production && !origin) {
-        const secFetchSite = req.headers['sec-fetch-site'];
-        if (secFetchSite !== 'same-origin') return next(fail(403, 'Request origin is not allowed.'));
-      }
-      if (origin) {
-        const allowed = new Set([config.origin]);
-        if (req.headers.host) {
-          const proto = req.headers['x-forwarded-proto'] || (req.secure || config.production ? 'https' : 'http');
-          allowed.add(`${proto}://${req.headers.host}`);
-          allowed.add(`https://${req.headers.host}`);
-          if (!config.production) allowed.add(`http://${req.headers.host}`);
-        }
-        if (!config.production) {
-          allowed.add('http://localhost:3000');
-          allowed.add('http://127.0.0.1:3000');
-          allowed.add('http://localhost:' + (process.env.PORT || 3000));
-          allowed.add('http://127.0.0.1:' + (process.env.PORT || 3000));
-        }
-        if (process.env.PUBLIC_BASE_URL) {
-          try { allowed.add(new URL(process.env.PUBLIC_BASE_URL).origin); } catch {}
-        }
-        for (const hostVar of ['RENDER_EXTERNAL_HOSTNAME', 'KOYEB_PUBLIC_DOMAIN', 'RAILWAY_PUBLIC_DOMAIN', 'RAILWAY_STATIC_URL', 'VERCEL_URL', 'VERCEL_PROJECT_PRODUCTION_URL', 'CF_PAGES_URL']) {
-          if (process.env[hostVar]) allowed.add(`https://${process.env[hostVar]}`);
-        }
-        if (process.env.CLOUDFLARE_TUNNEL_URL) {
-          try { allowed.add(new URL(process.env.CLOUDFLARE_TUNNEL_URL).origin); } catch {}
-        }
-        if (!allowed.has(origin)) return next(fail(403, 'Request origin is not allowed.'));
-      }
-    }
-
-    const sessionId = req.headers.cookie ? req.headers.cookie.split(';').map(c => c.trim()).find(v => v.startsWith('sp_session='))?.slice(11) : null;
-    if (sessionId) {
-      req.sessionId = digest(sessionId);
-      const cachedAuth = await readCache.remember(`session:${req.sessionId}`, async () => {
-        const [row] = await db.query(
-          `SELECT u.*, s.mfa, s.last_seen, s.expires AS session_expires,
-                  sh.id AS _shop_id, sh.owner_id AS _shop_owner_id, sh.slug AS _shop_slug,
-                  sh.name AS _shop_name, sh.location AS _shop_location, sh.status AS _shop_status,
-                  sh.bw AS _shop_bw, sh.color AS _shop_color, sh.version AS _shop_version,
-                  sh.organization_id AS _shop_organization_id
-           FROM sessions s
-           JOIN users u ON u.id=s.user_id
-           LEFT JOIN shops sh ON sh.owner_id=u.id
-           WHERE s.id=$1 AND s.expires>$2`,
-          [req.sessionId, now()]
-        );
-        return row || null;
-      }, { tags: row => (row ? [`user:${row.id}`, ...(row._shop_id ? [`shop:${row._shop_id}`] : [])] : []), ttlMs: 4500 });
-      const user = cachedAuth && (!cachedAuth.session_expires || cachedAuth.session_expires > now()) ? { ...cachedAuth } : null;
-      // Administrator accounts (platform admins and institution/department administrators) are signed out after a period
-      // of inactivity. Shop owners, staff and students keep the plain 8-hour session, exactly as before. Activity is
-      // written at most once a minute, and the role lookup only happens when a session has already been idle that long.
-      const idleMs = Number(process.env.ADMIN_IDLE_MINUTES || 60) * 60000;
-      let expired = false;
-      if (user && user.last_seen && Date.now() - Date.parse(user.last_seen) > idleMs) {
-        expired = user.role === 'admin' || (await db.query("SELECT 1 FROM memberships WHERE user_id=$1 AND role IN ('institution_admin','department_admin')", [user.id])).length > 0;
-      }
-      if (expired) {
-        readCache.invalidateSession(req.sessionId);
-        await db.query('DELETE FROM sessions WHERE id=$1', [req.sessionId]);
-      } else if (user) {
-        if (!user.last_seen || Date.now() - Date.parse(user.last_seen) > 60000) {
-          if (cachedAuth) cachedAuth.last_seen = now();
-          db.query('UPDATE sessions SET last_seen=$1 WHERE id=$2', [now(), req.sessionId]).catch(() => {});
-        }
-        delete user.password;
-        if (user.status === 'suspended' || user.status === 'disabled') {
-          req.user = null;
-        } else {
-          const policy = mfaPolicy(user, user.mfa, config.production);
-          if (user.role === 'owner' && user._shop_id) {
-            req._shop = {
-              id: user._shop_id,
-              owner_id: user._shop_owner_id,
-              slug: user._shop_slug,
-              name: user._shop_name,
-              location: user._shop_location,
-              status: user._shop_status,
-              bw: (user._shop_bw ?? null) !== null ? Number(user._shop_bw) : user._shop_bw,
-              color: (user._shop_color ?? null) !== null ? Number(user._shop_color) : user._shop_color,
-              version: (user._shop_version ?? null) !== null ? Number(user._shop_version) : user._shop_version,
-              organization_id: user._shop_organization_id ?? null
-            };
-          }
-          req.user = { id: user.id, email: user.email, role: user.role, status: user.status || 'active', shopStatus: req._shop?.status || null, mfa: Boolean(user.mfa), mfaRequired: policy.mfaRequired, ...(policy.graceEnds ? { mfaGraceEnds: policy.graceEnds } : {}) };
-        }
-      }
-    }
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && readCache.enabled) {
-      res.on('finish', () => {
-        if (res.statusCode >= 500) return;
-        if (req.sessionId && (req.path.startsWith('/api/auth/') || req.path === '/api/me')) readCache.invalidateSession(req.sessionId);
-        if (req.user?.id) readCache.invalidateUser(req.user.id);
-        if (req._shop?.id) readCache.invalidateShop(req._shop.id);
-        const targetShopId = req.headers['x-shop-id'] || /^\/api\/admin\/shops\/([^/]+)/.exec(req.path)?.[1];
-        if (targetShopId) readCache.invalidateShop(String(targetShopId));
-        if (req.path.startsWith('/api/admin/') || req.path.startsWith('/api/owner/') || req.path.startsWith('/api/field-workers')) {
-          readCache.invalidateAdmin();
-        }
-      });
-    }
-    const callerIp = clientIp(req);
-    if (['POST', 'PUT', 'DELETE'].includes(req.method) && !req.path.startsWith('/api/device/') && !req.path.startsWith('/api/agent/') && !req.path.startsWith('/api/v2/edu/') && !req.path.startsWith('/api/v2/payments/webhook/') && req.path !== '/api/payments/webhook' && !req.path.includes('/chunks/')) await limitRate(db, 'mutations', callerIp, 120);
-    // Institution users share campus network addresses, so their writes are limited per person instead of per address.
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.path.startsWith('/api/v2/edu/') && req.user) await limitRate(db, 'edu-mutations', req.user.id, 240);
-    if (req.path === '/api/quotes' || req.path === '/api/uploads') await limitRate(db, 'uploads', callerIp, 60, 900);
-    if (req.path.startsWith('/api/auth/')) await limitRate(db, 'auth', callerIp, 40, 900);
-    next();
-  });
+  app.use(securityAndSessionMiddleware({ db, readCache, config, fail }));
   const requireRole = (...roles) => (req, res, next) => !req.user ? next(fail(401, 'Please sign in.')) : req.user.mfaRequired ? next(fail(403, 'Set up your authenticator before using this workspace.')) : !roles.includes(req.user.role) ? next(fail(403, 'This action is not available for your account.')) : next();
   const audit = (tx, actor, action, target) => tx.query('INSERT INTO audit (id,actor,action,target,created) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), actor, action, target, now()]);
   const finance = shopFinance({ db, config, audit });
@@ -317,12 +132,14 @@ export async function createApp({ database, seed = true } = {}) {
     }
     readCache.invalidateShop(order.shop_id);
     readCache.invalidateAdmin();
+    notifyOrderUpdate(order.id, { status: targetStatus, payment: 'paid' });
     return targetStatus === 'queued';
   };
   const dispatchPaidOrder = async order => {
     if (!order?.id || !order?.shop_id) return;
     readCache.invalidateShop(order.shop_id);
     notifyShopJobReady(order.shop_id);
+    notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' });
     let parsed = {};
     try { parsed = typeof order.options === 'string' ? JSON.parse(order.options) : (order.options || {}); } catch {}
     const fileName = parsed.file_name || order.file_name || 'document.pdf';
@@ -352,6 +169,7 @@ export async function createApp({ database, seed = true } = {}) {
                 await audit(tx, 'system', 'print.email_dispatched', order.id);
               }
             });
+            notifyOrderUpdate(order.id, { status: 'awaiting_confirmation' });
           }
         }
       } catch (err) {
@@ -440,7 +258,7 @@ export async function createApp({ database, seed = true } = {}) {
   let notifyShopJobReady = () => {};
   authRoutes(app, db, key, config);
   uploadRoutes(app, db, key);
-  const deviceApi = deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance: () => maintain(), onProgress: evt => { if (evt?.shopId) readCache.invalidateShop(evt.shopId); return syncShopProgressFromEvent(db, evt); }, readCache });
+  const deviceApi = deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance: () => maint.maintain(), onProgress: evt => { if (evt?.shopId) readCache.invalidateShop(evt.shopId); return syncShopProgressFromEvent(db, evt); }, readCache });
   if (deviceApi?.notifyShopJobReady) notifyShopJobReady = deviceApi.notifyShopJobReady;
   paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit, onOrderQueued: shopId => { readCache.invalidateShop(shopId); notifyShopJobReady(shopId); } });
   notificationRoutes(app, {
@@ -598,14 +416,16 @@ export async function createApp({ database, seed = true } = {}) {
       }
       const marker = `creating:${randomUUID()}`;
       const transfers = await finance.claimCheckout(order, marker);
-      const response = await fetch('https://api.razorpay.com/v1/orders', {
-        method: 'POST',
-        headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ amount: order.amount, currency: 'INR', receipt: order.id, ...(transfers ? { transfers } : {}) }),
-        signal: AbortSignal.timeout(15000)
-      });
-      if (!response.ok) throw fail(503, 'Payment setup needs reconciliation. Contact the shop; do not pay twice.');
-      const provider = await response.json();
+      const provider = await razorpayBreaker.exec(async () => {
+        const response = await fetch('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount: order.amount, currency: 'INR', receipt: order.id, ...(transfers ? { transfers } : {}) }),
+          signal: AbortSignal.timeout(15000)
+        });
+        if (!response.ok) throw Object.assign(fail(503, 'Payment setup needs reconciliation. Contact the shop; do not pay twice.'), { upstreamStatus: response.status });
+        return response.json();
+      }, { isFailure: err => !err.upstreamStatus || err.upstreamStatus >= 500 || err.upstreamStatus === 429 });
       if (typeof provider.id !== 'string' || !/^order_[a-zA-Z0-9_]+$/.test(provider.id) ||
           provider.amount !== order.amount || provider.currency !== 'INR' || provider.receipt !== order.id) {
         throw fail(503, 'Payment setup could not be verified.');
@@ -726,8 +546,8 @@ export async function createApp({ database, seed = true } = {}) {
     res.json({ ...publicOrder(order), ...status, queue_position: queuePosition });
   });
   app.post('/api/orders/:id/payment', async (req, res) => {
-    const [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2 AND payment='pending' AND status='awaiting_payment'", [req.params.id, digest(bearer(req))]);
-    if (!order) throw fail(404, 'Payable order not found.');
+    const [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2 AND method='online' AND payment='pending' AND status='awaiting_payment'", [req.params.id, digest(bearer(req))]);
+    if (!order) throw fail(404, 'Payable online order not found.', 'order.not_payable_online');
     res.json(await prepareRazorpayOrder(order));
   });
   app.post('/api/orders/:id/payment/verify', async (req, res) => {
@@ -758,11 +578,14 @@ export async function createApp({ database, seed = true } = {}) {
     // Checkout signs successful authorizations. Only a captured payment can release a print job.
     let payment;
     try {
-      const response = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
-        headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}` },
-        signal: AbortSignal.timeout(10000)
+      payment = await razorpayBreaker.exec(async () => {
+        const response = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
+          headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}` },
+          signal: AbortSignal.timeout(10000)
+        });
+        if (response.status >= 500 || response.status === 429) throw Object.assign(new Error(`Razorpay ${response.status}`), { status: 503 });
+        return response.ok ? response.json() : null;
       });
-      if (response.ok) payment = await response.json();
     } catch {
       throw fail(503, 'Razorpay could not confirm the payment. Check again shortly.');
     }
@@ -872,7 +695,7 @@ export async function createApp({ database, seed = true } = {}) {
     const shop = await ownerShop(req), { bw, color } = req.body;
     if (![bw, color].every(n => Number.isInteger(n) && n >= 1 && n <= 100000)) throw fail(400, 'Prices must be ₹0.01–₹1,000 per side.');
     await db.transaction(async tx => { await tx.query('UPDATE shops SET bw=$1,color=$2,version=version+1 WHERE id=$3', [bw, color, shop.id]); await audit(tx, req.user.id, 'prices.updated', shop.id); });
-    qrCache.delete(shop.id);
+    for (const k of qrCache.keys()) if (k.startsWith(`${shop.id}:`)) qrCache.delete(k);
     await syncShopProgressFromEvent(db, { shopId: shop.id, actorId: req.user.id, event: 'pricing_qr', detail: `B&W ₹${(bw / 100).toFixed(2)}, Color ₹${(color / 100).toFixed(2)}` });
     res.json({ ok: true });
   });
@@ -913,6 +736,7 @@ export async function createApp({ database, seed = true } = {}) {
       if (order.method === 'online') await finance.syncLedger(tx, order.id);
     });
     deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    notifyOrderUpdate(order.id, { status: 'completed', deleted_at: now() });
     if (order.file_name === 'SmartPrint_Diagnostic_Test.pdf') {
       await syncShopProgressFromEvent(db, { shopId: order.shop_id, actorId: req.user.id, event: 'test_print_passed', orderId: order.id, deviceId: order.target_device_id, detail: 'Diagnostic test print confirmed' });
     }
@@ -955,6 +779,7 @@ export async function createApp({ database, seed = true } = {}) {
       await audit(tx, req.user.id, 'cash.collected', order.id);
     });
     notifyShopJobReady(order.shop_id);
+    notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' });
     createNotification(db, {
       shopId: order.shop_id,
       orderId: order.id,
@@ -985,6 +810,7 @@ export async function createApp({ database, seed = true } = {}) {
       throw fail(409, 'Only a paid queued order with an available file can start.');
     }
     await audit(db, req.user.id, 'print.started', order.id);
+    notifyOrderUpdate(order.id, { status: 'printing' });
     createNotification(db, {
       shopId: order.shop_id,
       orderId: order.id,
@@ -1092,7 +918,7 @@ export async function createApp({ database, seed = true } = {}) {
     setHeaders: (res, filePath) => {
       if (/\.html$/.test(filePath) || /[\\/](sw\.js|manifest\.json)$/.test(filePath)) {
         res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-      } else if (/\.(js|css)$/.test(filePath)) {
+      } else if (/\.(m?js|css)$/.test(filePath)) {
         const hasVersion = /\?v=/.test(res.req?.originalUrl || '');
         res.setHeader(
           'Cache-Control',
@@ -1106,86 +932,42 @@ export async function createApp({ database, seed = true } = {}) {
   const publicIndex = resolve(fileURLToPath(new URL('../public/index.html', import.meta.url)));
   app.get(/^\/(workspace|login)(\/.*)?$/, (req, res) => res.sendFile(publicIndex));
   app.get(/^\/(privacy|terms|refund-policy|contact)(\/.*)?$/, (req, res) => res.sendFile(publicIndex));
-  const cleanup = async () => {
-    const deletedKeys = [];
-    await db.transaction(async tx => {
-      const expiredChunks = await tx.query('SELECT uc.object_key FROM upload_chunks uc JOIN uploads u ON u.id=uc.upload_id WHERE u.expires<=$1 AND uc.object_key IS NOT NULL', [now()]);
-      for (const row of expiredChunks) deletedKeys.push(row.object_key);
-      await tx.query('DELETE FROM uploads WHERE expires<=$1', [now()]);
-      await tx.query('DELETE FROM preparations WHERE expires<=$1', [now()]);
-      const expired = await tx.query('SELECT id, object_key FROM documents WHERE expires<=$1', [now()]);
-      for (const doc of expired) {
-        if (doc.object_key) deletedKeys.push(doc.object_key);
-        await tx.query("UPDATE orders SET status='expired',deleted_at=$1 WHERE document_id=$2 AND status<>'completed'", [now(), doc.id]);
-        await tx.query('DELETE FROM documents WHERE id=$1', [doc.id]); await audit(tx, 'cleanup', 'file.expired.deleted', doc.id);
-      }
-      // A quote lives 15 minutes but its prepared document used to live 24 hours even when nobody ordered it,
-      // so anonymous quotes could fill a shop's storage quota for a day. Once every quote of a document has
-      // expired (plus a grace period that covers an order being written at the expiry instant) and no order
-      // refers to it, the document is deleted. Documents without quotes (owner test pages and remote prints
-      // always have an order) are never touched here.
-      const grace = new Date(Date.now() - 5 * 60000).toISOString();
-      const unquoted = await tx.query('SELECT id, object_key FROM documents WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id) AND NOT EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id AND q.expires>$1) AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.document_id=documents.id)', [grace]);
-      for (const doc of unquoted) if (doc.object_key) deletedKeys.push(doc.object_key);
-      await tx.query('DELETE FROM documents WHERE EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id) AND NOT EXISTS (SELECT 1 FROM quotes q WHERE q.document_id=documents.id AND q.expires>$1) AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.document_id=documents.id)', [grace]);
-      // Housekeeping for tables that otherwise grow forever. payment_events, orders, transactions, order_history
-      // and audit are deliberately kept: they are financial evidence or dedupe records.
-      await tx.query('DELETE FROM quotes WHERE expires<=$1', [new Date(Date.now() - 7 * 86400000).toISOString()]);
-      await tx.query('DELETE FROM idempotency_keys WHERE expires<=$1', [now()]);
-      await tx.query('UPDATE stored_objects SET payload=$1, deleted_at=$2 WHERE expires<=$2 AND deleted_at IS NULL', [Buffer.alloc(0), now()]); // bucket copies are removed by sweepObjectStore
-      await tx.query('DELETE FROM email_outbox WHERE created<=$1', [new Date(Date.now() - 14 * 86400000).toISOString()]);
-      await tx.query('DELETE FROM auth_tokens WHERE expires<=$1', [new Date(Date.now() - 86400000).toISOString()]);
-      await tx.query('DELETE FROM invitations WHERE expires<=$1 AND used_at IS NULL', [new Date(Date.now() - 30 * 86400000).toISOString()]);
-      await tx.query('DELETE FROM notifications WHERE created<=$1', [new Date(Date.now() - 90 * 86400000).toISOString()]);
-    });
-    deleteExternalObjectKeys(deletedKeys).catch(() => {});
-  };
-  const maintainIntervalMs = Math.max(60000, Number(process.env.SMARTPRINT_MAINTAIN_INTERVAL_MS || 120000));
-  const maintain = async () => {
-    const isPg = Boolean(db.kind?.includes('PostgreSQL'));
-    if (isPg) {
-      const [lock] = await db.query('SELECT pg_try_advisory_lock(74619201) AS acquired').catch(() => [{ acquired: true }]);
-      if (lock && lock.acquired === false) return;
-    }
-    try {
-      await cleanup(); await sweepLeases(db); await sweepAttempts(db); await sweepReservations(db).catch(error => console.warn('[Offline] reservation sweep failed:', error.message)); await sweepObjectStore(db).catch(error => console.warn('[Storage] sweep failed:', error.message)); await runMonitoring(db).catch(error => console.warn('[Monitoring] run failed:', error.message)); await runDeliveries(db).catch(error => console.warn('[Webhooks] delivery run failed:', error.message)); await db.query('DELETE FROM sessions WHERE expires<=$1', [now()]); await db.query('DELETE FROM rate_limits WHERE expires<=$1', [now()]); await db.query("INSERT INTO worker_status (id,last_success) VALUES ('cleanup',$1) ON CONFLICT(id) DO UPDATE SET last_success=$1", [now()]);
-    } finally {
-      if (isPg) await db.query('SELECT pg_advisory_unlock(74619201)').catch(() => {});
+  const maint = createMaintenance({ db, finance, collect, audit });
+  maint.attachRoutes(app);
+  app.use(errorHandlerMiddleware());
+  await maint.start();
+  return {
+    app,
+    db,
+    cleanup: maint.cleanup,
+    close: async () => {
+      maint.stop();
+      closeAllStreams();
+      await db.close();
     }
   };
-  const reconcileFinance = async () => {
-    await finance.reconcileDue(collect).catch(() => console.warn('[Payments] Reconciliation will retry on the next cycle.'));
-    await finance.processPayouts().catch(() => console.warn('[Payouts] The next maintenance cycle will check for work.'));
-    await finance.reconcileSettlements().catch(() => console.warn('[Payments] Settlement reporting will retry on the next cycle.'));
-  };
-  app.get('/maintenance', async (req, res) => { if (!process.env.CRON_SECRET || digest(req.headers.authorization || '') !== digest(`Bearer ${process.env.CRON_SECRET}`)) return res.sendStatus(401); await maintain(); res.json({ ok: true }); });
-  app.get('/readyz', async (req, res) => { const [row] = await db.query("SELECT last_success FROM worker_status WHERE id='cleanup'"); const ready = row && Date.now() - Date.parse(row.last_success) < Math.max(180000, maintainIntervalMs * 2); res.status(ready ? 200 : 503).json({ ready: Boolean(ready) }); });
-  app.use((error, req, res, next) => {
-    if (res.headersSent) return next(error);
-    const status = error.status ?? (error.type === 'entity.too.large' ? 413 : 500);
-    if (status === 500) console.error('Request failed:', error);
-    res.status(status).json({ error: status === 500 ? 'Something went wrong. Please try again.' : error.message, ...(status < 500 && /^[a-z]+\.[a-z_]+$/.test(String(error.code ?? '')) ? { code: error.code } : {}) });
-  });
-  const timer = setInterval(() => {
-    maintain().catch(() => console.error('Maintenance failed; check database and cleanup alerts.'));
-    reconcileFinance();
-  }, maintainIntervalMs);
-  timer.unref();
-  if (process.env.VERCEL) {
-    maintain().catch(error => console.warn('[SmartPrint] Initial serverless maintenance sweep deferred:', error.message));
-  } else {
-    await maintain();
-  }
-  reconcileFinance();
-  return { app, db, cleanup, close: async () => { clearInterval(timer); await db.close(); } };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { app } = await createApp();
+  const { app, close } = await createApp();
   const port = Number(process.env.PORT || 3000);
   const host = process.env.HOST || '0.0.0.0';
   const server = app.listen(port, host, () => {
     console.log(`SmartPrint listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port} (${host}:${port})`);
   });
+  let shuttingDown = false;
+  const shutdown = signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[SmartPrint] Received ${signal}, draining connections...`);
+    closeAllStreams();
+    const force = setTimeout(() => process.exit(1), 10000);
+    force.unref();
+    server.close(async () => {
+      try { await close(); } catch {}
+      process.exit(0);
+    });
+  };
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => shutdown(sig));
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
       console.error(`FATAL: Port ${port} is already in use by another process. Please stop the conflicting process or set PORT=<other_port>.`);

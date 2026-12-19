@@ -16,7 +16,7 @@ const PAUSE_SELECTOR = [
 ].join(',');
 
 // Short polling works across instances and mobile browsers; cancels cleanly on tab switch.
-export function watchUpdates(load, initial, changed, milliseconds = 5000) {
+export function watchUpdates(load, initial, changed, milliseconds = 5000, { onStop = null } = {}) {
   stopUpdates();
   let cancelled = false;
   let timer = null;
@@ -70,5 +70,6 @@ export function watchUpdates(load, initial, changed, milliseconds = 5000) {
     clearTimeout(timer);
     activeAbort?.abort();
     document?.removeEventListener?.('visibilitychange', onVisible);
+    try { onStop?.(); } catch {}
   };
 }

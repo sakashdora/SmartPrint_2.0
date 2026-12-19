@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { encrypt, decrypt, loadKey } from './security.js';
+import { CircuitBreaker } from './circuit-breaker.js';
 
 // Document storage for Education.
 //
@@ -36,13 +37,17 @@ export function signV4({ method, url, headers = {}, payloadHash, region, service
 // ---- S3-compatible client (path-style addressing; works with AWS, R2, MinIO) ---------------------------------------
 export function s3Client({ endpoint, bucket, region = 'auto', accessKeyId, secretAccessKey, fetchImpl = fetch }) {
   const objectUrl = key => `${endpoint.replace(/\/+$/, '')}/${bucket}/${key.split('/').map(encode).join('/')}`;
-  const send = async (method, key, body) => {
+  const breaker = new CircuitBreaker({ name: 'Object Store', failureThreshold: 5, cooldownMs: 20000, maxConcurrent: 16 });
+  const send = async (method, key, body) => breaker.exec(async () => {
     const url = objectUrl(key), amzDate = new Date().toISOString().replace(/[-:]|\.\d{3}/g, ''), payloadHash = sha256(body ?? '');
     const headers = { 'x-amz-content-sha256': payloadHash };
     const authorization = signV4({ method, url, headers, payloadHash, region, accessKeyId, secretAccessKey, amzDate });
     const response = await fetchImpl(url, { method, headers: { ...headers, 'x-amz-date': amzDate, Authorization: authorization }, ...(body ? { body } : {}), signal: AbortSignal.timeout(30000) });
+    if (response.status >= 500 || response.status === 429) {
+      throw Object.assign(new Error(`object store ${method} answered ${response.status}`), { status: 503 });
+    }
     return response;
-  };
+  });
   return {
     async put(key, bytes) { const r = await send('PUT', key, bytes); if (!r.ok) throw new Error(`object store PUT answered ${r.status}`); },
     async get(key) { const r = await send('GET', key); if (!r.ok) throw new Error(`object store GET answered ${r.status}`); return Buffer.from(await r.arrayBuffer()); },
@@ -110,8 +115,21 @@ export async function markObjectDeleted(tx, orgId, objectId) {
 export async function sweepObjectStore(db, limit = 100) {
   await db.query("UPDATE stored_objects SET payload=$1, deleted_at=$2 WHERE expires<=$2 AND deleted_at IS NULL", [Buffer.alloc(0), now()]);
   if (config.driver !== 's3') return 0;
-  const rows = await db.query("SELECT id, org_id FROM stored_objects WHERE driver='s3' AND deleted_at IS NOT NULL AND purged_at IS NULL LIMIT $1", [limit]);
   let purged = 0;
+  if (pendingExternalDeletes.size && config.client) {
+    const queued = [...pendingExternalDeletes].slice(0, limit);
+    for (const objectKey of queued) {
+      try {
+        await config.client.delete(objectKey);
+        pendingExternalDeletes.delete(objectKey);
+        purged++;
+      } catch (error) {
+        console.warn('[Storage] Retrying queued shop object delete later:', error.message);
+        break;
+      }
+    }
+  }
+  const rows = await db.query("SELECT id, org_id FROM stored_objects WHERE driver='s3' AND deleted_at IS NOT NULL AND purged_at IS NULL LIMIT $1", [limit]);
   for (const row of rows) {
     try {
       await config.client.delete(`org/${row.org_id}/${row.id}`);
@@ -123,10 +141,17 @@ export async function sweepObjectStore(db, limit = 100) {
 }
 
 // ---- Business shop uploads & documents (Cloudflare R2 / S3 when configured, seamless DB fallback otherwise) --------
-export function deleteExternalObjectKeys(keys = []) {
+const pendingExternalDeletes = new Set();
+export function pendingExternalDeleteCount() { return pendingExternalDeletes.size; }
+export async function deleteExternalObjectKeys(keys = []) {
   const valid = [...new Set((keys || []).filter(Boolean))];
-  if (!valid.length || config.driver !== 's3' || !config.client) return Promise.resolve();
-  return Promise.allSettled(valid.map(objectKey => config.client.delete(objectKey)));
+  if (!valid.length || config.driver !== 's3' || !config.client) return;
+  const results = await Promise.allSettled(valid.map(objectKey => config.client.delete(objectKey)));
+  results.forEach((res, idx) => {
+    if (res.status === 'rejected' && pendingExternalDeletes.size < 2000) {
+      pendingExternalDeletes.add(valid[idx]);
+    }
+  });
 }
 
 export async function saveShopChunk(q, { uploadId, part, sealed }) {

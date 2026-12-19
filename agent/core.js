@@ -1,7 +1,8 @@
 import { mkdirSync, existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv, scryptSync, timingSafeEqual } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { hostname } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { stageRelease, activate, confirm as confirmUpdate, isNewer } from './updater.js';
 
@@ -11,6 +12,7 @@ import { stageRelease, activate, confirm as confirmUpdate, isNewer } from './upd
 //   claim -> download (SHA-256 checked, stored encrypted) -> journal "about_to_submit" -> report `submitted` to the
 //   server -> only after the server accepted that, hand the file to the printer -> report the outcome.
 // If the agent dies at any point, the journal says what is safe:
+//   claimed                      : died before download completed; nothing reached the printer -> fail cleanly & retry
 //   downloaded / about_to_submit : nothing has reached the printer -> ask the server; if it still owns the lease go on,
 //                                  if the attempt was fenced, drop the job (the server already gave it elsewhere)
 //   submitted                    : the printer may have received it -> NEVER print again; report it as uncertain
@@ -18,21 +20,88 @@ import { stageRelease, activate, confirm as confirmUpdate, isNewer } from './upd
 const sha256 = data => createHash('sha256').update(data).digest('hex');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const AGENT_VERSION = '3.0.0';
+const DEFAULT_PRINT_RETRIES_MS = [1000, 2000, 5000, 10000];
 
 // ---- secrets at rest ---------------------------------------------------------------------------------------------
-// On Windows the credential and the cache key are protected with DPAPI (bound to the Windows user), so copying the
-// folder to another machine or user does not reveal them. Elsewhere (and in tests) a key file with owner-only
-// permissions is used. Nothing secret is ever written in plain text.
+// On Windows the key is protected with DPAPI (CurrentUser); on macOS we prefer Keychain (`security`);
+// on Linux we prefer Secret Service (`secret-tool`); headless containers/tests fall back to 0o600 key files.
 function dpapi(mode, buffer) {
   const script = `Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String($env:SP_IN); [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${mode}($b,$null,'CurrentUser'))`;
   return Buffer.from(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, SP_IN: buffer.toString('base64') }, windowsHide: true, timeout: 20000 }).toString().trim(), 'base64');
 }
+
+function defaultVaultMode(platform = process.platform) {
+  if (platform === 'win32') return 'dpapi';
+  if (platform === 'darwin') return 'keychain';
+  if (platform === 'linux') return 'libsecret';
+  return 'file';
+}
+
+function osSecretGet(mode, account) {
+  if (mode === 'keychain') {
+    const out = execFileSync('/usr/bin/security', ['find-generic-password', '-s', 'SmartPrintAgent', '-a', account, '-w'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString().trim();
+    return Buffer.from(out, 'hex');
+  }
+  if (mode === 'libsecret') {
+    const out = execFileSync('secret-tool', ['lookup', 'service', 'smartprint-agent', 'account', account], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString().trim();
+    return out ? Buffer.from(out, 'hex') : null;
+  }
+  return null;
+}
+
+function osSecretSet(mode, account, rawKey) {
+  const hex = rawKey.toString('hex');
+  if (mode === 'keychain') {
+    execFileSync('/usr/bin/security', ['add-generic-password', '-U', '-s', 'SmartPrintAgent', '-a', account, '-w', hex], { stdio: 'ignore', timeout: 5000 });
+    return true;
+  }
+  if (mode === 'libsecret') {
+    execFileSync('secret-tool', ['store', '--label=SmartPrint Agent Key', 'service', 'smartprint-agent', 'account', account], { input: hex, stdio: ['pipe', 'ignore', 'ignore'], timeout: 5000 });
+    return true;
+  }
+  return false;
+}
+
 export class Vault {
-  constructor(dir, { mode = process.platform === 'win32' ? 'dpapi' : 'file' } = {}) { this.dir = dir; this.mode = mode; this.keyPath = join(dir, 'vault.key'); }
+  constructor(dir, { mode = defaultVaultMode() } = {}) {
+    this.dir = dir;
+    this.mode = mode;
+    this.keyPath = join(dir, 'vault.key');
+    this.account = `vault-${sha256(resolve(dir)).slice(0, 16)}`;
+  }
   #wrap(buffer) { return this.mode === 'dpapi' ? dpapi('Protect', buffer) : buffer; }
   #unwrap(buffer) { return this.mode === 'dpapi' ? dpapi('Unprotect', buffer) : buffer; }
   get key() {
     if (!this._key) {
+      if (this.mode === 'keychain' || this.mode === 'libsecret') {
+        try {
+          const stored = osSecretGet(this.mode, this.account);
+          if (stored?.length === 32) { this._key = stored; return this._key; }
+        } catch {}
+        if (!existsSync(this.keyPath)) {
+          const fresh = randomBytes(32);
+          try {
+            if (osSecretSet(this.mode, this.account, fresh)) {
+              writeFileSync(this.keyPath, JSON.stringify({ store: this.mode, account: this.account }), { mode: 0o600 });
+              this._key = fresh;
+              return this._key;
+            }
+          } catch {}
+          writeFileSync(this.keyPath, fresh, { mode: 0o600 });
+          this._key = fresh;
+          return this._key;
+        }
+        const raw = readFileSync(this.keyPath);
+        try {
+          const meta = JSON.parse(raw.toString('utf8'));
+          if (meta?.store && meta?.account) {
+            const loaded = osSecretGet(meta.store, meta.account);
+            if (loaded?.length === 32) { this._key = loaded; return this._key; }
+          }
+        } catch {}
+        this._key = raw;
+        return this._key;
+      }
       if (!existsSync(this.keyPath)) writeFileSync(this.keyPath, this.#wrap(randomBytes(32)), { mode: 0o600 });
       this._key = this.#unwrap(readFileSync(this.keyPath));
     }
@@ -45,8 +114,9 @@ export class Vault {
 }
 
 export class AgentCore {
-  constructor({ dir, driver, url = null, fetchImpl = fetch, version = AGENT_VERSION, log = () => {}, instanceId = null, vaultMode, rotateAfterDays = 30, heartbeatMs = 15000, reportMs = 60000, hooks = {}, updatePublicKey, updateCheckMs = 6 * 3600000, extract }) {
+  constructor({ dir, driver, url = null, fetchImpl = fetch, version = AGENT_VERSION, log = () => {}, instanceId = null, vaultMode, rotateAfterDays = 30, heartbeatMs = 15000, reportMs = 60000, hooks = {}, updatePublicKey, updateCheckMs = 6 * 3600000, extract, printRetryDelaysMs = DEFAULT_PRINT_RETRIES_MS }) {
     this.extract = extract; this.updateCheckMs = updateCheckMs; this.lastUpdateCheck = 0; this.updateReady = null;
+    this.printRetryDelaysMs = Array.isArray(printRetryDelaysMs) ? printRetryDelaysMs : [];
     const keyFile = new URL('./update-public-key.pem', import.meta.url);
     this.updatePublicKey = updatePublicKey ?? (existsSync(keyFile) ? readFileSync(keyFile, 'utf8') : null); // no shipped key = updates are off
     this.hooks = hooks; this.dir = dir; this.driver = driver; this.fetch = fetchImpl; this.version = version; this.log = log; this.rotateAfterDays = rotateAfterDays;
@@ -94,7 +164,8 @@ export class AgentCore {
 
   // ---- enrolment, credentials ----------------------------------------------------------------------------------------
   async enroll(code) {
-    const result = await this.#request('/api/agent/v2/enroll', { method: 'POST', anonymous: true, body: { code, hostname: process.env.COMPUTERNAME || 'agent', os: process.platform, version: this.version, instanceId: this.instanceId } });
+    const host = (() => { try { return hostname(); } catch { return process.env.COMPUTERNAME || 'agent'; } })();
+    const result = await this.#request('/api/agent/v2/enroll', { method: 'POST', anonymous: true, body: { code, hostname: host, os: process.platform, version: this.version, instanceId: this.instanceId } });
     this.settings.agentId = result.agentId; this.credential = result.credential; this.#save();
     return result.agentId;
   }
@@ -169,9 +240,6 @@ export class AgentCore {
   }
 
   // ---- offline spending -----------------------------------------------------------------------------------------------
-  // The server hands this agent the reservations bound to it. While the internet is down a student is identified by the
-  // PIN chosen at reservation time and every spend is written to a numbered local log; the server applies the log when the
-  // agent is back online, once per (agent, sequence number), so nothing can be charged twice.
   static PIN_ATTEMPTS = 5;
   #wall() { // a clock set backwards must never extend a reservation
     const last = this.settings.lastWall || 0, now = Date.now();
@@ -187,7 +255,6 @@ export class AgentCore {
     const keep = new Set(grants.map(g => g.id));
     const upsert = this.db.prepare("INSERT INTO grants (id,college_id,limit_minor,server_spent_minor,state,expires,pin_salt,pin_hash,failures) VALUES (?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET server_spent_minor=excluded.server_spent_minor, state=excluded.state, expires=excluded.expires, failures=0");
     for (const g of grants) upsert.run(g.id, g.collegeId, g.limitMinor, g.spentMinor, g.state, g.expires, g.pin.salt, g.pin.hash);
-    // Reservations the server no longer lists are finished; they can never be spent from again.
     for (const row of this.db.prepare("SELECT id FROM grants WHERE state IN ('active','closing')").all()) if (!keep.has(row.id)) this.db.prepare("UPDATE grants SET state='closed' WHERE id=?").run(row.id);
     for (const g of grants) if (g.state === 'closing') this.db.prepare('UPDATE grants SET ack_pending=1 WHERE id=?').run(g.id);
     return grants.length;
@@ -196,7 +263,6 @@ export class AgentCore {
     const local = this.db.prepare('SELECT COALESCE(SUM(amount_minor),0) AS n FROM spend_log WHERE reservation_id=? AND synced=0').get(grant.id).n;
     return grant.limit_minor - grant.server_spent_minor - local;
   }
-  // Returns { ok: true, remainingMinor } or throws an Error with a `code`.
   localSpend({ collegeId, pin, pages, amountMinor, jobRef = null }) {
     const refuse = (code, message) => { throw Object.assign(new Error(message), { code }); };
     if (!Number.isInteger(pages) || pages < 1 || !Number.isInteger(amountMinor) || amountMinor < 1) refuse('offline.invalid', 'Invalid job.');
@@ -216,9 +282,7 @@ export class AgentCore {
     const logged = this.db.prepare('INSERT INTO spend_log (reservation_id,job_ref,pages,amount_minor,at) VALUES (?,?,?,?,?)').run(grant.id, jobRef, pages, amountMinor, new Date(clock.now).toISOString());
     return { ok: true, remainingMinor: remaining - amountMinor, seq: Number(logged.lastInsertRowid) };
   }
-  // True when the server has not been reached for a while: the only time the LAN portal accepts work.
   isOffline() { return Date.now() - this.lastContact > this.offlineAfterMs; }
-  // A spend that turned out smaller (partial print) or never happened (nothing printed) is corrected before it is synced.
   adjustSpend(seq, amountMinor) {
     if (amountMinor <= 0) this.db.prepare('DELETE FROM spend_log WHERE seq=? AND synced=0').run(seq);
     else this.db.prepare('UPDATE spend_log SET amount_minor=? WHERE seq=? AND synced=0').run(amountMinor, seq);
@@ -227,7 +291,6 @@ export class AgentCore {
     const since = new Date(Date.now() - 86400000).toISOString();
     return this.db.prepare('SELECT COALESCE(SUM(pages),0) AS n FROM offline_jobs WHERE at>=?').get(since).n;
   }
-  // Staff identify themselves with the offline PIN set while online; no money is involved.
   localStaffAuth(collegeId, pin) {
     const refuse = (code, message) => { throw Object.assign(new Error(message), { code }); };
     const row = this.db.prepare('SELECT * FROM staff_pins WHERE LOWER(college_id)=LOWER(?)').get(String(collegeId));
@@ -249,7 +312,6 @@ export class AgentCore {
     const closed = this.db.prepare('SELECT id FROM grants WHERE ack_pending=1').all().map(r => r.id);
     if (!spends.length && !jobs.length && !closed.length) return null;
     const result = await this.#request('/api/agent/v2/sync', { method: 'POST', body: { spends, jobs, closed } });
-    // Everything sent has been recorded by the server (applied, repeated or turned into a case): never send it again.
     this.db.prepare('UPDATE spend_log SET synced=1 WHERE seq<=?').run(spends.at(-1)?.seq ?? 0);
     this.db.prepare('UPDATE offline_jobs SET synced=1 WHERE seq<=?').run(jobs.at(-1)?.seq ?? 0);
     for (const id of closed) this.db.prepare("UPDATE grants SET state='closed', ack_pending=0 WHERE id=?").run(id);
@@ -272,17 +334,37 @@ export class AgentCore {
     return { bytes, sha: sha256(bytes) };
   }
 
-  async #runPrint(entry) {
+  async #runPrint(entry, { signal } = {}) {
     const printerName = Object.entries(this.printerIds).find(([, id]) => id === entry.printer_id)?.[0];
     const file = this.#cachePath(entry.attempt_id);
     const pdfPath = join(this.dir, 'cache', `${entry.attempt_id}.pdf`);
+    const leaseKeepalive = this.heartbeatMs > 0 && this.settings.agentId
+      ? setInterval(() => { this.heartbeat(true).catch(() => {}); }, Math.min(this.heartbeatMs, 30000))
+      : null;
+    leaseKeepalive?.unref?.();
     let outcome;
     try {
       writeFileSync(pdfPath, this.vault.open(readFileSync(file)), { mode: 0o600 }); // plain text only while printing
-      outcome = await this.driver.print({ printerName, pdfPath, options: JSON.parse(entry.options || '{}'), jobPages: entry.pages });
+      const onProgress = pages => {
+        if (!Number.isInteger(pages) || pages < 1) return;
+        this.#request(`/api/agent/v2/attempts/${entry.attempt_id}/events`, { method: 'POST', lease: entry.lease_token, body: { event: 'progress', pages } }).catch(() => {});
+      };
+      const options = JSON.parse(entry.options || '{}');
+      outcome = await this.driver.print({ printerName, pdfPath, options, jobPages: entry.pages, onProgress });
+      for (const delayMs of this.printRetryDelaysMs) {
+        if (!(outcome?.outcome === 'failed' && outcome?.nothingPrinted === true && outcome?.recoverable === true)) break;
+        if (signal?.aborted) break;
+        await sleep(delayMs);
+        if (signal?.aborted) break;
+        await this.heartbeat(true).catch(() => {});
+        outcome = await this.driver.print({ printerName, pdfPath, options, jobPages: entry.pages, onProgress });
+      }
     } catch (error) {
       outcome = { outcome: 'failed', error: error.message, nothingPrinted: false };
-    } finally { try { unlinkSync(pdfPath); } catch {} }
+    } finally {
+      if (leaseKeepalive) clearInterval(leaseKeepalive);
+      try { unlinkSync(pdfPath); } catch {}
+    }
     const body = outcome.outcome === 'completed'
       ? { event: 'completed', pages: outcome.pages ?? undefined }
       : { event: 'failed', error: String(outcome.error || 'The printer did not finish the job.').slice(0, 280), pages: outcome.pages ?? undefined, nothingPrinted: outcome.nothingPrinted === true };
@@ -303,7 +385,13 @@ export class AgentCore {
     }
   }
 
-  async #advance(entry) {
+  async #advance(entry, { signal } = {}) {
+    if (entry.state === 'claimed') {
+      // Agent restarted before the download finished: nothing reached the printer, so fail cleanly and free the job for retry.
+      this.#queueOutcome(entry.attempt_id, entry.lease_token, { event: 'failed', error: 'Agent restarted before document download finished.', nothingPrinted: true });
+      this.#drop(entry.attempt_id);
+      return;
+    }
     if (entry.state === 'submitted') {
       // We do not know whether the printer got the file. Reprinting could waste paper twice: report it as uncertain.
       this.#queueOutcome(entry.attempt_id, entry.lease_token, { event: 'failed', error: 'The agent restarted while this job was being printed.', nothingPrinted: false });
@@ -316,22 +404,22 @@ export class AgentCore {
     if (result === 'fenced') { this.log(`[Agent] Job ${entry.job_id.slice(0, 8)} was taken away from this agent; not printing it.`); this.#drop(entry.attempt_id); return; }
     this.#journal(entry.attempt_id, { state: 'submitted' });
     await this.hooks.afterSubmitAck?.(entry); // test hook: simulates the process dying at this exact point
-    await this.#runPrint({ ...entry, state: 'submitted' });
+    await this.#runPrint({ ...entry, state: 'submitted' }, { signal });
   }
 
   // One pass: finish interrupted work, deliver pending reports, keep the server informed, then take at most one new job
   // per idle printer. `wait` is the long-poll time in seconds (0 in tests).
-  async cycle({ wait = 0 } = {}) {
+  async cycle({ wait = 0, signal } = {}) {
     if (!this.settings.agentId || this.status === 'unauthorized' || this.status === 'conflict') return { halted: this.status };
     try {
       await this.rotateIfDue().catch(() => {});
       await this.reportPrinters(); await this.heartbeat();
       await this.drainOutbox();
       await this.syncOffline();
-      for (const entry of this.liveJournal()) await this.#advance(entry);
+      for (const entry of this.liveJournal()) await this.#advance(entry, { signal });
       if (await this.checkForUpdate()) return { update: this.updateReady };
       const busy = new Set(this.liveJournal().map(e => e.printer_id));
-      const idle = Object.entries(this.printerIds).filter(([name, id]) => !busy.has(id) && String(this.printerStatus?.[name] ?? '').toLowerCase() !== 'offline').map(([, id]) => id);
+      const idle = Object.entries(this.printerIds).filter(([name, id]) => !busy.has(id) && !/offline|paused|error|jam|paper out|no toner|door open|usb missing/i.test(String(this.printerStatus?.[name] ?? ''))).map(([, id]) => id);
       if (!idle.length) return { jobs: 0 };
       const { jobs } = await this.#request('/api/agent/v2/jobs/claim', { method: 'POST', body: { printerIds: idle, waitSeconds: wait } });
       for (const claim of jobs) {
@@ -348,7 +436,7 @@ export class AgentCore {
           continue;
         }
         await this.hooks.afterDownload?.(claim); // test hook: simulates the process dying with the file cached
-        await this.#advance(this.db.prepare('SELECT * FROM journal WHERE attempt_id=?').get(claim.attemptId));
+        await this.#advance(this.db.prepare('SELECT * FROM journal WHERE attempt_id=?').get(claim.attemptId), { signal });
       }
       await this.drainOutbox();
       return { jobs: jobs.length };
@@ -363,7 +451,7 @@ export class AgentCore {
   async run({ signal } = {}) {
     let delay = 1000;
     while (!signal?.aborted) {
-      const result = await this.cycle({ wait: 20 }).catch(error => { this.log(`[Agent] ${error.message}`); return { offline: true }; });
+      const result = await this.cycle({ wait: 20, signal }).catch(error => { this.log(`[Agent] ${error.message}`); return { offline: true }; });
       if (result.halted) { this.log(`[Agent] Stopped: ${result.halted}. Work in progress is kept in the journal.`); return result; }
       if (result.update) return result; // the launcher starts the new version
       delay = result.offline ? Math.min(30000, delay * 2) : 1000;

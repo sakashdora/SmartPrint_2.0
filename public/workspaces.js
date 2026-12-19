@@ -1,8 +1,8 @@
-import { renderPrinterConnectPage } from './printer-connect.js';
 import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad } from './cache.js';
 export async function printersPage(ctx) {
+  const { renderPrinterConnectPage } = await import('./printer-connect.js');
   return renderPrinterConnectPage(ctx);
 }
 
@@ -429,7 +429,36 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
   </main>`);
 
   document.querySelector('#refresh').onclick = refresh;
-  watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh);
+  const streamAbort = typeof AbortController === 'function' ? new AbortController() : null;
+  let streamConnected = false;
+  if (streamAbort && typeof fetch === 'function' && typeof TextDecoder === 'function' && !['completed', 'expired', 'cancelled'].includes(order.status)) {
+    (async () => {
+      try {
+        const res = await fetch(`/api/orders/${receipt.id}/stream`, {
+          headers: { Authorization: `Bearer ${receipt.token}` },
+          signal: streamAbort.signal
+        });
+        if (!res.ok || !res.body) return;
+        streamConnected = true;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (!streamAbort.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            if (frame.includes('event: order')) {
+              void refresh();
+            }
+          }
+        }
+      } catch {}
+    })();
+  }
+  watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh, streamConnected ? 15000 : 5000, { onStop: () => streamAbort?.abort() });
 
   const payOnlineBtn = document.querySelector('#pay-online-btn');
   if (payOnlineBtn) {

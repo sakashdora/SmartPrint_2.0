@@ -34,6 +34,18 @@ export async function checkPassword(password, hash) {
   return timingSafeEqual(Buffer.from(expected, 'hex'), await derive(password, salt, 64, options));
 }
 export function loadKey() {
+  const ring = process.env.FILE_ENCRYPTION_KEYS;
+  if (ring) {
+    const parsed = ring.split(',').map(s => s.trim()).filter(Boolean).map(entry => {
+      const hex = entry.includes(':') ? entry.split(':').slice(1).join(':').trim() : entry;
+      if (!/^[a-f0-9]{64}$/i.test(hex)) throw new Error('FILE_ENCRYPTION_KEYS entries must contain 64 hex characters');
+      return Buffer.from(hex, 'hex');
+    });
+    if (!parsed.length) throw new Error('FILE_ENCRYPTION_KEYS must contain at least one key');
+    const primary = Buffer.from(parsed[0]);
+    if (parsed.length > 1) primary._fallbackKeys = parsed.slice(1);
+    return primary;
+  }
   const supplied = process.env.FILE_ENCRYPTION_KEY;
   if (supplied && !/^[a-f0-9]{64}$/i.test(supplied)) throw new Error('FILE_ENCRYPTION_KEY must contain 64 hex characters');
   if (supplied) return Buffer.from(supplied, 'hex');
@@ -44,7 +56,21 @@ export function loadKey() {
   return readFileSync(path);
 }
 export function encrypt(bytes, key) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, iv); return { payload: Buffer.concat([cipher.update(bytes), cipher.final()]), iv: iv.toString('hex'), tag: cipher.getAuthTag().toString('hex') }; }
-export function decrypt(row, key) { const cipher = createDecipheriv('aes-256-gcm', key, Buffer.from(row.iv, 'hex')); cipher.setAuthTag(Buffer.from(row.tag, 'hex')); return Buffer.concat([cipher.update(Buffer.from(row.payload)), cipher.final()]); }
+export function decrypt(row, key) {
+  const candidates = key?._fallbackKeys?.length ? [key, ...key._fallbackKeys] : [key];
+  const iv = Buffer.from(row.iv, 'hex'), tag = Buffer.from(row.tag, 'hex'), payload = Buffer.from(row.payload);
+  let lastError;
+  for (const candidate of candidates) {
+    try {
+      const cipher = createDecipheriv('aes-256-gcm', candidate, iv);
+      cipher.setAuthTag(tag);
+      return Buffer.concat([cipher.update(payload), cipher.final()]);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
 export function totp(secret, step = Math.floor(Date.now() / 30000), digits = 6) {
   const counter = Buffer.alloc(8); counter.writeBigUInt64BE(BigInt(step));
   const hash = createHmac('sha1', secret).update(counter).digest();

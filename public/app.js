@@ -55,15 +55,16 @@ try { receipt = JSON.parse(sessionStorage.getItem('receipt') || 'null'); } catch
 let noticeTimer;
 function notify(message) { document.querySelector('#notice').textContent = message; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => document.querySelector('#notice').textContent = '', 6500); }
 async function api(path, { method = 'GET', body, token, binary, snapshot, signal, headers = {} } = {}) {
+  const isBinaryBody = body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
   const response = await fetch(path, {
     method,
     ...(signal ? { signal } : {}),
     headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(body !== undefined ? { 'Content-Type': isBinaryBody ? 'application/octet-stream' : 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...headers
     },
-    ...(body ? { body: JSON.stringify(body) } : {})
+    ...(body !== undefined ? { body: isBinaryBody ? body : JSON.stringify(body) } : {})
   });
   if (!response.ok) {
     let errorMsg = 'Request failed.';

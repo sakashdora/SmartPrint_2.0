@@ -10,6 +10,7 @@ const run = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export async function ensureSumatraPDF() {
+  if (process.platform !== 'win32') return null;
   const localApp = process.env.LOCALAPPDATA || '.';
   const candidatePaths = [
     process.env.SUMATRA_PATH,
@@ -354,6 +355,7 @@ async function listJobs(printerName) {
   const parsed = JSON.parse(stdout.trim() || '[]');
   return (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean);
 }
+export { removeJob as removePrintJob };
 async function removeJob(printerName, id) {
   await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Remove-PrintJob -PrinterName $env:SMARTPRINT_TARGET -ID ([int]$env:SMARTPRINT_JOB) -Confirm:$false -ErrorAction Stop'], { timeout: 15000, windowsHide: true, env: { ...process.env, SMARTPRINT_TARGET: printerName, SMARTPRINT_JOB: String(id) } });
 }

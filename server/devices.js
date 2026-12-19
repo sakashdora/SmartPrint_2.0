@@ -1,7 +1,5 @@
 import { randomUUID, randomInt } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { token, digest, decrypt, encrypt } from './security.js';
 import { sendPdf, resolveUploads } from './uploads.js';
 import { saveShopChunk, readShopChunkBytes, saveShopDocument, readShopDocumentBytes, deleteShopDocument, deleteShopUpload, deleteExternalObjectKeys } from './storage.js';
@@ -9,13 +7,19 @@ import { price, validateOptions } from './print-options.js';
 import { generateTestPage } from './diagnostic-page.js';
 import { localProcess } from './process-client.js';
 import { logEvent } from './logger.js';
-import { classifyConnection, guessCapabilities, detectManufacturer } from './printer-capabilities.js';
-import { createNotification } from './notifications.js';
+import { detectManufacturer } from './printer-capabilities.js';
+import { createNotification, notifyOrderUpdate } from './notifications.js';
 import { sendPrintEmail } from './mailer.js';
 import { printerSupports, evaluateDevice, classifyPrinterHealth, describeAbilities, stationReadiness } from './printer-health.js';
 import { buildConnectorZip, connectorBundlePayload, CONNECTOR_VERSION, CONNECTOR_BUNDLE_HASH } from './connector-bundle.js';
+import {
+  shopScannedPrinters, MAX_SCANNED_PRINTERS, getScannedPrinters, setScannedPrinters, clearScannedPrinters,
+  cleanPrinterList, formatPrinterList, scanWindowsPrinters, isLocalRequest
+} from './windows-printers.js';
+import { connectorRelayRoutes } from './connector-relay.js';
 
-const runExec = promisify(execFile);
+export { cleanPrinterList, formatPrinterList, scanWindowsPrinters, isLocalRequest, shopScannedPrinters, printerSupports };
+
 const now = () => new Date().toISOString();
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
@@ -46,91 +50,6 @@ export async function queuePreparation(req, db, shop) {
   return { pending: true, id, token: secret };
 }
 
-export const shopScannedPrinters = new Map();
-const MAX_SCANNED_PRINTERS = 50;
-function getScannedPrinters(shopId) {
-  const entry = shopScannedPrinters.get(shopId);
-  if (!entry) return [];
-  if (Array.isArray(entry)) return entry;
-  const merged = new Map();
-  for (const list of entry.values()) {
-    for (const p of list) {
-      if (p && p.name && !merged.has(p.name)) merged.set(p.name, p);
-    }
-  }
-  return Array.from(merged.values()).slice(0, MAX_SCANNED_PRINTERS);
-}
-function setScannedPrinters(shopId, sourceKey, list) {
-  let entry = shopScannedPrinters.get(shopId);
-  if (!(entry instanceof Map)) {
-    entry = new Map(Array.isArray(entry) && entry.length ? [['default', entry]] : []);
-    shopScannedPrinters.set(shopId, entry);
-  }
-  entry.set(sourceKey || 'default', list);
-}
-function clearScannedPrinters(shopId, sourceKey = null) {
-  if (!sourceKey) {
-    shopScannedPrinters.delete(shopId);
-    return;
-  }
-  const entry = shopScannedPrinters.get(shopId);
-  if (entry instanceof Map) {
-    entry.delete(sourceKey);
-    if (!entry.size) shopScannedPrinters.delete(shopId);
-  } else {
-    shopScannedPrinters.delete(shopId);
-  }
-}
-// Scanned printer reports are client-supplied and kept in memory, so keep only bounded primitive fields.
-export function cleanPrinterList(list) {
-  const result = [];
-  for (const p of Array.isArray(list) ? list : []) {
-    if (!p || typeof p.name !== 'string' || !p.name.trim()) continue;
-    const item = {};
-    for (const [k, v] of Object.entries(p).slice(0, 25)) {
-      if (typeof v === 'string') item[k] = v.slice(0, 200);
-      else if (typeof v === 'number' || typeof v === 'boolean') item[k] = v;
-      else if (k === 'paperSizes' && Array.isArray(v)) item.paperSizes = v.slice(0, 12).map(s => String(s).slice(0, 40)).filter(Boolean);
-    }
-    item.name = p.name.trim().slice(0, 200);
-    // The printers page renders these flags unescaped inside attributes, so they must be real booleans.
-    for (const flag of ['isWifi', 'isWired', 'isDefault', 'color', 'duplex', 'shared', 'verified']) if (flag in item) item[flag] = item[flag] === true;
-    result.push(item);
-    if (result.length >= MAX_SCANNED_PRINTERS) break;
-  }
-  return result;
-}
-
-export function formatPrinterList(rawList) {
-  return rawList
-    .filter(p => p && p.Name && !/OneNote|Fax|Microsoft XPS/i.test(p.Name))
-    .map(p => {
-      const port = String(p.PortName || '').trim();
-      const driver = String(p.DriverName || '').trim();
-      const name = String(p.Name || '').trim();
-      const { connectionType, isWifi, isWired } = classifyConnection({ name, port, driver });
-      const guess = guessCapabilities(name, driver);
-      // Get-Printer reports the spooler bitmask: 0x80 is offline, other bits (busy, power save,
-      // toner low, ...) still accept jobs.
-      const code = Number(p.PrinterStatus);
-      const isOffline = p.PrinterStatus === 'Offline' || p.status === 'Offline' || (Number.isInteger(code) && (code & 0x80) !== 0);
-      return {
-        name,
-        portName: port,
-        driverName: driver,
-        connectionType,
-        isWifi,
-        isWired,
-        isDefault: Boolean(p.Default || p.IsDefault),
-        status: isOffline ? 'Offline' : 'Ready',
-        color: typeof p.color === 'boolean' ? p.color : guess.color,
-        duplex: typeof p.duplex === 'boolean' ? p.duplex : guess.duplex
-      };
-    });
-}
-
-export { printerSupports };
-
 const alertedOrders = new Set();
 // Tells the owner once per order when no online printer can take a queued job, instead of the job
 // silently waiting (or being printed on the wrong printer).
@@ -153,65 +72,6 @@ export async function alertUnroutableJobs(db, shopId, skipped) {
       data: { orderId: id, color: options.color, duplex: Boolean(options.duplex) }
     });
   }
-}
-
-let winPrintersCache = { at: 0, promise: null, value: null };
-export async function scanWindowsPrinters({ fresh = false } = {}) {
-  if (process.platform !== 'win32') return [];
-  if (!fresh && winPrintersCache.value && Date.now() - winPrintersCache.at < 20000) return winPrintersCache.value;
-  if (!fresh && winPrintersCache.promise) return winPrintersCache.promise;
-  const run = (async () => {
-    try {
-      // Registry reads are independent, so run them concurrently; sequential reg.exe calls exceeded
-      // the printers page's 1.2 s local-scan timeout once a PC had several printers installed.
-      const readValue = async (path, value, timeout) => {
-        try {
-          const { stdout } = await runExec('reg.exe', ['query', path, '/v', value], { timeout, windowsHide: true });
-          return stdout.match(new RegExp(`${value}\\s+REG_SZ\\s+(.*)`, 'i'))?.[1].trim() || '';
-        } catch { return ''; }
-      };
-      const [defDevice, { stdout }] = await Promise.all([
-        readValue('HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', 'Device', 3000),
-        runExec('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'], { timeout: 3000, windowsHide: true })
-      ]);
-      const defPrinter = defDevice.split(',')[0].trim();
-      if (!stdout || !stdout.trim()) return [];
-
-      const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('HKEY_'));
-      const entries = [];
-      for (const line of lines) {
-        const parts = line.split(/\s{2,}REG_SZ\s{2,}/);
-        if (!parts || !parts[0]) continue;
-        const name = parts[0].trim();
-        if (!name || /OneNote|Fax|Microsoft XPS/i.test(name)) continue;
-        entries.push({ name, parts });
-      }
-
-      const rawList = await Promise.all(entries.map(async ({ name, parts }) => {
-        const key = `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`;
-        let [port, driver] = await Promise.all([readValue(key, 'Port', 1500), readValue(key, 'Printer Driver', 1500)]);
-        if (!port && parts[1]) {
-          port = (parts[1].split(',')[1] || '').trim();
-        }
-        return {
-          Name: name,
-          PortName: port,
-          DriverName: driver || name,
-          PrinterStatus: 'Ready',
-          IsDefault: Boolean(defPrinter && (name.toLowerCase() === defPrinter.toLowerCase()))
-        };
-      }));
-
-      const list = formatPrinterList(rawList);
-      winPrintersCache = { at: Date.now(), promise: null, value: list };
-      return list;
-    } catch (err) {
-      winPrintersCache = { ...winPrintersCache, promise: null };
-      return [];
-    }
-  })();
-  winPrintersCache = { ...winPrintersCache, promise: run };
-  return run;
 }
 
 // Keys issued by Connect for an existing printer, waiting for their connector's first check-in.
@@ -255,18 +115,6 @@ export async function holdBacklog(db, device) {
     data: { deviceId: device.id, waiting }
   });
   return { cancelledTests: staleTests.length, held: waiting };
-}
-
-// True only when the owner's browser runs on the same computer as this server process, so the server
-// may read that computer's printers and start its connector. A request relayed by a proxy or tunnel
-// (Render, cloudflared, ngrok) carries forwarding headers or a public Host and is treated as remote:
-// another shop must never see, or take over, the printers of the PC that hosts the server.
-export function isLocalRequest(req) {
-  const address = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-  if (!['127.0.0.1', '::1'].includes(address)) return false;
-  if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers.forwarded || req.headers['x-real-ip']) return false;
-  const host = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
-  return ['localhost', '127.0.0.1', '::1'].includes(host);
 }
 
 export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance, notifyShopJobReady: externalNotify = null, onProgress = null, readCache = null }) {
@@ -1043,6 +891,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await audit(tx, req.user.id, 'order.retried', order.id);
     });
     notifyJob(shop.id);
+    notifyOrderUpdate(req.params.id, { status: 'queued' });
     res.json({ ok: true, message: 'Print job re-queued for your shop printer.' });
   });
   app.delete('/api/owner/devices/:id', owner, async (req, res) => {
@@ -1076,145 +925,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     }
     res.json({ pending: prep.state !== 'failed', state: prep.state, error: prep.error });
   });
-  app.post('/api/connector/register', async (req, res) => {
-    const connectorId = String(req.body.connectorId || '').trim().slice(0, 100);
-    if (!connectorId) throw fail(400, 'Connector identity is required.');
-    const pairingToken = req.body.pairingToken ? String(req.body.pairingToken).trim() : null;
-    const linkCode = req.body.linkCode ? String(req.body.linkCode).trim() : null;
-    if (!pairingToken && !linkCode) throw fail(400, 'Pairing token or 6-digit link code is required.');
-    const machineId = req.body.machineId ? String(req.body.machineId).trim().slice(0, 120) : null;
-    const machineName = req.body.machineName ? String(req.body.machineName).trim().slice(0, 100) : null;
-    const version = req.body.version ? String(req.body.version).trim().slice(0, 40) : null;
-
-    const connectorSecret = token();
-    const secretHash = digest(connectorSecret);
-    let shop = null;
-    let releasedShopId = null;
-
-    await db.transaction(async tx => {
-      const ts = now();
-      const [pairing] = pairingToken
-        ? await tx.query('SELECT * FROM connector_pairings WHERE token_hash=$1 AND used_at IS NULL AND expires>$2', [digest(pairingToken), ts])
-        : await tx.query('SELECT * FROM connector_pairings WHERE link_code=$1 AND used_at IS NULL AND expires>$2 ORDER BY created DESC LIMIT 1', [linkCode, ts]);
-      if (!pairing) throw fail(400, 'Pairing token or link code is invalid or expired.');
-      const [claimed] = await tx.query('UPDATE connector_pairings SET used_at=$1 WHERE id=$2 AND used_at IS NULL RETURNING shop_id', [ts, pairing.id]);
-      if (!claimed) throw fail(409, 'Pairing token was already used.');
-
-      const [shopRow] = await tx.query('SELECT id, name FROM shops WHERE id=$1', [claimed.shop_id]);
-      if (!shopRow) throw fail(404, 'Shop not found.');
-      shop = shopRow;
-
-      const [existing] = await tx.query('SELECT id, shop_id FROM connectors WHERE id=$1', [connectorId]);
-      if (existing && existing.shop_id !== shop.id) {
-        releasedShopId = existing.shop_id;
-        await tx.query('UPDATE devices SET active=0 WHERE shop_id=$1 AND connector_id=$2 AND active=1', [existing.shop_id, connectorId]);
-      }
-      if (!existing) {
-        await tx.query(
-          "INSERT INTO connectors (id, shop_id, machine_id, machine_name, version, status, token_hash, last_heartbeat, created) VALUES ($1,$2,$3,$4,$5,'active',$6,$7,$7)",
-          [connectorId, shop.id, machineId, machineName, version, secretHash, ts]
-        );
-      } else {
-        await tx.query(
-          "UPDATE connectors SET shop_id=$1, machine_id=COALESCE($2,machine_id), machine_name=COALESCE($3,machine_name), version=COALESCE($4,version), status='active', token_hash=$5, revoked_at=NULL, last_heartbeat=$6 WHERE id=$7",
-          [shop.id, machineId, machineName, version, secretHash, ts, connectorId]
-        );
-      }
-      await audit(tx, shop.id, 'connector.cloud_registered', connectorId);
-    });
-    if (releasedShopId) clearScannedPrinters(releasedShopId, connectorId);
-    onProgress?.({ shopId: shop.id, actorId: connectorId, event: 'connector_paired', detail: connectorId });
-    res.json({ ok: true, connectorToken: connectorSecret, connectorId, shopId: shop.id, shopName: shop.name });
-  });
-
-  app.use('/api/connector', async (req, res, next) => {
-    const raw = req.headers.authorization?.replace(/^Bearer /, '') || '';
-    if (!raw) throw fail(401, 'Connector credential missing.');
-    const [conn] = await db.query(
-      "SELECT c.*, s.name AS shop_name FROM connectors c JOIN shops s ON s.id=c.shop_id WHERE c.token_hash=$1 AND c.status='active'",
-      [digest(raw)]
-    );
-    if (!conn) throw fail(401, 'Connector credential is invalid or revoked.');
-    req.connector = conn;
-    next();
-  });
-
-  app.post('/api/connector/heartbeat', async (req, res) => {
-    const ts = now();
-    const machineName = req.body.machineName ? String(req.body.machineName).trim().slice(0, 100) : req.connector.machine_name;
-    const machineId = req.body.machineId ? String(req.body.machineId).trim().slice(0, 120) : req.connector.machine_id;
-    const version = req.body.version ? String(req.body.version).trim().slice(0, 40) : req.connector.version;
-    const hasPrinters = Array.isArray(req.body.printers);
-    const hasDrivers = Array.isArray(req.body.drivers);
-    const driversJson = hasDrivers
-      ? JSON.stringify(req.body.drivers.slice(0, 200).map(d => ({ name: String(d?.name || '').slice(0, 150), manufacturer: String(d?.manufacturer || 'Other').slice(0, 60) })).filter(d => d.name))
-      : null;
-
-    if (hasPrinters) {
-      const cleaned = cleanPrinterList(req.body.printers).map(p => ({
-        ...p,
-        connectorId: req.connector.id,
-        machineName: machineName || req.connector.machine_name || 'Windows PC'
-      }));
-      setScannedPrinters(req.connector.shop_id, req.connector.id, cleaned);
-    }
-
-    const commands = await db.transaction(async tx => {
-      await tx.query(
-        `UPDATE connectors SET last_heartbeat=$1, machine_name=COALESCE($2,machine_name), machine_id=COALESCE($3,machine_id),
-         version=COALESCE($4,version)${hasPrinters ? ', last_scan=$1' : ''}${driversJson !== null ? ', drivers_json=$6' : ''} WHERE id=$5`,
-        driversJson !== null ? [ts, machineName, machineId, version, req.connector.id, driversJson] : [ts, machineName, machineId, version, req.connector.id]
-      );
-      const pending = await tx.query(
-        "SELECT id, type, payload FROM connector_commands WHERE connector_id=$1 AND shop_id=$2 AND state='pending' AND expires>$3 ORDER BY created ASC LIMIT 5",
-        [req.connector.id, req.connector.shop_id, ts]
-      );
-      const claimed = [];
-      for (const cmd of pending) {
-        const [updated] = await tx.query("UPDATE connector_commands SET state='claimed' WHERE id=$1 AND state='pending' RETURNING id, type, payload", [cmd.id]);
-        if (updated) {
-          let payload = {};
-          try { payload = JSON.parse(updated.payload || '{}'); } catch { }
-          claimed.push({ id: updated.id, type: updated.type, payload });
-        }
-      }
-      return claimed;
-    });
-
-    res.json({
-      ok: true,
-      shopId: req.connector.shop_id,
-      shopName: req.connector.shop_name,
-      latestConnectorVersion: CONNECTOR_VERSION,
-      connectorBundleHash: CONNECTOR_BUNDLE_HASH,
-      commands
-    });
-  });
-
-  app.get('/api/connector/bundle', async (req, res) => {
-    res.json(connectorBundlePayload());
-  });
-
-  app.post('/api/connector/commands/:id/complete', async (req, res) => {
-    const ok = req.body.ok !== false;
-    const error = req.body.error ? String(req.body.error).slice(0, 300) : null;
-    const result = req.body.result && typeof req.body.result === 'object' ? req.body.result : null;
-    if (result && Array.isArray(result.printers)) {
-      const cleaned = cleanPrinterList(result.printers).map(p => ({
-        ...p,
-        connectorId: req.connector.id,
-        machineName: req.connector.machine_name || 'Windows PC'
-      }));
-      setScannedPrinters(req.connector.shop_id, req.connector.id, cleaned);
-    }
-    const [updated] = await db.query(
-      "UPDATE connector_commands SET state=$1, result=$2, error=$3, completed_at=$4 WHERE id=$5 AND connector_id=$6 AND shop_id=$7 RETURNING id, state",
-      [ok ? 'done' : 'failed', result ? JSON.stringify(result) : null, error, now(), req.params.id, req.connector.id, req.connector.shop_id]
-    );
-    if (!updated) throw fail(404, 'Connector command not found.');
-    res.json({ ok: true, id: updated.id, state: updated.state });
-  });
-
+  connectorRelayRoutes(app, { db, audit, onProgress });
   app.use('/api/device', async (req, res, next) => {
     const presented = digest(req.headers.authorization?.replace(/^Bearer /, '') || '');
     let [device] = await db.query('SELECT * FROM devices WHERE token=$1 AND active=1', [presented]);
@@ -1468,6 +1179,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       });
       if (!req.destroyed) attempt = await tryClaim();
     }
+    if (attempt.result) notifyOrderUpdate(attempt.result.id, { status: 'printing' });
     if (!res.headersSent) res.json(attempt.result);
     // Diagnostics run after the response and outside the claim transaction.
     if (attempt.skipped.length) alertUnroutableJobs(db, req.device.shop_id, attempt.skipped).catch(() => { });
@@ -1485,20 +1197,29 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (!['submitted', 'awaiting_confirmation', 'failed'].includes(event)) throw fail(400, 'Unknown print event.');
     if (event === 'submitted' && order.lease_state !== 'claimed') throw fail(409, 'Job was already submitted. Do not reprint.');
     if (event === 'awaiting_confirmation' && order.lease_state !== 'submitted') throw fail(409, 'Job has not been submitted.');
+    let nextStatus = null;
     await db.transaction(async tx => {
       const targetStatus = event === 'failed' ? (order.lease_state === 'submitted' ? 'needs_review' : 'failed') : event === 'submitted' ? 'printing' : event;
+      nextStatus = targetStatus;
       const current = await tx.query("UPDATE orders SET status=$1 WHERE id=$2 AND status='printing' AND payment='paid' RETURNING id", [targetStatus, order.id]);
       if (!current.length) throw fail(409, 'This print has already been resolved.');
-      const errorMsg = String(req.body.error || '');
+      const rawPages = req.body.pages_printed;
+      const pagesPrinted = Number.isInteger(rawPages) && rawPages >= 0 ? rawPages : null;
+      const baseErrorMsg = String(req.body.error || '');
+      const errorMsg = pagesPrinted !== null
+        ? `${baseErrorMsg ? baseErrorMsg + ' ' : ''}(pages_printed=${pagesPrinted})`
+        : baseErrorMsg;
       const changed = await tx.query('UPDATE print_leases SET state=$1,expires=$2,detail=$3 WHERE order_id=$4 AND state=$5 RETURNING order_id', [event, new Date(Date.now() + 600000).toISOString(), errorMsg, order.id, order.lease_state]);
       if (!changed.length) throw fail(409, 'Print state changed. Do not resubmit.');
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, targetStatus, req.device.id, `device.${event}`, errorMsg || event, now()]);
       await audit(tx, req.device.id, `device.${event}`, order.id);
     });
+    if (nextStatus) notifyOrderUpdate(order.id, { status: nextStatus });
     if (order.file_name === 'SmartPrint_Diagnostic_Test.pdf' && event === 'failed') {
       onProgress?.({ shopId: order.shop_id, actorId: req.device.id, event: 'test_print_failed', orderId: order.id, deviceId: req.device.id, detail: String(req.body.error || 'failed') });
     }
-    res.json({ ok: true });
+    const pagesPrintedOut = Number.isInteger(req.body.pages_printed) && req.body.pages_printed >= 0 ? req.body.pages_printed : undefined;
+    res.json(pagesPrintedOut !== undefined ? { ok: true, pages_printed: pagesPrintedOut } : { ok: true });
   });
   app.post('/api/owner/orders/:id/resolve-failed', owner, async (req, res) => {
     if (req.body.confirmed !== true) throw fail(400, 'Check the physical output and stop any remaining Windows print queue job first.');
@@ -1509,7 +1230,9 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       await tx.query('DELETE FROM print_leases WHERE order_id=$1', [req.params.id]);
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), req.params.id, changed[0].status, 'failed', req.user.id, 'print.stopped_by_owner', 'manual_stop', now()]);
       await audit(tx, req.user.id, 'print.stopped_by_owner', req.params.id);
-    }); res.json({ ok: true });
+    });
+    notifyOrderUpdate(req.params.id, { status: 'failed' });
+    res.json({ ok: true });
   });
   app.post('/api/owner/orders/:id/cancel', owner, async (req, res) => {
     const shop = await ownerShop(req);
@@ -1542,6 +1265,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       return { ok: true };
     });
     deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    notifyOrderUpdate(req.params.id, { status: 'cancelled' });
     res.json(result);
   });
   return { notifyShopJobReady: notifyJob, listOwnerDevices };
@@ -1562,18 +1286,46 @@ export function cancelRefusal(order) {
 }
 export async function sweepLeases(db) {
   await db.transaction(async tx => {
-    const leases = await tx.query("SELECT * FROM print_leases WHERE expires<$1 AND state IN ('claimed','submitted')", [now()]);
-    for (const lease of leases) {
+    const claimedExpired = await tx.query("SELECT * FROM print_leases WHERE expires<$1 AND state='claimed'", [now()]);
+    for (const lease of claimedExpired) {
       // Lock the order row before the lease row, the same order used by device events and cancellation.
       await tx.query('UPDATE orders SET status=status WHERE id=$1', [lease.order_id]);
-      const changed = await tx.query("UPDATE print_leases SET state='uncertain' WHERE order_id=$1 AND state=$2 RETURNING order_id", [lease.order_id, lease.state]);
-      if (changed.length) await tx.query("UPDATE orders SET status='needs_review' WHERE id=$1 AND status='printing'", [lease.order_id]);
+      const removed = await tx.query("DELETE FROM print_leases WHERE order_id=$1 AND state='claimed' RETURNING order_id", [lease.order_id]);
+      if (removed.length) {
+        const requeued = await tx.query("UPDATE orders SET status='queued' WHERE id=$1 AND status='printing' RETURNING id", [lease.order_id]);
+        if (requeued.length) {
+          await tx.query(
+            'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+            [randomUUID(), lease.order_id, 'printing', 'queued', 'system', 'lease.requeued', 'claimed_lease_expired_before_submit', now()]
+          );
+        }
+      }
+    }
+    const submittedExpired = await tx.query("SELECT * FROM print_leases WHERE expires<$1 AND state='submitted'", [now()]);
+    for (const lease of submittedExpired) {
+      await tx.query('UPDATE orders SET status=status WHERE id=$1', [lease.order_id]);
+      const changed = await tx.query("UPDATE print_leases SET state='uncertain' WHERE order_id=$1 AND state='submitted' RETURNING order_id", [lease.order_id]);
+      if (changed.length) {
+        const flagged = await tx.query("UPDATE orders SET status='needs_review' WHERE id=$1 AND status='printing' RETURNING id", [lease.order_id]);
+        if (flagged.length) {
+          await tx.query(
+            'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+            [randomUUID(), lease.order_id, 'printing', 'needs_review', 'system', 'lease.uncertain', 'submitted_lease_expired', now()]
+          );
+        }
+      }
     }
     const staleAwaiting = await tx.query("SELECT * FROM print_leases WHERE expires<$1 AND state='awaiting_confirmation'", [now()]);
     for (const lease of staleAwaiting) {
       await tx.query('UPDATE orders SET status=status WHERE id=$1', [lease.order_id]);
       await tx.query("UPDATE print_leases SET state='uncertain' WHERE order_id=$1 AND state='awaiting_confirmation'", [lease.order_id]);
-      await tx.query("UPDATE orders SET status='needs_review' WHERE id=$1 AND status='awaiting_confirmation'", [lease.order_id]);
+      const flagged = await tx.query("UPDATE orders SET status='needs_review' WHERE id=$1 AND status='awaiting_confirmation' RETURNING id", [lease.order_id]);
+      if (flagged.length) {
+        await tx.query(
+          'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+          [randomUUID(), lease.order_id, 'awaiting_confirmation', 'needs_review', 'system', 'lease.uncertain', 'confirmation_lease_expired', now()]
+        );
+      }
     }
   });
 }

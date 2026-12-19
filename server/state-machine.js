@@ -64,6 +64,15 @@ export function canTransition(fromStatus, toStatus, role = 'system') {
   return Boolean(roleAllowed && roleAllowed.includes(toStatus));
 }
 
+export function assertTransition(fromStatus, toStatus, role = 'system') {
+  if (!canTransition(fromStatus, toStatus, role)) {
+    const err = new Error(`Cannot transition order from '${fromStatus}' to '${toStatus}'.`);
+    err.status = 409;
+    err.code = 'order.invalid_transition';
+    throw err;
+  }
+}
+
 const now = () => new Date().toISOString();
 
 export async function transitionOrder(tx, orderId, toStatus, {
@@ -123,17 +132,10 @@ export async function transitionOrder(tx, orderId, toStatus, {
   }
 
   const historyId = randomUUID();
-  try {
-    await tx.query('SAVEPOINT state_machine_hist_sp');
-    await tx.query(
-      'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
-      [historyId, orderId, current.status, toStatus, String(actor).slice(0, 100), String(action).slice(0, 100), String(detail || '').slice(0, 255), now()]
-    );
-    await tx.query('RELEASE SAVEPOINT state_machine_hist_sp');
-  } catch (histErr) {
-    await tx.query('ROLLBACK TO SAVEPOINT state_machine_hist_sp').catch(() => {});
-    console.warn('[SmartPrint StateMachine] Non-critical order_history insert failed in transitionOrder:', histErr.message);
-  }
+  await tx.query(
+    'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+    [historyId, orderId, current.status, toStatus, String(actor).slice(0, 100), String(action).slice(0, 100), String(detail || '').slice(0, 255), now()]
+  );
 
   return updated;
 }

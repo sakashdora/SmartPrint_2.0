@@ -2,7 +2,9 @@
 // Photo Collage Composer, Multi-Page PDF Editor Bridge, and Visual Page Picker.
 
 import { A4_PT, buildPdfFromJpegPages, fileToJpegBytes } from './pdf-pack.js';
-import { applyFilterToImageData } from './crop.js';
+
+let _applyFilterPromise;
+const loadApplyFilter = () => (_applyFilterPromise ??= import('./crop.js').then(m => m.applyFilterToImageData));
 
 export const CR80_PT = Object.freeze({ width: 242.65, height: 153.07 }); // 85.6 x 54.0 mm
 
@@ -268,6 +270,7 @@ export async function applyQuickTransformToFile(file, { rotation = 0, filter = '
   ctx.restore();
 
   if (filter !== 'original') {
+    const applyFilterToImageData = await loadApplyFilter();
     const imgData = ctx.getImageData(0, 0, outW, outH);
     applyFilterToImageData(imgData, filter);
     ctx.putImageData(imgData, 0, 0);
@@ -285,8 +288,8 @@ export async function applyQuickTransformToFile(file, { rotation = 0, filter = '
  * so multi-page PDFs can be visually picked and edited page-by-page without losing pages.
  */
 export async function renderPdfPages(pdfFile, { scale = 1.6, maxPages = 40 } = {}) {
-  const pdfjs = await import('/vendor/pdfjs/pdf.mjs');
-  pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
+  const pdfjs = await import('/vendor/pdfjs/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
   const buf = await pdfFile.arrayBuffer();
   const task = pdfjs.getDocument({
     data: new Uint8Array(buf),
@@ -556,6 +559,7 @@ export async function renderLiveSheetPreview(canvas, {
   }
 
   if (color === 'bw') {
+    const applyFilterToImageData = await loadApplyFilter();
     const imgData = ctx.getImageData(0, 0, sheetWidth, sheetHeight);
     applyFilterToImageData(imgData, 'grayscale');
     ctx.putImageData(imgData, 0, 0);

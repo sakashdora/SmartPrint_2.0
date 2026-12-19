@@ -1,18 +1,10 @@
 import { icon } from './ui.js';
-import { downloadPdf, showDocument, getDocPageCount } from './viewer.js';
 import { waitForQuote } from './preparation.js';
-import { openDocumentEditor } from './crop.js';
-import {
-  parseRangeToSet,
-  pagesToRangeString,
-  loadImageFromFile,
-  applyQuickTransformToFile,
-  renderPdfPages,
-  composeMultiPagePdf,
-  composeIdCardPdf,
-  composeCollagePdf,
-  renderLiveSheetPreview
-} from './studio.js';
+
+let _viewerPromise, _cropPromise, _studioPromise, studioMod = null;
+const loadViewer = () => (_viewerPromise ??= import('./viewer.js'));
+const loadCrop = () => (_cropPromise ??= import('./crop.js'));
+const loadStudio = () => (_studioPromise ??= import('./studio.js').then(m => (studioMod = m)));
 
 const pdfPreviewPagesCache = new WeakMap();
 const imageElementCache = new WeakMap();
@@ -20,7 +12,7 @@ async function loadCachedImage(file) {
   if (!file) return null;
   let promise = imageElementCache.get(file);
   if (!promise) {
-    promise = loadImageFromFile(file).catch(err => {
+    promise = loadStudio().then(s => s.loadImageFromFile(file)).catch(err => {
       imageElementCache.delete(file);
       throw err;
     });
@@ -31,7 +23,7 @@ async function loadCachedImage(file) {
 async function renderCachedPdfPages(file) {
   let promise = pdfPreviewPagesCache.get(file);
   if (!promise) {
-    promise = renderPdfPages(file, { scale: 0.85, maxPages: 12 }).catch(err => {
+    promise = loadStudio().then(s => s.renderPdfPages(file, { scale: 0.85, maxPages: 12 })).catch(err => {
       pdfPreviewPagesCache.delete(file);
       throw err;
     });
@@ -439,6 +431,8 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
 
   const isImage = file => /\.(png|jpe?g)$/i.test(file?.name || '');
   const isPdfFile = file => /\.pdf$/i.test(file?.name || '');
+  const viewerMod = await loadViewer();
+  void loadStudio().catch(() => {});
 
   const onlinePayments = shop.onlinePayments ?? health.payments;
   let razorpayWarmStarted = false;
@@ -1272,7 +1266,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       return;
     }
     const maxButtons = Math.min(total, 30);
-    const currentSet = parseRangeToSet(form.elements.range?.value ?? '', total);
+    const currentSet = studioMod ? studioMod.parseRangeToSet(form.elements.range?.value ?? '', total) : null;
     picker.hidden = false;
     if (picker.dataset?.total === String(total) && picker.querySelector?.('[data-page-pick]')) {
       picker.querySelectorAll('[data-page-pick]').forEach(btn => {
@@ -1293,16 +1287,17 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       (total > maxButtons ? `<span class="muted small">+${total - maxButtons} more (use range box)</span>` : '');
 
     picker.querySelectorAll('[data-page-pick]').forEach(btn => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
+        const studio = await loadStudio();
         const p = Number(btn.dataset.pagePick);
-        const set = parseRangeToSet(form.elements.range?.value ?? '', total) || new Set(Array.from({ length: total }, (_, i) => i + 1));
+        const set = studio.parseRangeToSet(form.elements.range?.value ?? '', total) || new Set(Array.from({ length: total }, (_, i) => i + 1));
         if (set.has(p)) {
           if (set.size <= 1) { notify('At least 1 page must stay selected.'); return; }
           set.delete(p);
         } else {
           set.add(p);
         }
-        form.elements.range.value = pagesToRangeString(set, total);
+        form.elements.range.value = studio.pagesToRangeString(set, total);
         form.elements.range.dispatchEvent(new Event('input', { bubbles: true }));
       };
     });
@@ -1364,17 +1359,18 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     }
 
     if (pills) pills.hidden = false;
+    const studio = await loadStudio();
     const options = readOptions();
     let selectedSources = livePageSources;
     if (studioMode === 'document' && livePageSources.length > 1) {
-      const set = parseRangeToSet(options.range, livePageSources.length);
+      const set = studio.parseRangeToSet(options.range, livePageSources.length);
       if (set && set.size) {
         selectedSources = [...set].sort((a, b) => a - b).map(n => livePageSources[n - 1]).filter(Boolean);
       }
     }
 
     const layoutType = studioMode === 'collage' ? 'collage' : studioMode === 'idcard' ? 'card' : options.layout;
-    const { totalSheets } = await renderLiveSheetPreview(canvas, {
+    const { totalSheets } = await studio.renderLiveSheetPreview(canvas, {
       pageSources: selectedSources,
       layout: layoutType,
       color: options.color,
@@ -1537,6 +1533,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         originalFiles = [idCardState.frontOrig, idCardState.backOrig].filter(Boolean);
         editedFiles = [front, back];
       } else {
+        const { composeIdCardPdf } = await loadStudio();
         const sheetPdf = await composeIdCardPdf({
           frontFile: front,
           backFile: back,
@@ -1557,6 +1554,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     } else if (studioMode === 'collage') {
       if (!imageItems.length) { files = []; renderStudioPanels(); return; }
       const activeList = imageItems.map(it => it.editedFile || it.origFile);
+      const { composeCollagePdf } = await loadStudio();
       const collagePdf = await composeCollagePdf({
         files: activeList,
         perSheet: collageState.perSheet,
@@ -1573,6 +1571,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       pageTotalKnown = true;
     } else if (studioMode === 'document' && imageItems.length > 1) {
       const activeList = imageItems.map(it => it.editedFile || it.origFile);
+      const { composeMultiPagePdf } = await loadStudio();
       const mergedPdf = await composeMultiPagePdf(activeList, { fileName: 'scanned-document.pdf' });
       if (gen !== composeGeneration) return;
       files = [mergedPdf];
@@ -1634,6 +1633,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     if (!item) return;
     const base = item.editedFile || item.origFile;
     try {
+      const { applyQuickTransformToFile } = await loadStudio();
       const rotated = await applyQuickTransformToFile(base, { rotation: 90 });
       item.editedFile = rotated;
       item.isEdited = true;
@@ -1650,6 +1650,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     if (!item) return;
     const target = item.editedFile || item.origFile;
     try {
+      const { openDocumentEditor } = await loadCrop();
       const result = await openDocumentEditor({
         file: target,
         pageIndex: index,
@@ -1666,6 +1667,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         item.editedFile = result.file;
         item.isEdited = true;
         if (result.meta?.applyAll && (result.meta.filter !== 'original' || result.meta.rotation)) {
+          const { applyQuickTransformToFile } = await loadStudio();
           for (let i = 0; i < imageItems.length; i++) {
             if (i === index) continue;
             const other = imageItems[i];
@@ -1825,6 +1827,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         : (idCardState.frontEdited || idCardState.frontOrig);
       if (!targetFile) { notify(`Upload the ${targetSlot} side first.`); return; }
       try {
+        const { openDocumentEditor } = await loadCrop();
         const result = await openDocumentEditor({
           file: targetFile,
           initialMode,
@@ -1859,6 +1862,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     if (origTarget && isPdfFile(origTarget)) {
       try {
         notify('Rendering PDF pages for editing...');
+        const [{ renderPdfPages, applyQuickTransformToFile, composeMultiPagePdf }, { openDocumentEditor }] = await Promise.all([loadStudio(), loadCrop()]);
         if (!pdfPageItems.length) {
           const rendered = await renderPdfPages(origTarget, { scale: 1.55, maxPages: 40 });
           pdfPageItems = rendered.pages.map((f, idx) => ({
@@ -1915,6 +1919,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       return;
     }
     try {
+      const { openDocumentEditor } = await loadCrop();
       const result = await openDocumentEditor({
         file: targetFile,
         initialMode,
@@ -2000,12 +2005,14 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
   document.querySelector('#btn-id-rot-front')?.addEventListener('click', async () => {
     const src = idCardState.frontEdited || idCardState.frontOrig;
     if (!src) return;
+    const { applyQuickTransformToFile } = await loadStudio();
     idCardState.frontEdited = await applyQuickTransformToFile(src, { rotation: 90 });
     await syncComposedStudioFiles();
   });
   document.querySelector('#btn-id-rot-back')?.addEventListener('click', async () => {
     const src = idCardState.backEdited || idCardState.backOrig;
     if (!src) return;
+    const { applyQuickTransformToFile } = await loadStudio();
     idCardState.backEdited = await applyQuickTransformToFile(src, { rotation: 90 });
     await syncComposedStudioFiles();
   });
@@ -2175,6 +2182,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       ? 'Original document preview. Upload continues in the background. Use “View print layout” to check page selection and layout when ready.'
       : 'Office documents need conversion. A print layout preview will be available when conversion finishes. For a faster preview, choose a PDF.';
     if (!supported) return;
+    const { showDocument } = viewerMod;
     await Promise.all(selected.map(async file => {
       const panel = document.createElement('div');
       panel.className = 'preview-item-panel';
@@ -2205,6 +2213,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     const help = document.querySelector('#preview-help');
     help.textContent = 'Loading prepared pages…';
     try {
+      const { downloadPdf, showDocument } = await loadViewer();
       const blob = await downloadPdf(`/api/quotes/${current.id}/preview`, current.token);
       if (generation !== revision || !form.isConnected) return;
       preview?.destroy();
@@ -2417,10 +2426,14 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         const part = nextPart++;
         const start = part * info.chunkSize;
         const chunkBlob = payloadFile.slice(start, Math.min(payloadFile.size, start + info.chunkSize));
-        const base64Data = await readChunkBase64(chunkBlob);
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
-            await api(`/api/uploads/${info.id}/chunks/${part}`, { method: 'PUT', token: info.token, body: { data: base64Data } });
+            if (typeof Blob !== 'undefined' && chunkBlob instanceof Blob) {
+              await api(`/api/uploads/${info.id}/chunks/${part}`, { method: 'PUT', token: info.token, body: chunkBlob });
+            } else {
+              const base64Data = await readChunkBase64(chunkBlob);
+              await api(`/api/uploads/${info.id}/chunks/${part}`, { method: 'PUT', token: info.token, body: { data: base64Data } });
+            }
             completedParts++;
             updateProgress();
             break;
@@ -2609,7 +2622,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       if (/\.pdf$/i.test(files[0]?.name || '')) {
         knownPageCount = 1;
         pageTotalKnown = false;
-        getDocPageCount(files[0]).then(count => {
+        loadViewer().then(v => v.getDocPageCount(files[0])).then(count => {
           if (count) {
             knownPageCount = count;
             pageTotalKnown = true;
