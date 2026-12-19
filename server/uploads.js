@@ -1,8 +1,10 @@
+import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { token, digest, encrypt } from './security.js';
 import { saveShopChunk, readShopChunkBytes } from './storage.js';
 export const CHUNK = 1024 * 1024;
 const fail = (status, message) => Object.assign(new Error(message), { status });
+
 export function uploadRoutes(app, db, key) {
   app.post('/api/uploads', async (req, res) => {
     const [shop] = await db.query("SELECT id FROM shops WHERE slug=$1 AND status='active'", [req.body.slug]);
@@ -19,18 +21,28 @@ export function uploadRoutes(app, db, key) {
     });
     res.status(201).json({ id, token: secret, chunkSize: CHUNK });
   });
-  app.put('/api/uploads/:id/chunks/:part', async (req, res) => {
+
+  // Supports both raw binary (application/octet-stream, zero Base64 bloat) and legacy JSON { data: base64 }.
+  app.put('/api/uploads/:id/chunks/:part', express.raw({ type: 'application/octet-stream', limit: '1500kb' }), async (req, res) => {
     const [upload] = await db.query('SELECT * FROM uploads WHERE id=$1 AND token=$2 AND expires>$3', [req.params.id, digest(req.headers.authorization?.replace(/^Bearer /, '') || ''), new Date().toISOString()]);
     if (!upload) throw fail(404, 'Upload expired. Choose the file again.');
-    const part = Number(req.params.part), data = req.body.data;
-    if (!Number.isInteger(part) || part < 0 || part >= Math.ceil(upload.size / CHUNK) || typeof data !== 'string' || data.length > 1400000) throw fail(400, 'Invalid upload part.');
-    const bytes = Buffer.from(data, 'base64');
+    const part = Number(req.params.part);
+    if (!Number.isInteger(part) || part < 0 || part >= Math.ceil(upload.size / CHUNK)) throw fail(400, 'Invalid upload part.');
+    let bytes;
+    if (Buffer.isBuffer(req.body)) {
+      bytes = req.body;
+    } else {
+      const data = req.body?.data;
+      if (typeof data !== 'string' || data.length > 1400000) throw fail(400, 'Invalid upload part.');
+      bytes = Buffer.from(data, 'base64');
+    }
     if (bytes.length !== Math.min(CHUNK, upload.size - part * CHUNK)) throw fail(400, 'Upload part size does not match.');
     const sealed = encrypt(bytes, key);
     await saveShopChunk(db, { uploadId: upload.id, part, sealed });
     res.json({ received: true });
   });
 }
+
 export async function resolveUploads(files, shopId, db, key) {
   if (!Array.isArray(files) || files.length < 1 || files.length > 2) throw fail(400, 'Choose one file or two card images.');
   const result = []; let size = 0;
@@ -46,6 +58,7 @@ export async function resolveUploads(files, shopId, db, key) {
   }
   return result;
 }
+
 export function sendPdf(req, res, bytes) {
   res.type('pdf').set({ 'Accept-Ranges': 'bytes', 'Content-Disposition': 'inline; filename="smartprint.pdf"' });
   const range = req.headers.range;

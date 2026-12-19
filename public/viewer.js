@@ -9,8 +9,8 @@ export async function showDocument(container, blob, { title = 'Print preview' } 
     const url = URL.createObjectURL(blob); image.src = url; image.onload = () => URL.revokeObjectURL(url); image.onerror = () => URL.revokeObjectURL(url);
     container.replaceChildren(image); return { destroy() { image.remove(); URL.revokeObjectURL(url); }, numPages: 1 };
   }
-  pdfjs ??= await import('/vendor/pdfjs/pdf.mjs');
-  pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
+  pdfjs ??= await import('/vendor/pdfjs/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
   const task = pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false, maxImageSize: 20_000_000, standardFontDataUrl: '/vendor/pdfjs-fonts/', wasmUrl: '/vendor/pdfjs-wasm/' });
   const pdf = await task.promise;
   if (active.get(container) !== generation) { await task.destroy(); return { destroy() {}, numPages: pdf.numPages }; }
@@ -50,8 +50,8 @@ export async function getDocPageCount(blob) {
       }
     } catch {}
     try {
-      pdfjs ??= await import('/vendor/pdfjs/pdf.mjs');
-      pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
+      pdfjs ??= await import('/vendor/pdfjs/pdf.min.mjs');
+      pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
       const task = pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()), isEvalSupported: false, maxImageSize: 20_000_000, standardFontDataUrl: '/vendor/pdfjs-fonts/', wasmUrl: '/vendor/pdfjs-wasm/' });
       const pdf = await task.promise;
       const count = pdf.numPages;

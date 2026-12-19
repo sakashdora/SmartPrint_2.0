@@ -19,14 +19,12 @@ export async function prepare(files, options) {
   if (options.layout === 'card' ? files.length !== 2 : files.length !== 1) throw new Error('Card pair needs two images; other layouts need one file.');
   const source = await PDFDocument.create();
   let totalBytes = 0;
-  let hasPdfInput = false;
   for (const file of files) {
     if (typeof file.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(file.data)) throw new Error('Invalid upload encoding.');
     const bytes = Buffer.from(file.data, 'base64'); totalBytes += bytes.length;
     if (totalBytes > 20 * 1024 * 1024) throw new Error('Upload up to 20 MiB in total.');
     const isPdf = bytes.subarray(0, 5).toString() === '%PDF-';
     if (isPdf) {
-      hasPdfInput = true;
       if (options.layout === 'card') throw new Error('Use two JPG or PNG images for a card pair.');
       if (options.crop || options.enhance || options.smartCrop || options.rotate) throw new Error('Crop, rotate and enhancement are available for images. Reset these options for a PDF.');
       const pdf = await PDFDocument.load(bytes);

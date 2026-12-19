@@ -1,6 +1,6 @@
 // SmartPrint Mobile Web App Service Worker
 const CACHE_NAME = 'smartprint-pwa-v2';
-const STATIC_ASSET_RE = /\.(?:js|css|png|jpg|jpeg|svg|webp|ico|woff2?|wasm)(\?.*)?$/i;
+const STATIC_ASSET_RE = /\.(?:m?js|css|png|jpg|jpeg|svg|webp|ico|woff2?|wasm)(\?.*)?$/i;
 
 self.addEventListener('install', () => {
   self.skipWaiting();

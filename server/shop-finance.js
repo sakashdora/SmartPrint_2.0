@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { razorpayBreaker } from './circuit-breaker.js';
 import { shopPayouts } from './shop-payouts.js';
 import { shopLedger } from './shop-ledger.js';
 import { shopFinancePolicy } from './shop-finance-policy.js';
@@ -27,17 +28,19 @@ export function shopFinance({ db, config, audit }) {
 
   async function gateway(path, { method = 'GET', body, headers = {} } = {}) {
     const credentials = Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64');
-    try {
-      const response = await fetch(`https://api.razorpay.com${path}`, {
-        method, headers: { Authorization: `Basic ${credentials}`, ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
-        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(8000), redirect: 'error'
-      });
-      if (!response.ok) throw fail(502, 'Razorpay could not complete this request. Check the provider record before retrying.');
-      return await response.json();
-    } catch (error) {
-      if (error.status) throw error;
-      throw fail(503, 'Razorpay did not confirm the outcome. Reconcile the record before retrying.');
-    }
+    return razorpayBreaker.exec(async () => {
+      try {
+        const response = await fetch(`https://api.razorpay.com${path}`, {
+          method, headers: { Authorization: `Basic ${credentials}`, ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+          ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(8000), redirect: 'error'
+        });
+        if (!response.ok) throw Object.assign(fail(502, 'Razorpay could not complete this request. Check the provider record before retrying.'), { upstreamStatus: response.status });
+        return await response.json();
+      } catch (error) {
+        if (error.status) throw error;
+        throw fail(503, 'Razorpay did not confirm the outcome. Reconcile the record before retrying.');
+      }
+    }, { isFailure: err => !err.upstreamStatus || err.upstreamStatus >= 500 || err.upstreamStatus === 429 });
   }
 
   async function linkedAccount(shopId, q = db) {

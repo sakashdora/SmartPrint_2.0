@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { token, digest } from './security.js';
 import { putObject, markObjectDeleted } from './storage.js';
+import { isPrinterStatusBlocking } from './printer-health.js';
 import { settleJob, releaseJob } from './wallet.js';
 import { emitEvent, publicEventName } from './webhooks.js';
 
@@ -33,7 +34,7 @@ export const printerSupports = (printer, job) =>
 export const agentOnline = lastSeen => Boolean(lastSeen) && Date.now() - Date.parse(lastSeen) < AGENT_ONLINE_MS;
 // A printer Windows itself reports as Offline (unplugged, switched off, network copy without a device) cannot print, even
 // though its agent is alive. Real hardware showed this: an Offline Brother copy was still being offered work.
-export const printerUsable = printer => agentOnline(printer.agent_seen) && String(printer.device_status ?? '').toLowerCase() !== 'offline';
+export const printerUsable = printer => agentOnline(printer.agent_seen) && !isPrinterStatusBlocking(printer.device_status);
 
 const queueEvent = async (tx, orgId, jobId, type, actor, data = {}) => {
   await tx.query('INSERT INTO queue_events (id,org_id,job_id,type,actor,data,created) VALUES ($1,$2,$3,$4,$5,$6,$7)', [randomUUID(), orgId, jobId, type, actor, JSON.stringify(data), now()]);
@@ -124,7 +125,7 @@ export async function claimJobs(db, agent, printerIds) {
       if (!printer) continue;
       const [busy] = await tx.query(`SELECT id FROM print_attempts WHERE printer_id=$1 AND state IN ('claimed','submitted','uncertain') LIMIT 1`, [printer.id]);
       if (busy) continue; // one job at a time per printer; an uncertain job blocks it until an operator decides
-      if (String(printer.device_status ?? '').toLowerCase() === 'offline') continue; // Windows says it cannot print
+      if (isPrinterStatusBlocking(printer.device_status)) continue; // Printer health reports a blocking fault (offline, jam, out of paper/toner, paused)
       const pools = await tx.query('SELECT p.id, p.scheduler, p.max_wait_seconds FROM pool_members m JOIN printer_pools p ON p.id=m.pool_id WHERE m.printer_id=$1 ORDER BY p.name', [printer.id]);
       if (!pools.length) continue;
       // Compatibility is decided in SQL and ONE row is taken per pool. Locking a long candidate list with SKIP LOCKED

@@ -45,9 +45,13 @@ const FLAGS = [
 ];
 
 const BY_NAME = {
-  normal: 'ready', ready: 'ready', idle: 'ready', offline: 'offline', error: 'error', paperjam: 'paper_jam', paperout: 'paper_out',
-  paperproblem: 'paper_problem', dooropen: 'door_open', notoner: 'toner_out', tonerlow: 'toner_low', paused: 'paused',
-  userintervention: 'attention', outofmemory: 'out_of_memory', printing: 'printing', busy: 'busy', outputbinfull: 'output_bin_full'
+  normal: 'ready', ready: 'ready', idle: 'ready', powersave: 'ready',
+  offline: 'offline', error: 'error', paperjam: 'paper_jam', paperout: 'paper_out',
+  paperproblem: 'paper_problem', dooropen: 'door_open', coveropen: 'door_open',
+  notoner: 'toner_out', tonerout: 'toner_out', tonerlow: 'toner_low', paused: 'paused',
+  userintervention: 'attention', needsattention: 'attention', outofmemory: 'out_of_memory',
+  printing: 'printing', busy: 'busy', processing: 'busy', warmingup: 'busy', initializing: 'busy', waiting: 'busy',
+  outputbinfull: 'output_bin_full', notavailable: 'not_available', usbmissing: 'usb_missing'
 };
 
 export const HEALTH_STATES = Object.freeze({
@@ -96,6 +100,10 @@ function classifyStatusCode(code) {
   if (!flags.length) return { state: 'unknown', ...HEALTH_STATES.unknown, flags: [] }; // only bits we do not understand
   const [, state, , blocking] = flags.find(f => f[3]) ?? flags[0];
   return { state, ...HEALTH_STATES[state], flags: flags.map(f => f[2]) };
+}
+
+export function isPrinterStatusBlocking(status) {
+  return classifyPrinterHealth(status).blocking;
 }
 
 // The one place that decides what a device is, from its database row.

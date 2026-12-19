@@ -39,6 +39,7 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       max: Number(process.env.PG_POOL_MAX) || 10,
       connectionTimeoutMillis: 10000,
       idleTimeoutMillis: 60000,
+      statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 15000),
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000
     });

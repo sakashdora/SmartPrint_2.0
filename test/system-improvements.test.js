@@ -1,0 +1,379 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { boot, pdf } from './helpers/edu.js';
+import { AgentCore } from '../agent/core.js';
+import {
+  simulatedDriver,
+  cupsDriver,
+  createDriver,
+  parseLpstatPrinters,
+  parseLpoptions,
+  mapCupsStatus,
+  trackCompletion
+} from '../agent/drivers.js';
+import { systemdUnit, launchdPlist, windowsTaskXml, installService } from '../agent/service.js';
+import { CircuitBreaker } from '../server/circuit-breaker.js';
+import { configureStorage, deleteExternalObjectKeys, sweepObjectStore, pendingExternalDeleteCount } from '../server/storage.js';
+import { loadKey, encrypt, decrypt } from '../server/security.js';
+import { isPrinterStatusBlocking } from '../server/printer-health.js';
+
+const OWNER_PASSWORD = 'SmartPrintDemo!2026';
+
+test('CUPS parser, driver, platform selector, and service manifests work cross-platform', async () => {
+  assert.equal(mapCupsStatus('printer HP is idle. enabled since ...'), 'Ready');
+  assert.equal(mapCupsStatus('printer HP disabled since ... - media-jam'), 'Paper jam');
+  assert.equal(mapCupsStatus('printer HP now printing. toner-low'), 'Toner low');
+  assert.equal(mapCupsStatus('printer HP stopped. toner-empty'), 'No toner');
+
+  const lpP = [
+    'printer Canon_USB is idle.  enabled since Mon',
+    '\tAlerts: toner-low',
+    'printer Xerox_Net disabled since Tue',
+    '\treason: media-empty'
+  ].join('\n');
+  const lpV = [
+    'device for Canon_USB: usb://Canon/LBP2900',
+    'device for Xerox_Net: ipp://192.168.1.50/ipp/print'
+  ].join('\n');
+  assert.deepEqual(parseLpstatPrinters(lpP, lpV), [
+    { name: 'Canon_USB', uri: 'usb://Canon/LBP2900', connection: 'usb', status: 'Toner low' },
+    { name: 'Xerox_Net', uri: 'ipp://192.168.1.50/ipp/print', connection: 'network', status: 'Paper out' }
+  ]);
+
+  assert.deepEqual(
+    parseLpoptions('ColorModel/Color Mode: *Gray RGB\nDuplex/2-Sided Printing: None *DuplexNoTumble DuplexTumble'),
+    { color: true, duplex: true }
+  );
+  assert.deepEqual(parseLpoptions('ColorModel/Color Mode: *Gray'), { color: false, duplex: undefined });
+
+  const calls = [];
+  const driver = cupsDriver({
+    execImpl: async (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'lp') return { stdout: 'request id is Xerox_Net-42 (1 file(s))' };
+      if (cmd === 'lpstat') return { stdout: '' };
+      return { stdout: '' };
+    }
+  });
+  const printRes = await driver.print({
+    printerName: 'Xerox_Net',
+    pdfPath: '/tmp/doc.pdf',
+    options: { color: 'color', duplex: true, copies: 3 }
+  });
+  assert.equal(printRes.outcome, 'completed');
+  assert.equal(calls[0][0], 'lp');
+  assert.ok(calls[0][1].includes('print-color-mode=color'));
+  assert.ok(calls[0][1].includes('sides=two-sided-long-edge'));
+  assert.ok(calls[0][1].includes('3'));
+
+  assert.equal(typeof createDriver({ simulate: true }).printed, 'object');
+  assert.equal(typeof createDriver({ platform: 'linux' }).listPrinters, 'function');
+
+  assert.match(systemdUnit({ dir: '/etc/smartprint', portalPort: 17640 }), /ExecStart=.*launcher\.js.*--portal.*17640/);
+  assert.match(launchdPlist({ dir: '/Library/SmartPrint' }), /<key>KeepAlive<\/key><true\/>/);
+  assert.match(windowsTaskXml({ dir: 'C:\\Agent' }), /<RestartOnFailure>/);
+  const dryLinux = installService({ platform: 'linux', dir: '/tmp/sp-agent', dryRun: true });
+  assert.equal(dryLinux.installed, false);
+  assert.match(dryLinux.target, /smartprint-agent\.service$/);
+});
+
+test('trackCompletion calls removeJob when a print job times out', async () => {
+  let removedId = null;
+  const res = await trackCompletion({
+    list: async () => [{ Id: 99, DocumentName: 'doc.pdf', PagesPrinted: 2, JobStatus: 'Error' }],
+    fileName: 'doc.pdf',
+    intervalMs: 0,
+    errorLimitMs: -1,
+    sleepImpl: async () => {},
+    removeJob: async id => { removedId = id; }
+  });
+  assert.equal(res.outcome, 'failed');
+  assert.equal(res.pages, 2);
+  assert.equal(removedId, 99);
+});
+
+test('agent recovers cleanly from crash in claimed state and retries recoverable printer errors with backoff', async t => {
+  const ctx = await boot(t), admin = await ctx.org('agent-reliability');
+  const dir = mkdtempSync(join(tmpdir(), 'agent-rel-'));
+  let core;
+  t.after(() => { core?.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+
+  let attempts = 0;
+  const driver = simulatedDriver({
+    onPrint: () => {
+      attempts++;
+      if (attempts === 1) return { outcome: 'failed', error: 'Printer offline temporarily', nothingPrinted: true, recoverable: true };
+      return { outcome: 'completed', pages: 1 };
+    }
+  });
+
+  const created = await ctx.call('/api/v2/edu/agents', { method: 'POST', cookie: admin.cookie, body: { name: 'Retry PC' } });
+  core = new AgentCore({ dir, driver, url: ctx.base, vaultMode: 'file', printRetryDelaysMs: [1, 2] });
+  await core.enroll(created.body.enrolmentCode);
+  await core.cycle();
+
+  // 1) Simulate crash while state === 'claimed' (real server claim interrupted before download finished)
+  const job1 = await ctx.job(admin.orgId);
+  const printerId = Object.values(core.printerIds)[0];
+  const claimRes = await fetch(`${ctx.base}/api/agent/v2/jobs/claim`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${core.credential}`, 'X-Agent-Instance': core.instanceId, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ printerIds: [printerId], waitSeconds: 0 })
+  });
+  const claimed = (await claimRes.json()).jobs[0];
+  core.db.prepare(
+    'INSERT INTO journal (attempt_id,job_id,printer_id,lease_token,state,options,pages,created) VALUES (?,?,?,?,?,?,?,?)'
+  ).run(claimed.attemptId, job1, printerId, claimed.leaseToken, 'claimed', '{}', 1, new Date().toISOString());
+  await core.cycle();
+  assert.equal(core.liveJournal().length, 0, 'claimed entry dropped cleanly after crash');
+  assert.equal(attempts, 0, 'crashed claimed entry does not call driver directly');
+  const [row1] = await ctx.db.query('SELECT status FROM print_jobs WHERE id=$1', [job1]);
+  assert.equal(row1.status, 'failed', 'job failed cleanly with nothingPrinted so operator can retry');
+
+  // 2) Recoverable pre-spool failure retries with backoff and finishes cleanly on attempt 2
+  const job2 = await ctx.job(admin.orgId);
+  await core.cycle();
+  assert.equal(attempts, 2);
+  assert.equal(driver.printed.length, 2);
+  const [row2] = await ctx.db.query('SELECT status FROM print_jobs WHERE id=$1', [job2]);
+  assert.equal(row2.status, 'completed');
+});
+
+test('blocking printer faults prevent Edu job claims and emit agent_health_events', async t => {
+  const ctx = await boot(t), admin = await ctx.org('health-block');
+  assert.equal(isPrinterStatusBlocking('Paper jam'), true);
+  assert.equal(isPrinterStatusBlocking('Toner low'), false);
+  assert.equal(isPrinterStatusBlocking('Ready'), false);
+
+  let status = 'Ready';
+  const driver = {
+    async listPrinters() { return [{ name: 'Hall Printer', color: false, duplex: false, status }]; },
+    async print() { return { outcome: 'completed', pages: 1 }; }
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'agent-health-'));
+  let core;
+  t.after(() => { core?.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  const created = await ctx.call('/api/v2/edu/agents', { method: 'POST', cookie: admin.cookie, body: { name: 'Health PC' } });
+  core = new AgentCore({ dir, driver, url: ctx.base, vaultMode: 'file', reportMs: 0, heartbeatMs: 0 });
+  await core.enroll(created.body.enrolmentCode);
+  await core.cycle();
+
+  const jobId = await ctx.job(admin.orgId);
+  status = 'Paper jam';
+  await core.cycle(); // reports Paper jam -> blocked from claiming jobId
+  const [jobAfterFault] = await ctx.db.query('SELECT status FROM print_jobs WHERE id=$1', [jobId]);
+  assert.equal(jobAfterFault.status, 'queued', 'jammed printer must not claim job');
+
+  const faultEvents = await ctx.db.query("SELECT kind FROM agent_health_events WHERE org_id=$1 ORDER BY created", [admin.orgId]);
+  assert.ok(faultEvents.some(e => e.kind === 'printer.fault'));
+
+  status = 'Ready';
+  await core.cycle();
+  const [jobAfterRecovery] = await ctx.db.query('SELECT status FROM print_jobs WHERE id=$1', [jobId]);
+  assert.equal(jobAfterRecovery.status, 'completed');
+  const allEvents = await ctx.db.query("SELECT kind FROM agent_health_events WHERE org_id=$1 ORDER BY created", [admin.orgId]);
+  assert.ok(allEvents.some(e => e.kind === 'printer.recovered'));
+});
+
+test('CircuitBreaker, pending S3 delete retry, and FILE_ENCRYPTION_KEYS rotation work as designed', async t => {
+  const breaker = new CircuitBreaker({ name: 'TestAPI', failureThreshold: 2, cooldownMs: 50, maxConcurrent: 1 });
+  // 4xx does not trip circuit
+  await assert.rejects(() => breaker.exec(async () => { throw Object.assign(new Error('bad input'), { status: 400 }); }), /bad input/);
+  assert.equal(breaker.status().state, 'closed');
+  // Two 5xx trip circuit
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(() => breaker.exec(async () => { throw Object.assign(new Error('down'), { status: 503 }); }), /down/);
+  }
+  assert.equal(breaker.status().state, 'open');
+  await assert.rejects(() => breaker.exec(async () => 'ok'), /temporarily unavailable/);
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(await breaker.exec(async () => 'recovered'), 'recovered');
+  assert.equal(breaker.status().state, 'closed');
+
+  // Pending S3 delete queue retries on sweepObjectStore
+  const { db } = await boot(t);
+  let failDeletes = true;
+  const deleted = [];
+  configureStorage({
+    client: {
+      async put() {},
+      async get() { return Buffer.alloc(0); },
+      async delete(k) {
+        if (failDeletes) throw new Error('transient R2 timeout');
+        deleted.push(k);
+      }
+    },
+    master: loadKey()
+  });
+  t.after(() => configureStorage({ env: {}, master: loadKey() }));
+  await deleteExternalObjectKeys(['shop/docs/demo/doc-1']);
+  assert.equal(pendingExternalDeleteCount(), 1);
+  failDeletes = false;
+  const purged = await sweepObjectStore(db);
+  assert.equal(purged, 1);
+  assert.deepEqual(deleted, ['shop/docs/demo/doc-1']);
+  assert.equal(pendingExternalDeleteCount(), 0);
+
+  // Key rotation via FILE_ENCRYPTION_KEYS
+  const oldHex = '1'.repeat(64);
+  const newHex = '2'.repeat(64);
+  const prevKey = process.env.FILE_ENCRYPTION_KEY;
+  const prevKeys = process.env.FILE_ENCRYPTION_KEYS;
+  t.after(() => {
+    prevKey === undefined ? delete process.env.FILE_ENCRYPTION_KEY : (process.env.FILE_ENCRYPTION_KEY = prevKey);
+    prevKeys === undefined ? delete process.env.FILE_ENCRYPTION_KEYS : (process.env.FILE_ENCRYPTION_KEYS = prevKeys);
+  });
+  delete process.env.FILE_ENCRYPTION_KEYS;
+  process.env.FILE_ENCRYPTION_KEY = oldHex;
+  const oldSealed = encrypt(Buffer.from('secret-doc-v1'), loadKey());
+
+  process.env.FILE_ENCRYPTION_KEYS = `v2:${newHex},v1:${oldHex}`;
+  const rotatedRing = loadKey();
+  assert.equal(decrypt(oldSealed, rotatedRing).toString(), 'secret-doc-v1');
+  const newSealed = encrypt(Buffer.from('secret-doc-v2'), rotatedRing);
+  assert.equal(decrypt(newSealed, Buffer.from(newHex, 'hex')).toString(), 'secret-doc-v2');
+});
+
+test('raw binary upload chunks and customer real-time SSE order stream work end-to-end', async t => {
+  const { call, base } = await boot(t);
+  const pdfBytes = await pdf(2);
+
+  // 1) Raw binary upload (zero Base64 overhead) -> quote -> cash order
+  const up = await call('/api/uploads', { method: 'POST', body: { slug: 'campus-print', name: 'binary.pdf', size: pdfBytes.length } });
+  assert.equal(up.status, 201);
+  const rawPut = await fetch(`${base}/api/uploads/${up.body.id}/chunks/0`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${up.body.token}` },
+    body: pdfBytes
+  });
+  assert.equal(rawPut.status, 200);
+
+  const quoteRes = await call('/api/quotes', {
+    method: 'POST',
+    body: { slug: 'campus-print', files: [{ uploadId: up.body.id, token: up.body.token }], options: { color: 'bw', duplex: false, layout: 'single', copies: 1 } }
+  });
+  assert.equal(quoteRes.status, 201);
+  assert.equal(quoteRes.body.pages, 2);
+
+  const orderRes = await call('/api/orders', {
+    method: 'POST',
+    bearer: quoteRes.body.token,
+    body: { quoteId: quoteRes.body.id, method: 'cash', fileName: 'binary.pdf' }
+  });
+  assert.equal(orderRes.status, 201);
+
+  // 2) Customer SSE stream requires valid receipt token and pushes live status updates
+  const unauthorized = await fetch(`${base}/api/orders/${orderRes.body.id}/stream`, { headers: { Authorization: 'Bearer wrong' } });
+  assert.equal(unauthorized.status, 404);
+
+  const ac = new AbortController();
+  t.after(() => ac.abort());
+  const streamRes = await fetch(`${base}/api/orders/${orderRes.body.id}/stream`, {
+    headers: { Authorization: `Bearer ${orderRes.body.token}` },
+    signal: ac.signal
+  });
+  assert.equal(streamRes.status, 200);
+  const reader = streamRes.body.getReader();
+  const decoder = new TextDecoder();
+  let seen = '';
+  const readUntil = async predicate => {
+    const deadline = Date.now() + 5000;
+    while (!predicate(seen) && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += decoder.decode(value, { stream: true });
+    }
+    return seen;
+  };
+
+  await readUntil(txt => txt.includes('event: connected'));
+  assert.match(seen, /event: connected/);
+
+  // Owner confirms cash payment -> SSE pushes order update immediately
+  const login = await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: OWNER_PASSWORD } });
+  const cashRes = await call(`/api/owner/orders/${orderRes.body.id}/cash`, { method: 'POST', cookie: login.cookie });
+  assert.equal(cashRes.status, 200);
+
+  await readUntil(txt => txt.includes('event: order'));
+  assert.match(seen, /"status":"queued"/);
+  ac.abort();
+});
+
+test('assertTransition, reserve-first idempotency, pages_printed, and cash->online payment guard', async t => {
+  const { assertTransition } = await import('../server/state-machine.js');
+  const { withIdempotency } = await import('../server/idempotency.js');
+
+  // 1) assertTransition rejects illegal transitions with 409 + stable code
+  assert.doesNotThrow(() => assertTransition('queued', 'printing', 'device'));
+  assert.throws(
+    () => assertTransition('completed', 'queued', 'owner'),
+    err => err.status === 409 && err.code === 'order.invalid_transition'
+  );
+
+  // 2) reserve-first withIdempotency replays results, blocks concurrent in-flight, and cleans up on error
+  const { db, call, base } = await boot(t);
+  let runs = 0;
+  const first = await withIdempotency(db, {
+    key: 'idem-key-1',
+    actor: 'u1',
+    operation: 'op.test',
+    handler: async () => { runs++; return { status: 201, body: { ok: true, n: runs } }; }
+  });
+  const second = await withIdempotency(db, {
+    key: 'idem-key-1',
+    actor: 'u1',
+    operation: 'op.test',
+    handler: async () => { runs++; return { status: 201, body: { ok: true, n: runs } }; }
+  });
+  assert.equal(runs, 1);
+  assert.equal(first.replayed, false);
+  assert.equal(second.replayed, true);
+  assert.deepEqual(second.body, { ok: true, n: 1 });
+
+  await assert.rejects(
+    () => withIdempotency(db, {
+      key: 'idem-fail-1',
+      actor: 'u1',
+      operation: 'op.test',
+      handler: async () => { throw new Error('boom'); }
+    }),
+    /boom/
+  );
+  // Key was released on failure so retry succeeds
+  const afterFail = await withIdempotency(db, {
+    key: 'idem-fail-1',
+    actor: 'u1',
+    operation: 'op.test',
+    handler: async () => ({ status: 200, body: { retried: true } })
+  });
+  assert.equal(afterFail.replayed, false);
+  assert.deepEqual(afterFail.body, { retried: true });
+
+  // 3) Cash order cannot call /api/orders/:id/payment to switch to online
+  const pdfBytes = await pdf(1);
+  const up = await call('/api/uploads', { method: 'POST', body: { slug: 'campus-print', name: 'cash.pdf', size: pdfBytes.length } });
+  await fetch(`${base}/api/uploads/${up.body.id}/chunks/0`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${up.body.token}` },
+    body: pdfBytes
+  });
+  const q = await call('/api/quotes', {
+    method: 'POST',
+    body: { slug: 'campus-print', files: [{ uploadId: up.body.id, token: up.body.token }], options: { color: 'bw', duplex: false, layout: 'single', copies: 1 } }
+  });
+  const cashOrder = await call('/api/orders', {
+    method: 'POST',
+    bearer: q.body.token,
+    body: { quoteId: q.body.id, method: 'cash', fileName: 'cash.pdf' }
+  });
+  assert.equal(cashOrder.status, 201);
+  const flipAttempt = await call(`/api/orders/${cashOrder.body.id}/payment`, {
+    method: 'POST',
+    bearer: cashOrder.body.token
+  });
+  assert.equal(flipAttempt.status, 404);
+  assert.equal(flipAttempt.body.code, 'order.not_payable_online');
+});
