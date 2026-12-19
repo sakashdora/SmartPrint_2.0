@@ -377,3 +377,51 @@ test('assertTransition, reserve-first idempotency, pages_printed, and cash->onli
   assert.equal(flipAttempt.status, 404);
   assert.equal(flipAttempt.body.code, 'order.not_payable_online');
 });
+
+test('UPI bank-statement CSV import reconciles matched, pending, and unmatched references', async t => {
+  const { db, call, base } = await boot(t);
+  const login = await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: OWNER_PASSWORD } });
+  const [shop] = await db.query("SELECT id FROM shops WHERE slug='campus-print'");
+
+  // Configure shop UPI
+  assert.equal((await call('/api/owner/payments', { method: 'PUT', cookie: login.cookie, body: { upi_id: 'shop@upi', payee: 'Campus Print' } })).status, 200);
+
+  const makeUpiOrder = async (ref, { paid = false } = {}) => {
+    const orderId = crypto.randomUUID();
+    const docId = crypto.randomUUID();
+    const ts = new Date().toISOString();
+    await db.query(
+      "INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created) VALUES ($1,$2,$3,$4,'{}',1,1,1,200,'upi',$5,$6,$7)",
+      [orderId, shop.id, docId, `tok-${orderId}`, paid ? 'paid' : 'pending', paid ? 'queued' : 'awaiting_payment', ts]
+    );
+    await db.query(
+      'INSERT INTO upi_receipts (order_id,upi_id,payee,reference,reported_at) VALUES ($1,$2,$3,$4,$5)',
+      [orderId, 'shop@upi', 'Campus Print', ref, ts]
+    );
+    return { id: orderId };
+  };
+
+  const paidOrder = await makeUpiOrder('111122223333', { paid: true });
+  const pendingOrder = await makeUpiOrder('444455556666');
+  const missingOrder = await makeUpiOrder('777788889999');
+
+  const csv = [
+    'Date,Description,Ref,Amount',
+    '2026-12-19,UPI CR,111122223333,2.00',
+    '2026-12-19,UPI CR,444455556666,2.00',
+    '2026-12-19,UPI CR,999900001111,5.00',
+    '2026-12-19,UPI DUP,111122223333,2.00'
+  ].join('\n');
+
+  const res = await call('/api/owner/upi-reconcile/import', { method: 'POST', cookie: login.cookie, body: { csv } });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.totalReferences, 3);
+  assert.deepEqual(res.body.matched.map(r => r.orderId), [paidOrder.id]);
+  assert.deepEqual(res.body.pendingMatches.map(r => r.orderId), [pendingOrder.id]);
+  assert.deepEqual(res.body.unmatchedInCsv, ['999900001111']);
+  assert.deepEqual(res.body.unmatchedOrders.map(r => r.orderId), [missingOrder.id]);
+
+  // Empty CSV rejected
+  const bad = await call('/api/owner/upi-reconcile/import', { method: 'POST', cookie: login.cookie, body: { csv: '   ' } });
+  assert.equal(bad.status, 400);
+});

@@ -153,4 +153,62 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
     res.json(result);
   });
   app.get('/api/owner/refunds', owner, async (req, res) => res.json(await db.query('SELECT r.* FROM refunds r JOIN shops s ON s.id=r.shop_id WHERE s.owner_id=$1 ORDER BY r.created DESC', [req.user.id])));
+  app.post('/api/owner/upi-reconcile/import', owner, async (req, res) => {
+    const csv = typeof req.body?.csv === 'string' ? req.body.csv : '';
+    if (!csv.trim()) throw fail(400, 'Upload or paste a bank statement CSV containing 12-digit UPI references.');
+    if (csv.length > 512 * 1024) throw fail(413, 'Bank statement CSV must be 512 KB or smaller.');
+    const [shop] = await db.query('SELECT id FROM shops WHERE owner_id=$1', [req.user.id]);
+    if (!shop) throw fail(404, 'Shop not found.');
+
+    const csvRefs = [];
+    const seen = new Set();
+    for (const match of csv.matchAll(/\b(\d{12})\b/g)) {
+      const ref = match[1];
+      if (!seen.has(ref)) {
+        seen.add(ref);
+        csvRefs.push(ref);
+        if (csvRefs.length >= 5000) break;
+      }
+    }
+
+    const rows = await db.query(
+      `SELECT o.id AS order_id, o.amount, o.status, o.payment, o.created, u.reference, u.reported_at
+       FROM upi_receipts u
+       JOIN orders o ON o.id = u.order_id
+       WHERE o.shop_id = $1 AND o.method = 'upi' AND u.reference IS NOT NULL
+       ORDER BY o.created DESC`,
+      [shop.id]
+    );
+
+    const byRef = new Map();
+    for (const row of rows) {
+      if (!byRef.has(row.reference)) byRef.set(row.reference, row);
+    }
+
+    const matched = [];
+    const pendingMatches = [];
+    const unmatchedInCsv = [];
+    for (const ref of csvRefs) {
+      const row = byRef.get(ref);
+      if (!row) {
+        unmatchedInCsv.push(ref);
+      } else if (row.payment === 'paid') {
+        matched.push({ reference: ref, orderId: row.order_id, amount: row.amount, status: row.status, payment: row.payment });
+      } else {
+        pendingMatches.push({ reference: ref, orderId: row.order_id, amount: row.amount, status: row.status, payment: row.payment });
+      }
+    }
+
+    const unmatchedOrders = rows
+      .filter(r => r.payment === 'pending' && r.status === 'awaiting_payment' && !seen.has(r.reference))
+      .map(r => ({ reference: r.reference, orderId: r.order_id, amount: r.amount, status: r.status, reportedAt: r.reported_at }));
+
+    res.json({
+      totalReferences: csvRefs.length,
+      matched,
+      pendingMatches,
+      unmatchedInCsv,
+      unmatchedOrders
+    });
+  });
 }

@@ -196,6 +196,7 @@
   "POST /api/owner/print-station/test-email",
   "POST /api/owner/printers/autoconnect",
   "POST /api/owner/printers/scanned-report",
+  "POST /api/owner/upi-reconcile/import",
   "POST /api/payments/webhook",
   "POST /api/quotes",
   "POST /api/quotes/:id/reprice",
