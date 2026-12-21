@@ -46,7 +46,7 @@ test('cash lifecycle, tenant isolation, quote replay, deletion and expiry', asyn
   const path = `/api/owner/orders/${order.body.id}`;
   assert.equal((await request(path + '/start', { method: 'POST', cookie: owner.cookie })).status, 409);
   assert.equal((await request(`/api/orders/${order.body.id}`, { token: 'bad' })).status, 404);
-  const other = await request('/api/auth/register', { method: 'POST', body: { email: 'other@example.com', password: 'long-password-test', name: 'Another Shop', location: 'Another road' } }); assert.equal(other.status, 201);
+  const other = await request('/api/auth/register', { method: 'POST', body: { email: 'other@example.com', password: 'long-password-test', name: 'Another Shop', location: 'Another road', acceptTerms: true } }); assert.equal(other.status, 201);
   const loginOther = await request('/api/auth/login', { method: 'POST', body: { email: 'other@example.com', password: 'long-password-test' } });
   assert.equal((await request(path + '/cash', { method: 'POST', cookie: loginOther.cookie })).status, 404);
   assert.equal((await request(path + '/cash', { method: 'POST', cookie: owner.cookie })).status, 200);

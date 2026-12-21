@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { createNotification } from './notifications.js';
 import { encrypt, loadKey } from './security.js';
 
+export const DEFAULT_PLATFORM_FEE_BPS = 500;
+export const DEFAULT_SETTLEMENT_DAYS = 2;
+
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const now = () => new Date().toISOString();
 const fields = 'id,shop_id,mode,percentage_bps,fixed_paise,min_paise,max_paise,effective_at,created';
@@ -27,10 +30,38 @@ export function shopFinancePolicy({ db, config, audit }) {
 
   async function fee(q, shopId, amount, legacyBps) {
     const rule = await activeRule(q, shopId);
-    const percentage = Math.floor(amount * (rule?.percentage_bps ?? legacyBps) / 10000);
+    const effectiveBps = rule ? rule.percentage_bps : (Number.isSafeInteger(legacyBps) ? legacyBps : DEFAULT_PLATFORM_FEE_BPS);
+    const percentage = Math.floor(amount * effectiveBps / 10000);
     const charge = Math.min(rule?.max_paise ?? Number.MAX_SAFE_INTEGER,
       Math.max(rule?.min_paise ?? 0, (rule?.fixed_paise ?? 0) + percentage));
     return { ruleId: rule?.id ?? null, gross: amount, fee: charge, net: amount - charge };
+  }
+
+  async function settlementPolicy(q = db) {
+    if (!config.paymentMode || config.paymentMode === 'disabled') {
+      return { mode: config.paymentMode || 'disabled', settlementDays: DEFAULT_SETTLEMENT_DAYS, updatedAt: null };
+    }
+    const [row] = await q.query('SELECT mode, settlement_days, updated_at FROM shop_settlement_policy WHERE mode=$1', [config.paymentMode]);
+    return {
+      mode: config.paymentMode,
+      settlementDays: row ? Number(row.settlement_days) : DEFAULT_SETTLEMENT_DAYS,
+      updatedAt: row?.updated_at ?? null
+    };
+  }
+
+  async function updateSettlementPolicy(tx, settlementDays, actor) {
+    if (!Number.isSafeInteger(settlementDays) || settlementDays < 0 || settlementDays > 30) {
+      throw fail(400, 'Settlement days must be a whole number between 0 and 30.');
+    }
+    const ts = now();
+    await tx.query(
+      `INSERT INTO shop_settlement_policy (mode, settlement_days, updated_at, updated_by)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT(mode) DO UPDATE SET settlement_days=excluded.settlement_days, updated_at=excluded.updated_at, updated_by=excluded.updated_by`,
+      [config.paymentMode, settlementDays, ts, actor]
+    );
+    await audit(tx, actor, 'settlement.policy_updated', `${config.paymentMode}:T+${settlementDays}`);
+    return { mode: config.paymentMode, settlementDays, updatedAt: ts };
   }
 
   async function appendFee(tx, { shopId, percentageBps, fixedPaise, minPaise, maxPaise, effectiveAt }, actor) {
@@ -77,8 +108,25 @@ export function shopFinancePolicy({ db, config, audit }) {
 
   function routes(app, { ownerShop }) {
     app.get('/api/admin/online-payments/fee-rules', async (req, res) => {
-      const history = await db.query(`SELECT ${fields} FROM shop_fee_rules WHERE mode=$1 ORDER BY effective_at DESC,created DESC,id DESC LIMIT 50`, [config.paymentMode]);
-      res.json({ rules: history });
+      const [history, policyRow] = await Promise.all([
+        db.query(`SELECT ${fields} FROM shop_fee_rules WHERE mode=$1 ORDER BY effective_at DESC,created DESC,id DESC LIMIT 50`, [config.paymentMode]),
+        settlementPolicy(db)
+      ]);
+      res.json({
+        rules: history,
+        defaultFeeBps: DEFAULT_PLATFORM_FEE_BPS,
+        settlementDays: policyRow.settlementDays,
+        settlementUpdatedAt: policyRow.updatedAt
+      });
+    });
+    app.get('/api/admin/online-payments/settlement-policy', async (req, res) => {
+      res.json(await settlementPolicy(db));
+    });
+    app.put('/api/admin/online-payments/settlement-policy', async (req, res) => {
+      requireMode();
+      const settlementDays = Number(req.body?.settlementDays);
+      const updated = await db.transaction(tx => updateSettlementPolicy(tx, settlementDays, req.user.id));
+      res.json(updated);
     });
     app.post('/api/admin/online-payments/fee-rules', async (req, res) => {
       requireMode();
@@ -202,5 +250,5 @@ export function shopFinancePolicy({ db, config, audit }) {
     });
   }
 
-  return { activeRule, fee, appendFee, assertNoSendingPayout, bankReview, bankNotice, routes };
+  return { activeRule, fee, appendFee, settlementPolicy, updateSettlementPolicy, assertNoSendingPayout, bankReview, bankNotice, routes };
 }

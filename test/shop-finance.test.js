@@ -195,6 +195,7 @@ test('Route auto-print, fee snapshots, payout approval, and refund recovery', as
     assert.equal(sent.status, 200);
   }
   assert.equal((await post(`/api/owner/orders/${first.id}/complete`, { confirmed: true }, { cookie: owner })).status, 200);
+  assert.equal((await call('/api/admin/online-payments/settlement-policy', { method: 'PUT', cookie: admin, body: { settlementDays: 0 } })).status, 200);
   assert.equal((await post(`${adminRoot}/${first.id}/reconcile`, {}, { cookie: admin })).body.settlement_state, 'on_hold');
   feeBps = 1000;
   assert.equal((await link('shop-demo', admin)).status, 200);

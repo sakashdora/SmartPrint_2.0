@@ -23,8 +23,26 @@ const amounts = rows => rows.reduce((total, row) => ({
   gross: total.gross + row.gross, fee: total.fee + row.gross - row.net, net: total.net + row.net
 }), { gross: 0, fee: 0, net: 0 });
 
-export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeRule = null }) {
+export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeRule = null, settlementPolicy = null }) {
   const configured = () => config.payments && (config.route ? Boolean(process.env.RAZORPAY_WEBHOOK_SECRET) : true);
+  const IST_OFFSET_MS = 330 * 60_000;
+  function unlockAtIso(completedIso, settlementDays) {
+    const startMs = Date.parse(completedIso);
+    if (!Number.isFinite(startMs) || settlementDays <= 0) return new Date(Number.isFinite(startMs) ? startMs : Date.now()).toISOString();
+    let cursor = startMs;
+    let remaining = settlementDays;
+    while (remaining > 0) {
+      cursor += 86_400_000;
+      const day = new Date(cursor + IST_OFFSET_MS).getUTCDay();
+      if (day !== 0 && day !== 6) remaining -= 1;
+    }
+    return new Date(cursor).toISOString();
+  }
+  function isSettlementMature(completedIso, settlementDays, refMs = Date.now()) {
+    if (settlementDays <= 0) return true;
+    const unlockMs = Date.parse(unlockAtIso(completedIso, settlementDays));
+    return Number.isFinite(unlockMs) && unlockMs <= refMs;
+  }
   function requireMode(mode = config.paymentMode) {
     if (!configured()) throw fail(503, 'Configure Razorpay checkout before processing payouts.');
     if (mode !== config.paymentMode) throw fail(409, 'Use the Razorpay mode shown on this payout to process it.');
@@ -59,21 +77,54 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
     return { method: 'upi', upi_id: fallback.upi_id, account_holder: fallback.payee || null, bank_name: null, account_number: null, account_number_last4: null, ifsc: null, inherited: true };
   }
 
-  async function available(shopId) {
-    if (!configured()) return [];
-    const rows = await db.query(`SELECT b.* FROM (
-      SELECT COALESCE(f.route_account_id, 'merchant:' || o.shop_id) AS account_id,o.id AS order_id,o.amount AS gross,f.transfer_amount AS net,
-        SUM(f.transfer_amount) OVER (PARTITION BY COALESCE(f.route_account_id, 'merchant:' || o.shop_id)) AS available_net,
-        COUNT(*) OVER (PARTITION BY COALESCE(f.route_account_id, 'merchant:' || o.shop_id)) AS available_count,
-        ROW_NUMBER() OVER (PARTITION BY COALESCE(f.route_account_id, 'merchant:' || o.shop_id) ORDER BY o.created,o.id) AS row_number
+  async function availableSummary(shopId) {
+    if (!configured()) return { batches: [], pendingSettlement: { count: 0, gross: 0, fee: 0, net: 0, nextUnlockAt: null }, settlementDays: 2 };
+    const { settlementDays } = settlementPolicy ? await settlementPolicy(db) : { settlementDays: 2 };
+    const rows = await db.query(`SELECT COALESCE(f.route_account_id, 'merchant:' || o.shop_id) AS account_id,
+        o.id AS order_id, o.amount AS gross, f.transfer_amount AS net,
+        COALESCE(o.completed_at, o.deleted_at, o.created) AS completed_at
       FROM orders o JOIN order_gateway_finance f ON f.order_id=o.id
       WHERE o.shop_id=$1 AND f.mode=$2 AND ${availableOrder}
-    ) b WHERE b.row_number<=$3 ORDER BY b.account_id,b.row_number`, [shopId, config.paymentMode, batchLimit]);
-    const groups = Map.groupBy(rows, row => row.account_id);
-    return [...groups].map(([accountId, orders]) => ({
-      accountId, orderIds: orders.map(order => order.order_id), ...amounts(orders),
-      availableNet: Number(orders[0].available_net), availableCount: Number(orders[0].available_count)
-    }));
+      ORDER BY o.created, o.id`, [shopId, config.paymentMode]);
+
+    const nowMs = Date.now();
+    const mature = [];
+    const pending = [];
+    for (const row of rows) {
+      const unlockAt = unlockAtIso(row.completed_at, settlementDays);
+      if (isSettlementMature(row.completed_at, settlementDays, nowMs)) {
+        mature.push(row);
+      } else {
+        pending.push({ ...row, unlockAt });
+      }
+    }
+
+    const pendingSettlement = pending.reduce((acc, row) => ({
+      count: acc.count + 1,
+      gross: acc.gross + Number(row.gross),
+      fee: acc.fee + Number(row.gross) - Number(row.net),
+      net: acc.net + Number(row.net),
+      nextUnlockAt: !acc.nextUnlockAt || row.unlockAt < acc.nextUnlockAt ? row.unlockAt : acc.nextUnlockAt
+    }), { count: 0, gross: 0, fee: 0, net: 0, nextUnlockAt: null });
+
+    const groups = Map.groupBy(mature, row => row.account_id);
+    const batches = [...groups].map(([accountId, orders]) => {
+      const slice = orders.slice(0, batchLimit);
+      const totalsAll = amounts(orders.map(o => ({ gross: Number(o.gross), net: Number(o.net) })));
+      const totalsSlice = amounts(slice.map(o => ({ gross: Number(o.gross), net: Number(o.net) })));
+      return {
+        accountId,
+        orderIds: slice.map(o => o.order_id),
+        ...totalsSlice,
+        availableNet: totalsAll.net,
+        availableCount: orders.length
+      };
+    });
+    return { batches, pendingSettlement, settlementDays };
+  }
+
+  async function available(shopId) {
+    return (await availableSummary(shopId)).batches;
   }
 
   async function list(filters = {}) {
@@ -187,9 +238,16 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
           throw fail(409, 'Add your UPI ID or bank account under Bank settings before requesting a payout.');
         }
         for (const id of ids) await tx.query('UPDATE orders SET id=id WHERE id=$1 AND shop_id=$2', [id, shopId]);
-        const selected = await tx.query(`SELECT o.id AS order_id,o.amount AS gross,f.transfer_amount AS net
+        const { settlementDays } = settlementPolicy ? await settlementPolicy(tx) : { settlementDays: 2 };
+        const selected = await tx.query(`SELECT o.id AS order_id,o.amount AS gross,f.transfer_amount AS net,
+            COALESCE(o.completed_at, o.deleted_at, o.created) AS completed_at
           FROM orders o JOIN order_gateway_finance f ON f.order_id=o.id
           WHERE o.shop_id=$1 AND f.mode=$2 AND COALESCE(f.route_account_id, 'merchant:' || o.shop_id)=$3 AND o.id IN (${slots}) AND ${availableOrder}`, params);
+        const nowMs = Date.now();
+        const immature = selected.find(row => !isSettlementMature(row.completed_at, settlementDays, nowMs));
+        if (immature) {
+          throw fail(409, `One or more orders are still within the T+${settlementDays} settlement window and cannot be requested yet.`);
+        }
         const totals = amounts(selected);
         if (selected.length !== ids.length || totals.gross !== expectedGross || totals.fee !== expectedFee || totals.net !== expectedNet) {
           throw fail(409, 'The eligible orders or amounts changed. Refresh the payout preview.');
@@ -387,14 +445,16 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
     app.get('/api/owner/payout-requests', async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       const shop = await ownerShop(req);
-      const [avail, payoutDestination, listData, feeRule] = await Promise.all([
-        available(shop.id),
+      const [availSummary, payoutDestination, listData, feeRule] = await Promise.all([
+        availableSummary(shop.id),
         payoutDestinationOf(db, shop.id, { maskAccount: true }),
         list({ shopId: shop.id, page: req.query.page }),
         activeFeeRule ? activeFeeRule(db, shop.id) : Promise.resolve(null)
       ]);
       res.json({
-        available: avail,
+        available: availSummary.batches,
+        pendingSettlement: availSummary.pendingSettlement,
+        settlementDays: availSummary.settlementDays,
         payoutDestination,
         activeFeeRule: feeRule,
         ...listData

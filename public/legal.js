@@ -4,20 +4,36 @@ const PAGES = {
     updated: 'Last updated: December 2026',
     sections: [
       {
-        heading: '1. Information We Collect',
-        body: 'SmartPrint (operated by AssetMagnets) collects only the information needed to fulfill your print order: your uploaded print documents (PDF or image files), print configuration (pages, copies, color, duplex), and order/payment reference details. Shop owners and partners provide business and bank payout details for settlement.'
+        heading: '1. Scope & Data Fiduciary',
+        body: 'SmartPrint (operated by AssetMagnets, "we", "us") respects your privacy and handles personal data in accordance with the Information Technology Act, 2000 and India’s Digital Personal Data Protection Act, 2023 (DPDP Act). This policy applies to walk-in print customers, print shop partners, and educational institution users.'
       },
       {
-        heading: '2. Document Security & Auto-Deletion',
-        body: 'All uploaded files are encrypted in transit via HTTPS/TLS and encrypted at rest using AES-256-GCM. Documents are accessible only to the selected print shop for fulfilling your active order and are automatically purged after printing completes or when the order expires.'
+        heading: '2. Information We Collect',
+        body: 'For customers: uploaded documents (PDF or images), print settings (page count, color/B&W, duplex, copies), and order/payment transaction identifiers. Customers can print without creating an account. For shop owners & institutions: name, email address, shop location, printer hardware status, bank/UPI payout destination details, and audit/consent timestamps (including Terms acceptance).'
       },
       {
-        heading: '3. Payments & Third-Party Processing',
-        body: 'Online payments (UPI, cards, netbanking) are processed securely through Razorpay. SmartPrint does not store your card numbers, CVV, or UPI PINs.'
+        heading: '3. End-to-End Document Security & Zero-Retention Auto-Deletion',
+        body: 'All documents are encrypted in transit via HTTPS/TLS and encrypted at rest using AES-256-GCM. Documents are accessible only to the selected print shop’s authorized print agent for fulfilling your active order. Live document bytes are automatically purged immediately upon confirmed print completion, cancellation, refund, or quote/order expiry.'
       },
       {
-        heading: '4. Contact & Data Requests',
-        body: 'For privacy questions or data deletion inquiries, contact us at assetmagnets@gmail.com.'
+        heading: '4. Payment & Payout Data Protection',
+        body: 'Online payments (UPI, cards, netbanking) are processed through Razorpay. SmartPrint never stores card numbers, CVV, or UPI PINs. Shop bank account numbers saved for payouts are encrypted at rest using AES-256-GCM and displayed in masked form (last 4 digits) except when authorized administrators verify a payout release.'
+      },
+      {
+        heading: '5. Cookies, Local Storage & Session Security',
+        body: 'SmartPrint uses strictly necessary HTTP-only session cookies for authenticated shop owners, institution staff, and administrators, plus local browser storage for your active order receipt token so you can track print status. We do not sell personal data or run third-party advertising trackers.'
+      },
+      {
+        heading: '6. Third-Party Processors',
+        body: 'We share only the minimum data required with trusted infrastructure and payment providers—such as Razorpay (for checkout, refunds, and payouts) and cloud database/object storage providers—bound by confidentiality and security obligations.'
+      },
+      {
+        heading: '7. Your Rights (DPDP Act, 2023)',
+        body: 'You have the right to access information about your personal data, request correction of inaccurate account or payout details, request erasure of account data (subject to statutory tax/accounting retention for completed financial transactions), and withdraw consent.'
+      },
+      {
+        heading: '8. Retention & Grievance Officer',
+        body: 'Uploaded print files follow zero-retention deletion after fulfillment/expiry. Financial ledger, payout, and audit records are retained as required by Indian tax and payment compliance laws. For privacy requests or grievances, contact our Grievance Officer at assetmagnets@gmail.com (response within 48 business hours).'
       }
     ]
   },
@@ -26,20 +42,44 @@ const PAGES = {
     updated: 'Last updated: December 2026',
     sections: [
       {
-        heading: '1. Service Overview',
-        body: 'SmartPrint (operated by AssetMagnets) provides a cloud-to-counter document printing platform connecting customers with participating local print shops. Users upload documents, review page counts and INR pricing, and authorize printing at the chosen shop.'
+        heading: '1. Acceptance of Terms',
+        body: 'By accessing SmartPrint, uploading a document, or registering a print shop or institution account, you agree to be bound by these Terms & Conditions and our Privacy Policy. Shop owners and organization administrators must explicitly accept these Terms during sign-up before their account can be activated.'
       },
       {
-        heading: '2. Pricing & Payments',
-        body: 'All prices are displayed in Indian Rupees (INR) prior to payment confirmation. Standard per-page rates start from ₹2/page for Black & White and ₹10/page for Color printing, subject to each partner shop’s configured tariff.'
+        heading: '2. Platform Service',
+        body: 'SmartPrint (operated by AssetMagnets) provides a cloud-to-counter QR printing platform connecting customers with independent print shops and institutional print pools. Print shops are independent service providers responsible for paper, ink, printer maintenance, and physical output.'
       },
       {
-        heading: '3. Acceptable Use',
-        body: 'You are solely responsible for the legality and copyright permissions of the documents you upload and print. SmartPrint and partner shops reserve the right to reject unlawful or prohibited content.'
+        heading: '3. Customer Ordering, Pricing & Payments',
+        body: 'All prices are shown in Indian Rupees (INR) before checkout. Standard per-page tariffs start from ₹2/page for Black & White and ₹10/page for Color printing, subject to each partner shop’s configured pricing. Online payments are processed via Razorpay; cash or direct UPI orders are verified by the shop counter.'
       },
       {
-        heading: '4. Governing Law',
-        body: 'These terms are governed by the laws of India. Any disputes are subject to the jurisdiction of Indian courts.'
+        heading: '4. Shop Payouts, 5% Platform Charge & T+2 Settlement',
+        body: 'For online payments collected through SmartPrint, a default platform charge of 5% (500 bps) applies to cover payment gateway, infrastructure, and platform services. SmartPrint administrators may update platform fee rules (percentage, fixed, minimum, or maximum charges) at any time via the Admin Panel; updated fee rules apply prospectively to new orders only, while existing orders retain their locked fee snapshot. Completed online orders become eligible for shop payout requests after a T+2 business-day settlement hold (Monday–Friday, configurable by platform administration) following physical print confirmation, protecting against payment reversals and disputes.'
+      },
+      {
+        heading: '5. Refunds, Cancellations & Chargebacks',
+        body: 'Customers are entitled to refunds for unfulfilled, failed, or duplicate-charged print jobs per our Refund & Cancellation Policy. Any disputed, reversed, or refunded order is excluded from shop payout eligibility, or offset against future settlements.'
+      },
+      {
+        heading: '6. Acceptable Use & Copyright Responsibility',
+        body: 'You represent that you own or have legal permission to print every document you upload. Uploading or printing unlawful, infringing, defamatory, or malicious content is strictly prohibited. SmartPrint and partner shops may reject or cancel any non-compliant job.'
+      },
+      {
+        heading: '7. Shop Partner Obligations',
+        body: 'Partner shops must keep their Windows Print Agent/Station online during business hours, maintain accurate printer capability settings (color/duplex), verify physical print output honestly, and provide accurate bank or UPI payout details.'
+      },
+      {
+        heading: '8. Limitation of Liability & Indemnity',
+        body: 'To the maximum extent permitted by law, SmartPrint is not liable for indirect, incidental, or consequential damages, printer hardware failures at partner shops, or internet outages. Total platform liability for any claim is limited to the order amount or platform fee paid for the affected transaction.'
+      },
+      {
+        heading: '9. Suspension, Amendments & Governing Law',
+        body: 'SmartPrint may suspend accounts involved in fraud, policy violations, or unresolved disputes. We may update these Terms periodically with updated effective dates. These Terms are governed by the laws of India, and disputes are subject to the exclusive jurisdiction of Indian courts.'
+      },
+      {
+        heading: '10. Contact',
+        body: 'Questions regarding these Terms, shop payouts, or platform fees may be sent to assetmagnets@gmail.com.'
       }
     ]
   },

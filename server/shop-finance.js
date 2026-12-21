@@ -21,7 +21,7 @@ export function shopFinance({ db, config, audit }) {
   const policy = shopFinancePolicy({ db, config, audit });
   const settlementRecon = shopSettlementRecon({ db, config, gateway });
   const reports = shopFinanceReports({ db, config, audit, ledger, gateway, requireGateway, settlementRecon });
-  const payouts = shopPayouts({ db, config, audit, release, syncLedger: ledger.sync, activeFeeRule: policy.activeRule });
+  const payouts = shopPayouts({ db, config, audit, release, syncLedger: ledger.sync, activeFeeRule: policy.activeRule, settlementPolicy: policy.settlementPolicy });
   function requireGateway() {
     if (!config.payments || !process.env.RAZORPAY_WEBHOOK_SECRET) throw fail(503, 'Configure Razorpay and its dedicated webhook secret first.');
   }
@@ -52,7 +52,7 @@ export function shopFinance({ db, config, audit }) {
   async function allowCheckout(shopId, q = db, amount) {
     if (!config.payments) return false;
     if (!config.route) {
-      if (amount !== undefined && (await policy.fee(q, shopId, amount, 0)).net <= 0) {
+      if (amount !== undefined && (await policy.fee(q, shopId, amount)).net <= 0) {
         throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
       }
       return true;
@@ -71,7 +71,7 @@ export function shopFinance({ db, config, audit }) {
       if (!claimed) throw fail(409, 'Payment setup is in progress. Refresh shortly.');
       const account = config.route ? await linkedAccount(order.shop_id, tx) : null;
       if (config.route && !account?.enabled) throw fail(409, 'Online checkout is unavailable for this shop. Choose a counter payment.');
-      const snapshot = await policy.fee(tx, order.shop_id, order.amount, account?.fee_bps ?? 0);
+      const snapshot = await policy.fee(tx, order.shop_id, order.amount, account?.fee_bps);
       const net = snapshot.net;
       if ((account && net < 100) || net <= 0) throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
       await tx.query('INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount) VALUES ($1,$2,$3,$4)', [
@@ -88,7 +88,7 @@ export function shopFinance({ db, config, audit }) {
     if (!fin) {
       const [ord] = await tx.query("SELECT id, shop_id, amount FROM orders WHERE id=$1 AND method='online'", [orderId]);
       if (ord && ord.amount > 0 && config.paymentMode !== 'disabled') {
-        const snapshot = await policy.fee(tx, ord.shop_id, ord.amount, 0);
+        const snapshot = await policy.fee(tx, ord.shop_id, ord.amount);
         if (snapshot.net > 0) {
           await tx.query(
             `INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount,transfer_state,settlement_state)

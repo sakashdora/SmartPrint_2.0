@@ -425,3 +425,126 @@ test('UPI bank-statement CSV import reconciles matched, pending, and unmatched r
   const bad = await call('/api/owner/upi-reconcile/import', { method: 'POST', cookie: login.cookie, body: { csv: '   ' } });
   assert.equal(bad.status, 400);
 });
+
+test('sign-up requires Terms & Conditions acceptance and records consent', async t => {
+  const { db, call } = await boot(t);
+
+  // Missing acceptTerms rejected
+  const missing = await call('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'no-terms@shop.test', password: 'StrongPassword!2026', name: 'No Terms Shop', location: 'Main St' }
+  });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.code, 'auth.terms_required');
+
+  // With acceptTerms: true succeeds and stores timestamp + version
+  const ok = await call('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'terms-ok@shop.test', password: 'StrongPassword!2026', name: 'Terms OK Shop', location: 'Main St', acceptTerms: true }
+  });
+  assert.equal(ok.status, 201);
+  const [user] = await db.query('SELECT terms_accepted_at, terms_version FROM users WHERE email=$1', ['terms-ok@shop.test']);
+  assert.ok(user?.terms_accepted_at);
+  assert.equal(user.terms_version, '2026-12');
+});
+
+test('T+2 settlement hold, 5% default fee, and admin settlement policy updates work end-to-end', async t => {
+  const prevKey = process.env.RAZORPAY_KEY_ID;
+  const prevSec = process.env.RAZORPAY_KEY_SECRET;
+  const prevMode = process.env.PAYMENT_SETTLEMENT_MODE;
+  process.env.RAZORPAY_KEY_ID = 'rzp_test_t2';
+  process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret_t2_123';
+  process.env.PAYMENT_SETTLEMENT_MODE = 'single_merchant';
+  t.after(() => {
+    prevKey === undefined ? delete process.env.RAZORPAY_KEY_ID : (process.env.RAZORPAY_KEY_ID = prevKey);
+    prevSec === undefined ? delete process.env.RAZORPAY_KEY_SECRET : (process.env.RAZORPAY_KEY_SECRET = prevSec);
+    prevMode === undefined ? delete process.env.PAYMENT_SETTLEMENT_MODE : (process.env.PAYMENT_SETTLEMENT_MODE = prevMode);
+  });
+
+  const { db, call } = await boot(t);
+  const admin = await call('/api/auth/login', { method: 'POST', body: { email: 'admin@smartprint.local', password: 'AdminPassword!2026' } });
+  // Fallback if admin email differs in seed helper: check users table
+  let adminCookie = admin.cookie;
+  if (admin.status !== 200) {
+    const [adm] = await db.query("SELECT email FROM users WHERE role='admin' LIMIT 1");
+    const l = await call('/api/auth/login', { method: 'POST', body: { email: adm.email, password: OWNER_PASSWORD } });
+    adminCookie = l.cookie;
+  }
+  const owner = await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: OWNER_PASSWORD } });
+
+  // 1) Admin fee-rules defaults to 500 bps (5%) and T+2 settlement
+  const initialFees = await call('/api/admin/online-payments/fee-rules', { cookie: adminCookie });
+  assert.equal(initialFees.status, 200);
+  assert.equal(initialFees.body.defaultFeeBps, 500);
+  assert.equal(initialFees.body.settlementDays, 2);
+
+  // Save owner UPI payout destination
+  assert.equal((await call('/api/owner/online-payments/bank', {
+    method: 'POST',
+    cookie: owner.cookie,
+    body: { method: 'upi', upiId: 'shop@okaxis' }
+  })).status, 200);
+
+  // Seed a completed paid online order completed right now (within T+2) with 5% fee (10000 gross -> 500 fee -> 9500 net)
+  const orderId = crypto.randomUUID();
+  const docId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  await db.query(
+    "INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created,deleted_at,completed_at) VALUES ($1,'shop-demo',$2,$3,'{}',10,10,10,10000,'online','paid','completed',$4,$4,$4)",
+    [orderId, docId, `tok-${orderId}`, nowIso]
+  );
+  await db.query(
+    "INSERT INTO transactions (id,order_id,shop_id,amount,method,reference,created) VALUES ($1,$2,'shop-demo',10000,'online','pay_t2_1',$3)",
+    [crypto.randomUUID(), orderId, nowIso]
+  );
+  await db.query(
+    "INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount,transfer_state,settlement_state) VALUES ($1,'test',NULL,9500,'processed','on_hold')",
+    [orderId]
+  );
+
+  // Within T+2: available is empty, pendingSettlement has 1 order
+  const pendingView = await call('/api/owner/payout-requests', { cookie: owner.cookie });
+  assert.equal(pendingView.status, 200);
+  assert.equal(pendingView.body.settlementDays, 2);
+  assert.equal(pendingView.body.available.length, 0);
+  assert.equal(pendingView.body.pendingSettlement.count, 1);
+  assert.equal(pendingView.body.pendingSettlement.net, 9500);
+
+  // Direct payout request is blocked with 409 during T+2 window
+  const blocked = await call('/api/owner/payout-requests', {
+    method: 'POST',
+    cookie: owner.cookie,
+    body: {
+      requestId: crypto.randomUUID(),
+      accountId: 'merchant:shop-demo',
+      orderIds: [orderId],
+      expectedGross: 10000,
+      expectedFee: 500,
+      expectedNet: 9500
+    }
+  });
+  assert.equal(blocked.status, 409);
+
+  // Admin updates settlement policy to T+0 -> order unlocks immediately
+  const upd = await call('/api/admin/online-payments/settlement-policy', {
+    method: 'PUT',
+    cookie: adminCookie,
+    body: { settlementDays: 0 }
+  });
+  assert.equal(upd.status, 200);
+  assert.equal(upd.body.settlementDays, 0);
+
+  const unlockedView = await call('/api/owner/payout-requests', { cookie: owner.cookie });
+  assert.equal(unlockedView.body.available.length, 1);
+  assert.equal(unlockedView.body.pendingSettlement.count, 0);
+
+  // Admin publishes a 6% fee rule -> persists in fee-rules
+  const pub = await call('/api/admin/online-payments/fee-rules', {
+    method: 'POST',
+    cookie: adminCookie,
+    body: { shopId: '', percentageBps: 600, fixedPaise: 0, minPaise: 0, maxPaise: null }
+  });
+  assert.equal(pub.status, 201);
+  const afterFees = await call('/api/admin/online-payments/fee-rules', { cookie: adminCookie });
+  assert.equal(afterFees.body.rules[0].percentage_bps, 600);
+});

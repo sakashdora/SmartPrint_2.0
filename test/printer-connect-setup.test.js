@@ -266,7 +266,7 @@ test('shop-scoped connector pairing prevents silent shop hijacking, supports tra
   // Register and sign in as a second shop owner on the same PC
   const reg2 = await request('/api/auth/register', {
     method: 'POST',
-    body: { email: 'shop2@x.test', password: 'AnotherStrongPassword!2026', name: 'Digital Store Two', location: 'Main Street' }
+    body: { email: 'shop2@x.test', password: 'AnotherStrongPassword!2026', name: 'Digital Store Two', location: 'Main Street', acceptTerms: true }
   });
   assert.equal(reg2.status, 201);
   const login2 = await request('/api/auth/login', {
@@ -641,7 +641,7 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   await origFetch(serverBase + '/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: serverBase },
-    body: JSON.stringify({ email: 'ui-shop2@x.test', password: 'AnotherStrongPassword!2026', name: 'Digital Store Two', location: 'Market Road' })
+    body: JSON.stringify({ email: 'ui-shop2@x.test', password: 'AnotherStrongPassword!2026', name: 'Digital Store Two', location: 'Market Road', acceptTerms: true })
   });
   const l2 = await origFetch(serverBase + '/api/auth/login', {
     method: 'POST',

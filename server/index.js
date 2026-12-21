@@ -273,14 +273,16 @@ export async function createApp({ database, seed = true } = {}) {
     }
   });
   app.post('/api/auth/register', async (req, res) => {
+    if (req.body.acceptTerms !== true) throw fail(400, 'Please accept the Terms & Conditions and Privacy Policy to register.', 'auth.terms_required');
     const email = String(req.body.email ?? '').trim().toLowerCase(), password = String(req.body.password ?? ''), name = String(req.body.name ?? '').trim(), location = String(req.body.location ?? '').trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || password.length < 12 || password.length > 128 || name.length < 2 || name.length > 100 || !location || location.length > 200) throw fail(400, 'Use a valid email, 12–128 character password, shop name and location.');
-    const id = randomUUID(), shopId = randomUUID();
+    const id = randomUUID(), shopId = randomUUID(), acceptedAt = now();
     try { await db.transaction(async tx => {
-      await tx.query("INSERT INTO users (id,email,password,role) VALUES ($1,$2,$3,'owner')", [id, email, await hashPassword(password)]);
+      await tx.query("INSERT INTO users (id,email,password,role,terms_accepted_at,terms_version) VALUES ($1,$2,$3,'owner',$4,'2026-12')", [id, email, await hashPassword(password), acceptedAt]);
       await tx.query('INSERT INTO shops (id,owner_id,slug,name,location) VALUES ($1,$2,$3,$4,$5)', [shopId, id, `shop-${shopId.slice(0, 8)}`, name, location]);
       await createBusinessOrg(tx, { id: shopId, owner_id: id, slug: `shop-${shopId.slice(0, 8)}`, name, status: 'pending' });
       await audit(tx, id, 'shop.registered', shopId);
+      await audit(tx, id, 'terms.accepted', '2026-12');
     }); } catch (error) { if (String(error.message).toLowerCase().includes('unique')) throw fail(409, 'This email is already registered.'); throw error; }
     res.status(201).json({ message: 'Shop registered successfully! Platform admin approval is required before your shop can accept customer orders. Sign in to configure prices and connect printers.' });
   });
@@ -724,7 +726,8 @@ export async function createApp({ database, seed = true } = {}) {
     if (req.body.confirmed !== true) throw fail(400, 'Confirm that the physical print is successful.');
     const deletedKeys = [];
     await db.transaction(async tx => {
-      const changed = await tx.query("UPDATE orders SET status='completed',deleted_at=$1 WHERE id=$2 AND status IN ('printing','awaiting_confirmation','needs_review') AND payment='paid' RETURNING id", [now(), order.id]);
+      const ts = now();
+      const changed = await tx.query("UPDATE orders SET status='completed',deleted_at=$1,completed_at=$1 WHERE id=$2 AND status IN ('printing','awaiting_confirmation','needs_review') AND payment='paid' RETURNING id", [ts, order.id]);
       if (!changed.length) {
         if (idempKey && order.status === 'completed') return;
         throw fail(409, 'Only a printing order can be completed.');

@@ -223,6 +223,8 @@ test('Live Razorpay UPI auto-print, platform fee deduction, shop payout request,
   assert.equal((await call(`/api/owner/orders/${ord.body.id}/complete`, {
     method: 'POST', cookie: owner, body: { confirmed: true }
   })).status, 200);
+  // Simulate T+2 business days elapsed
+  await db.query("UPDATE orders SET completed_at=$1 WHERE id=$2", [new Date(Date.now() - 5 * 86_400_000).toISOString(), ord.body.id]);
 
   const availRes = await call('/api/owner/payout-requests', { cookie: owner });
   assert.equal(availRes.body.available.length, 1);

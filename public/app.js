@@ -1242,6 +1242,10 @@ function auth(register = false) {
         ${register ? '<small class="muted" style="display:block;margin-top:4px;font-size:12px;">Minimum 12 characters</small>' : ''}
       </label>
       ${!register ? '<div id="auth-totp-field" hidden><label class="field">6-digit Authenticator code<input name="code" inputmode="numeric" maxlength="19" placeholder="Enter 6-digit code or recovery code" autocomplete="one-time-code"></label></div>' : ''}
+      ${register ? `<label class="field" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin-top:4px;">
+        <input type="checkbox" name="acceptTerms" id="auth-accept-terms" required style="width:auto;margin-top:3px;flex-shrink:0;">
+        <span style="font-size:0.9rem;line-height:1.45;">I accept SmartPrint’s <a href="/terms" target="_blank" rel="noopener">Terms &amp; Conditions</a> (including T+2 settlement &amp; 5% platform payout charge) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span>
+      </label>` : ''}
       <div id="auth-error-banner" class="inline-error auth-error" style="display:none"  role="alert"></div>
       <button class="primary wide" id="auth-submit-btn">${register ? 'Register shop →' : 'Sign in →'}</button>
       ${!register ? '<button type="button" class="secondary wide" id="passkey-login" style="margin-top: 10px;">🔑 Sign in with Passkey</button>' : ''}
@@ -1274,6 +1278,14 @@ function auth(register = false) {
       try {
         const data = Object.fromEntries(new FormData(event.target));
         if (register) {
+          data.acceptTerms = Boolean(document.querySelector('#auth-accept-terms')?.checked);
+          if (!data.acceptTerms) {
+            if (errBanner) {
+              errBanner.textContent = 'Please accept the Terms & Conditions and Privacy Policy to register.';
+              errBanner.style.display = 'block';
+            }
+            return;
+          }
           const result = await api('/api/auth/register', { method: 'POST', body: data });
           notify(result.message);
           setHashQuiet('login');

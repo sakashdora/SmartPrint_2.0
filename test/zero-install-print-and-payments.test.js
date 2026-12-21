@@ -213,7 +213,10 @@ test('zero-install browser print station, real-time Razorpay SSE auto-print, clo
   assert.ok(rawDest.account_number_enc && rawDest.account_number_enc.includes('iv'));
   assert.equal(rawDest.account_number_last4, '9012');
 
-  // Shop owner requests payout
+  // Simulate T+2 business days elapsed so order is eligible for payout
+  await db.query("UPDATE orders SET completed_at=$1 WHERE id=$2", [new Date(Date.now() - 5 * 86_400_000).toISOString(), order.data.id]);
+
+  // Shop owner requests payout (default 5% platform fee = 10 paise on 200 paise)
   const payoutReqId = randomUUID();
   const reqPayout = await call('/api/owner/payout-requests', {
     method: 'POST',
@@ -223,8 +226,8 @@ test('zero-install browser print station, real-time Razorpay SSE auto-print, clo
       accountId: 'merchant:shop-demo',
       orderIds: [order.data.id],
       expectedGross: 200,
-      expectedFee: 0,
-      expectedNet: 200
+      expectedFee: 10,
+      expectedNet: 190
     }
   });
   assert.equal(reqPayout.status, 201);
@@ -248,8 +251,8 @@ test('zero-install browser print station, real-time Razorpay SSE auto-print, clo
   assert.equal(adminDetail.data.payoutDestination.account_number, '123456789012');
   assert.equal(adminDetail.data.payoutDestination.ifsc, 'SBIN0001234');
   assert.equal(adminDetail.data.orders[0].gross, 200);
-  assert.equal(adminDetail.data.orders[0].fee, 0);
-  assert.equal(adminDetail.data.orders[0].net, 200);
+  assert.equal(adminDetail.data.orders[0].fee, 10);
+  assert.equal(adminDetail.data.orders[0].net, 190);
 
   const [bankAudit] = await db.query("SELECT action FROM audit WHERE target=$1 AND action='payout.bank_details_viewed'", [payoutReqId]);
   assert.ok(bankAudit, 'Viewing decrypted bank details is audited');
@@ -271,7 +274,7 @@ test('zero-install browser print station, real-time Razorpay SSE auto-print, clo
   const approvePayout = await call(`/api/admin/payout-requests/${payoutReqId}/decision`, {
     method: 'POST',
     cookie: adminCookie,
-    body: { decision: 'approve', confirmed: true, expectedNet: 200, transferReference: 'UTR9988776655' }
+    body: { decision: 'approve', confirmed: true, expectedNet: 190, transferReference: 'UTR9988776655' }
   });
   assert.equal(approvePayout.status, 200);
   assert.equal(approvePayout.data.status, 'settled');
