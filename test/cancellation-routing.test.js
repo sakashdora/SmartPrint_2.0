@@ -139,7 +139,7 @@ test('cancellation is authorised server-side and owner-scoped', async t => {
   const { request, login, order, status, cancel } = await start(t);
   const id = await order();
   assert.equal((await request(`/api/owner/orders/${id}/cancel`, { method: 'POST', body: { confirmed: true } })).status, 401);
-  assert.equal((await request('/api/auth/register', { method: 'POST', body: { email: 'rival@test.local', password: 'RivalShopPass!2026', name: 'Rival', location: 'Next door' } })).status, 201);
+  assert.equal((await request('/api/auth/register', { method: 'POST', body: { email: 'rival@test.local', password: 'RivalShopPass!2026', name: 'Rival', location: 'Next door', acceptTerms: true } })).status, 201);
   const rival = await login('rival@test.local', 'RivalShopPass!2026');
   assert.equal((await cancel(id, rival)).status, 404);
   assert.equal((await cancel('00000000-0000-0000-0000-000000000000')).status, 404);

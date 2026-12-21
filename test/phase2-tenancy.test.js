@@ -33,7 +33,7 @@ test('every existing shop is wrapped by a business organization and stays in ste
   assert.equal((await db.query("SELECT organization_id FROM shops WHERE id='shop-demo'"))[0].organization_id, demo.id);
 
   // The unchanged v1 registration also creates the organization (pending), and v1 admin approval updates it.
-  assert.equal((await call('/api/auth/register', { method: 'POST', body: { email: 'new@shop.test', password: PASSWORD, name: 'New Shop', location: 'Lane 4' } })).status, 201);
+  assert.equal((await call('/api/auth/register', { method: 'POST', body: { email: 'new@shop.test', password: PASSWORD, name: 'New Shop', location: 'Lane 4', acceptTerms: true } })).status, 201);
   const [shop] = await db.query("SELECT id, organization_id FROM shops WHERE owner_id=(SELECT id FROM users WHERE email='new@shop.test')");
   assert.equal((await db.query('SELECT status FROM organizations WHERE id=$1', [shop.organization_id]))[0].status, 'pending');
   const admin = await login('platform@test.invalid');

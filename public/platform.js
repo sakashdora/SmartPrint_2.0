@@ -29,6 +29,10 @@ export async function orgPage(name, arg, { api, mount, escape, notify, me, route
         <h2>Initial administrator</h2>
         <label class="field"><span><input type="checkbox" id="same-admin" checked> Same as the representative</span></label>
         <div id="admin-fields" hidden>${field('Administrator name', 'adminName', { required: false, attrs: 'maxlength="100"' })}${field('Administrator e-mail', 'adminEmail', { required: false, type: 'email', attrs: 'maxlength="254"' })}</div>
+        <label class="field" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin-top:8px;">
+          <input type="checkbox" name="acceptTerms" id="org-accept-terms" required style="width:auto;margin-top:3px;flex-shrink:0;">
+          <span style="font-size:0.9rem;line-height:1.45;">I accept SmartPrint’s <a href="/terms" target="_blank" rel="noopener">Terms &amp; Conditions</a> and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span>
+        </label>
         <div id="org-error" class="inline-error" style="display:none" role="alert"></div>
         <button class="primary wide">Submit application →</button>
       </form>

@@ -1,9 +1,9 @@
 export const schema = `
-CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer','field_worker')), status TEXT NOT NULL DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer','field_worker')), status TEXT NOT NULL DEFAULT 'active', terms_accepted_at TEXT, terms_version TEXT);
 CREATE TABLE IF NOT EXISTS shops (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id), slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, location TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', bw INTEGER NOT NULL DEFAULT 200 CHECK(bw > 0), color INTEGER NOT NULL DEFAULT 1000 CHECK(color > 0), version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, expires TEXT NOT NULL, object_key TEXT, byte_size INTEGER);
 CREATE TABLE IF NOT EXISTS quotes (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, version INTEGER NOT NULL, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, payment TEXT NOT NULL DEFAULT 'pending', status TEXT NOT NULL DEFAULT 'awaiting_payment', created TEXT NOT NULL, deleted_at TEXT, provider_order TEXT UNIQUE, file_name TEXT DEFAULT 'document.pdf', priority INTEGER DEFAULT 0, target_device_id TEXT);
+CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, payment TEXT NOT NULL DEFAULT 'pending', status TEXT NOT NULL DEFAULT 'awaiting_payment', created TEXT NOT NULL, deleted_at TEXT, completed_at TEXT, provider_order TEXT UNIQUE, file_name TEXT DEFAULT 'document.pdf', priority INTEGER DEFAULT 0, target_device_id TEXT);
 CREATE TABLE IF NOT EXISTS transactions (id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE REFERENCES orders(id), shop_id TEXT NOT NULL REFERENCES shops(id), amount INTEGER NOT NULL, method TEXT NOT NULL, reference TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, created TEXT NOT NULL);
@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS shop_fee_rules (
   actor TEXT NOT NULL REFERENCES users(id), created TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS shop_fee_rules_current ON shop_fee_rules(mode,shop_id,effective_at);
+CREATE TABLE IF NOT EXISTS shop_settlement_policy (
+  mode TEXT PRIMARY KEY CHECK(mode IN ('test','live')),
+  settlement_days INTEGER NOT NULL DEFAULT 2 CHECK(settlement_days >= 0 AND settlement_days <= 30),
+  updated_at TEXT NOT NULL,
+  updated_by TEXT REFERENCES users(id)
+);
 CREATE TABLE IF NOT EXISTS shop_refund_amounts (
   order_id TEXT PRIMARY KEY REFERENCES orders(id), receipt TEXT NOT NULL UNIQUE,
   amount INTEGER NOT NULL CHECK(amount>0), prior_amount INTEGER NOT NULL CHECK(prior_amount>=0), created TEXT NOT NULL

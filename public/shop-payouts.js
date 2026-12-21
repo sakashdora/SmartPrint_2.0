@@ -26,8 +26,10 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
       : `UPI ${dest.upi_id}`)
     : 'Not configured (set in Bank settings)';
   const feeRule = result.activeFeeRule;
+  const settlementDays = Number.isInteger(result.settlementDays) ? result.settlementDays : 2;
+  const pendingSettlement = result.pendingSettlement;
   const formatFeeRule = rule => {
-    if (!rule) return '0% (No platform charge configured)';
+    if (!rule) return '5% (Default platform charge)';
     const parts = [];
     if (rule.percentage_bps) parts.push(`${(rule.percentage_bps / 100).toFixed(rule.percentage_bps % 100 === 0 ? 0 : 2)}%`);
     if (rule.fixed_paise) parts.push(money(rule.fixed_paise));
@@ -40,9 +42,12 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
   };
   const balance = !admin ? `<section class="panel finance-balance" aria-label="Available payout">
     <header class="finance-heading"><div><h2>Available to request</h2><strong class="finance-total">${money(available)}</strong></div></header>
-    <p class="muted">${batches.length ? 'Completed online/UPI prints are ready to request after platform fees.' :
-      'A paid online/UPI order becomes available as soon as the physical print is confirmed completed.'}</p>
-    ${data.mode !== 'disabled' ? `<p class="muted small" style="margin-top:-4px;"><strong>Platform charge:</strong> ${escape(formatFeeRule(feeRule))}</p>` : ''}
+    <p class="muted">${batches.length ? `Completed online/UPI prints past the T+${settlementDays} settlement window are ready to request after platform fees.` :
+      `A paid online/UPI order becomes available for payout T+${settlementDays} business days after physical print completion.`}</p>
+    ${data.mode !== 'disabled' ? `<p class="muted small" style="margin-top:-4px;"><strong>Platform charge:</strong> ${escape(formatFeeRule(feeRule))} · <strong>Settlement cycle:</strong> T+${settlementDays} business days</p>` : ''}
+    ${pendingSettlement?.count > 0 ? `<div class="notice-inline" style="margin:10px 0;">
+      <strong>Pending T+${settlementDays} settlement:</strong> ${pendingSettlement.count} completed ${pendingSettlement.count === 1 ? 'order' : 'orders'} (${money(pendingSettlement.net)} net after fees)${pendingSettlement.nextUnlockAt ? ` · Next unlock ${escape(time(pendingSettlement.nextUnlockAt))}` : ''}.
+    </div>` : ''}
     ${batches.map((batch, index) => {
       const isRoute = batch.accountId.startsWith('acc_');
       const batchTarget = isRoute ? `Linked account ending ${escape(batch.accountId.slice(-6))}` : `Payout to: ${escape(destLabel)}`;

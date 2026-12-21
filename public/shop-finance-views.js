@@ -110,13 +110,24 @@ export async function financeSupplement({ api, base, section, page, data, money,
   }
   if (section === 'fees') {
     const result = await api(base + '/fee-rules');
+    const settlementDays = Number.isInteger(result.settlementDays) ? result.settlementDays : 2;
+    const defaultPct = (result.defaultFeeBps ?? 500) / 100;
+    const latestCompany = result.rules.find(r => !r.shop_id);
+    const currentPct = latestCompany ? (latestCompany.percentage_bps / 100) : defaultPct;
     return {
-      html: `<section class="panel finance-panel"><h2>Platform fee rules</h2>
-        <p class="muted">A shop rule overrides the company rule. Once a Razorpay order is created, its fee is fixed.</p>
+      html: `<section class="panel finance-panel"><h2>Settlement schedule (T+N)</h2>
+        <p class="muted">Completed online orders unlock for shop payout requests after <strong>T+${settlementDays}</strong> business days (Mon–Fri). Changes take effect immediately for pending and future payouts.</p>
+        ${data.mode !== 'disabled' ? `<form id="finance-settlement-policy" style="margin-bottom:18px;"><div class="fields">
+          <label class="field">Settlement hold (business days)<input name="settlementDays" type="number" min="0" max="30" step="1" value="${settlementDays}" required></label>
+        </div><button class="primary" type="submit">Save settlement schedule</button>
+        ${result.settlementUpdatedAt ? `<span class="muted small" style="margin-left:10px;">Last updated ${escape(time(result.settlementUpdatedAt))}</span>` : ''}</form>` : ''}
+        <hr style="margin:18px 0;border:0;border-top:1px solid var(--border, #e2e8f0);">
+        <h2>Platform fee rules</h2>
+        <p class="muted">Default platform charge is <strong>${defaultPct}%</strong> when no rule is published. Currently active company rate: <strong>${currentPct}%</strong>. A shop rule overrides the company rule. Once a Razorpay order is created, its fee is locked.</p>
         ${data.mode !== 'disabled' ? `<form id="finance-fee-rule"><div class="fields">
           <label class="field">Scope<select name="shopId"><option value="">Company default</option>
             ${data.shops.map(shop => `<option value="${escape(shop.id)}">${escape(shop.name)}</option>`).join('')}</select></label>
-          <label class="field">Percentage<input name="percentage" type="number" min="0" max="99.99" step="0.01" value="0" required></label>
+          <label class="field">Percentage (%)<input name="percentage" type="number" min="0" max="99.99" step="0.01" value="${currentPct}" required></label>
           <label class="field">Fixed fee (₹)<input name="fixed" type="number" min="0" step="0.01" value="0" required></label>
           <label class="field">Minimum fee (₹)<input name="min" type="number" min="0" step="0.01" value="0" required></label>
           <label class="field">Maximum fee (₹)<input name="max" type="number" min="0" step="0.01"></label>
@@ -128,8 +139,20 @@ export async function financeSupplement({ api, base, section, page, data, money,
           <td>${escape(data.shops.find(shop => shop.id === rule.shop_id)?.name ?? 'Company')}</td>
           <td>${rule.percentage_bps / 100}%</td><td>${money(rule.fixed_paise)}</td><td>${money(rule.min_paise)}</td>
           <td>${rule.max_paise === null ? '—' : money(rule.max_paise)}</td><td>${escape(time(rule.effective_at))}</td>
-          </tr>`).join('')}</tbody></table></div>` : '<p class="muted">No fee rules published for this mode.</p>'}</section>`,
+          </tr>`).join('')}</tbody></table></div>` : `<p class="muted">No custom fee rules published yet — using the ${defaultPct}% default platform charge.</p>`}</section>`,
       bind() {
+        const policyForm = document.querySelector('#finance-settlement-policy');
+        if (policyForm) {
+          policyForm.onsubmit = event => {
+            event.preventDefault();
+            const days = Number(new FormData(policyForm).get('settlementDays'));
+            busy(event.submitter, async () => {
+              await api(base + '/settlement-policy', { method: 'PUT', body: { settlementDays: days } });
+              notify(`Settlement schedule updated to T+${days}.`);
+              await reload();
+            });
+          };
+        }
         const form = document.querySelector('#finance-fee-rule');
         if (!form) return;
         form.onsubmit = event => {

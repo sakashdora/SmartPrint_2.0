@@ -155,7 +155,10 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['documents', 'byte_size', 'INTEGER'],
             ['upload_chunks', 'object_key', 'TEXT'],
             ['shop_payout_destinations', 'account_number_enc', 'TEXT'],
-            ['shop_payout_destinations', 'account_number_last4', 'TEXT']
+            ['shop_payout_destinations', 'account_number_last4', 'TEXT'],
+            ['orders', 'completed_at', 'TEXT'],
+            ['users', 'terms_accepted_at', 'TEXT'],
+            ['users', 'terms_version', 'TEXT']
           ]) {
             try {
               await client.query(`SAVEPOINT sp_${table}_${column}`);
@@ -267,6 +270,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE upload_chunks ADD COLUMN object_key TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE shop_payout_destinations ADD COLUMN account_number_enc TEXT;"); } catch {}
       try { sqlite.exec("ALTER TABLE shop_payout_destinations ADD COLUMN account_number_last4 TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE orders ADD COLUMN completed_at TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE users ADD COLUMN terms_accepted_at TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE users ADD COLUMN terms_version TEXT;"); } catch {}
     }),
     close: () => sqlite.close(),
     transaction: fn => serial(async () => {

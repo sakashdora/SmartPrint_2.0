@@ -314,6 +314,19 @@ export const migrations = [
         await tx.query(ddl);
       }
     }
+  },
+  {
+    id: '0033_t2_settlement_and_terms',
+    description: 'T+2 settlement policy table, order completed_at timestamp, and user terms acceptance columns',
+    async up(tx) {
+      await tx.query(`CREATE TABLE IF NOT EXISTS shop_settlement_policy (
+        mode TEXT PRIMARY KEY CHECK(mode IN ('test','live')),
+        settlement_days INTEGER NOT NULL DEFAULT 2 CHECK(settlement_days >= 0 AND settlement_days <= 30),
+        updated_at TEXT NOT NULL,
+        updated_by TEXT REFERENCES users(id)
+      )`);
+      await tx.query("UPDATE orders SET completed_at=COALESCE(deleted_at, created) WHERE status='completed' AND completed_at IS NULL");
+    }
   }
 ];
 

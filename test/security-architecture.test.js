@@ -63,6 +63,7 @@ test('Security architecture requirements verification', async t => {
       password: 'HackerPassword!2026',
       name: 'Hacker Shop',
       location: 'Underground',
+      acceptTerms: true,
       role: 'admin' // Attempt privilege escalation
     }
   });
