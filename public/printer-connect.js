@@ -396,7 +396,7 @@ function renderDiscoveryBar(pc, items, escape) {
       </div>
       <div class="pc-discovery-meta">
         <span>Last scan: <strong>${escape(lastScan)}</strong></span>
-        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline" role="status">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button> <a href="/api/owner/connector/download" download="PrintFlow-Connector.zip" class="link-btn">Download Connector</a></span>` : ''}
+        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-info-inline" role="status" style="color:#475569;">${icon('info')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button> <a href="/api/owner/connector/download" download="PrintFlow-Connector.zip" class="link-btn">Download Connector</a></span>` : ''}
       </div>
     </section>
   `;
@@ -694,8 +694,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
             denied = perm?.state === 'denied';
           } catch { }
           uiState.scanError = denied
-            ? 'Your browser blocked local network / loopback access for this site. Click the site settings (lock or tune) icon in your address bar, allow Local network access, then click Retry.'
-            : 'Could not reach the Windows Connector. Start it on this PC and allow local network or loopback access for this site.';
+            ? 'Your browser blocked local access. Allow Local network access in site settings, or just download PrintFlow-Connector.zip (works automatically via Cloud Relay without browser permissions).'
+            : 'PrintFlow Connector is not running on this PC yet. Download PrintFlow-Connector.zip and run start-connector.bat, or use Zero-Install Browser Print Station above.';
         }
       }
       return null;
