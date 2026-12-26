@@ -9,7 +9,7 @@ Order matters. Production refuses to start when a migration is missing.
 1. Take a database backup.
 2. Apply migration `0034_device_names_and_defaults` with the database **owner** login (`MIGRATION_DATABASE_URL`): `npm run migrate`. The local `.env` can point at the production database, so check which database it names first.
 3. Deploy the server and the static files together.
-4. Shop PCs: the server announces connector 3.3.0, and connectors that support automatic updates install it themselves. **Deploying therefore also updates the shop PCs.** Others download the ZIP from the Printers page.
+4. Shop PCs: the server announces connector 3.4.0, and connectors that support automatic updates install it themselves. **Deploying therefore also updates the shop PCs.** Others download the ZIP from the Printers page.
 5. Open the Printers page of one shop and confirm that its computer, printer and status are right before telling other shops.
 
 No new environment variables.
@@ -31,7 +31,7 @@ No new environment variables.
 
 - Automated: 344 tests, 343 passed, 0 failed, 1 skipped. Before this work: 320 tests, 315 passed, 4 failed, 1 skipped.
 - Browser: owner and customer pages were used by hand on an in-memory demo with two **simulated** shop computers, at desktop and phone width.
-- **Not tested:** real paper, a real network search, Bluetooth, the connector 3.3.0 self-update, PostgreSQL with migration 0034, Razorpay's servers, the live site, and the admin pages in a browser.
+- **Not tested:** real paper, a real network search, Bluetooth, the connector 3.4.0 self-update, PostgreSQL with migration 0034, Razorpay's servers, the live site, and the admin pages in a browser.
 
 Existing tests whose expectation was changed:
 
@@ -98,3 +98,19 @@ Use a test shop and a cash order. Record the date, printer model, Windows versio
 - The SumatraPDF download is not checked against a known fingerprint.
 - The latest printer scan is kept in server memory. It returns with the next connector report after a restart, and is not shared between several server instances.
 - The link-code limit counts per internet address, so shops sharing one address share it.
+
+## Second update: paid jobs always reach the printer (connector 3.4.0)
+
+| Problem | Cause | Now |
+| --- | --- | --- |
+| Paid, printer connected, nothing printed | An open shop tab with Auto-Print on claimed the job and opened a print dialog nobody answered | A shop with a printer seen in the last 24 hours keeps its jobs for that printer. The tab prints only for shops without one, or when the owner chooses "Browser Auto-Print Station only" |
+| Job stuck on "printing" after an unanswered dialog | Nothing followed up a browser print | After 10 minutes it moves to "Needs review" and the owner can confirm or retry |
+| A finished print reported as failed | The connection dropped after printing | The connector keeps telling the server for 8 minutes and never reports a finished print as failed |
+| Shop PC fell asleep | Nothing asked Windows to stay awake | The connector does while printers are linked. The screen may turn off. Set `PRINTFLOW_ALLOW_SLEEP=1` to switch this off. A closed lid or a manual Sleep still stops printing |
+| Customers could not pay during a printer fault | Checkout required a ready printer | Orders are taken and kept if a suitable printer was seen in the last 24 hours. The customer is told before paying. Files are still deleted after 24 hours, and the owner is alerted if a paid order expires |
+| Other shops and equipment were visible | Messages named the other shop; the tray icon read another program's port | No other shop or server is named. Customers see neither printer names nor faults |
+| Slow updates | Pages waited for the next check | Order and printer changes are pushed to open pages |
+
+No new migration and no new files in the connector package: installed connectors reject an update with a file they do not know.
+
+Extra hardware checks: H13 pay online with the shop tab open and Auto-Print on, and again with every tab closed. H14 leave the PC idle past its sleep time, then pay. H15 unplug the network just after the printer starts; the order must not say "failed". H16 empty the paper tray, pay, add paper; it should print within about 30 seconds.

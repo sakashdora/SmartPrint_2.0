@@ -133,7 +133,7 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
           let remoteOrigin = '';
           try { remoteOrigin = new URL(data.server).origin; } catch {}
           if (remoteOrigin && remoteOrigin !== location.origin) {
-            lastErr = Object.assign(new Error('Connector is registered to a different platform.'), { status: 404 });
+            lastErr = Object.assign(new Error('This computer is not set up for this shop.'), { status: 404 });
             continue;
           }
         }
@@ -172,7 +172,7 @@ function resolvePrinterStatus(scanned, device, hasConflict) {
     return { code: 'unknown', label: 'Connected · status pending', tone: 'neutral', blocking: false };
   }
   if (scanned) {
-    if (hasConflict) return { code: 'conflict', label: 'Detected (other shop)', tone: 'neutral', blocking: false };
+    if (hasConflict) return { code: 'conflict', label: 'Not set up for this shop', tone: 'neutral', blocking: false };
     if (scanned.windowsState === 'usb_missing') return { code: 'usb_missing', label: 'USB unplugged', tone: 'warn', blocking: true };
     if (scanned.windowsBlocking) return { code: scanned.windowsState || 'offline', label: scanned.windowsState === 'network_unreachable' ? 'Not answering on the network' : scanned.windowsState && scanned.windowsState !== 'offline' ? (scanned.windowsStateLabel || 'Needs attention') : 'Windows offline', tone: 'warn', blocking: true };
     if (scanned.windowsState === 'ready') return { code: 'detected_ready', label: 'Detected · Ready', tone: 'info', blocking: false };
@@ -266,7 +266,7 @@ function evaluateConnectorPanel(pc, connectorsData, connectedDevices) {
   let statusTone = 'neutral';
   if (pc) {
     if (hasConflict) {
-      statusLabel = 'Registered to another shop';
+      statusLabel = 'Not set up for this shop';
       statusTone = 'warn';
     } else if (pc.needsRelink) {
       statusLabel = 'Authentication expired';
@@ -362,15 +362,14 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
     `;
   }
   if (connEval.hasConflict) {
-    const ownerLabel = connEval.serverConflict?.ownerShopName || (pc.shopName ? (pc.server ? `${pc.shopName} (${pc.server})` : pc.shopName) : (pc.server || 'another shop'));
     return `
       <div class="pc-banner pc-banner-warn">
         ${icon('alert')}
         <div style="flex:1;min-width:0">
-          <strong>Connector ownership conflict</strong>
-          <p class="small muted">This PC's connector is currently registered to <strong>${escape(ownerLabel)}</strong>. PrintFlow does not silently move connectors between shops. Release it from the previous shop before connecting printers to <strong>${escape(connEval.shop?.name || 'this shop')}</strong>.</p>
+          <strong>This computer is not set up for your shop yet</strong>
+          <p class="small muted">It was set up elsewhere before. Move it to <strong>${escape(connEval.shop?.name || 'this shop')}</strong> to print your orders here. It then stops printing for the place it was set up for.</p>
         </div>
-        <button type="button" class="primary small" id="pc-release-transfer">Release &amp; Pair to This Shop</button>
+        <button type="button" class="primary small" id="pc-release-transfer">Use this computer here</button>
       </div>
     `;
   }
@@ -529,11 +528,11 @@ function renderPrinterCard(item, pc, connEval, escape) {
 
       <div class="pc-card-actions">
         ${!connected ? (otherPcDevice ? `
-          <button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" data-replace-device="${escape(otherPcDevice.id)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>Switch to This PC</button>
-          <button type="button" class="secondary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>Connect on This PC</button>
+          <button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" data-replace-device="${escape(otherPcDevice.id)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Choose “Use this computer here” first' : 'Start Windows Connector first'}"` : ''}>Switch to This PC</button>
+          <button type="button" class="secondary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Choose “Use this computer here” first' : 'Start Windows Connector first'}"` : ''}>Connect on This PC</button>
           <button type="button" class="secondary small" data-pc-config="${escape(key)}">${icon('sliders')} Details</button>
         ` : `
-          <button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Release connector from other shop first' : 'Start Windows Connector first'}"` : ''}>${link?.authFailed ? 'Reconnect' : 'Connect'}</button>
+          <button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}" ${!pc || connEval.hasConflict ? `disabled title="${connEval.hasConflict ? 'Choose “Use this computer here” first' : 'Start Windows Connector first'}"` : ''}>${link?.authFailed ? 'Reconnect' : 'Connect'}</button>
           <button type="button" class="secondary small" data-pc-config="${escape(key)}">${icon('sliders')} Details</button>
         `) : `
           ${pc && !isRemotePc && !connEval.hasConflict && (link?.authFailed || (item.scanned && !link && (!isOnline(device) || !device.connector_id || device.connector_id === pc.connectorId))) ? `<button type="button" class="primary small" data-pc-connect="${escape(name)}" data-pc-key="${escape(key)}">Reconnect</button>` : ''}
@@ -862,12 +861,11 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
         const isOwnershipConflict = pairErr.status === 409 && (
           pairErr.details?.code === 'connector.ownership_conflict' ||
           pairErr.details?.code === 'ownership_conflict' ||
-          /already registered to/i.test(pairErr.message || '')
+          /already set up elsewhere/i.test(pairErr.message || '')
         );
         if (isOwnershipConflict) {
-          if (!promptConflict) throw Object.assign(new Error('Connector registered to another shop.'), { cancelled: true });
-          const prevShop = pairErr.details?.ownerShopName || 'another shop';
-          if (!confirm(`This PC's connector is currently registered to "${prevShop}". Release it from "${prevShop}" and connect "${name}" to ${connEval.shop?.name || 'this shop'}?`)) {
+          if (!promptConflict) throw Object.assign(new Error('This computer is not set up for this shop.'), { cancelled: true });
+          if (!confirm(`This computer was set up elsewhere. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"? It then stops printing for the place it was set up for.`)) {
             throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
           }
           await pairConnector(true);
@@ -923,8 +921,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
         } catch (bridgeErr) {
           if (bridgeErr.status === 409 && bridgeErr.data?.error === 'linked-elsewhere') {
             if (!promptConflict) throw Object.assign(new Error('Connector linked elsewhere.'), { cancelled: true });
-            const prevOwner = bridgeErr.data.shopName || bridgeErr.data.server || 'another shop';
-            if (!confirm(`This PC's connector is currently linked to ${prevOwner}. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"?`)) {
+            if (!confirm(`This computer was set up elsewhere. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"? It then stops printing for the place it was set up for.`)) {
               throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
             }
             await connectorCall('/pair', {
@@ -1220,9 +1217,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
   // Release & transfer ownership
   document.querySelector('#pc-release-transfer')?.addEventListener('click', async e => {
     const btn = e.currentTarget;
-    const conflictTarget = connEval.serverConflict?.ownerShopName || pc.shopName || pc.server || 'the previous shop';
-    if (!confirm(`Release this PC's connector from ${conflictTarget} and pair it to ${connEval.shop?.name || 'this shop'}?`)) return;
-    btn.disabled = true; btn.textContent = 'Releasing…';
+    if (!confirm(`Move this computer to ${connEval.shop?.name || 'this shop'}? It then stops printing for the place it was set up for.`)) return;
+    btn.disabled = true; btn.textContent = 'Moving…';
     uiState.busy = true;
     try {
       if (pc.connectorId) {
@@ -1243,7 +1239,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
         if (err.status !== 404) throw err;
         uiState.replaceConfirmedFor = pc.server || 'other';
       });
-      notify(`Connector paired to ${connEval.shop?.name || 'this shop'}. You can now connect printers.`);
+      notify(`This computer now belongs to ${connEval.shop?.name || 'this shop'}. You can connect its printers.`);
     } catch (err) {
       notify(err.message);
     } finally {

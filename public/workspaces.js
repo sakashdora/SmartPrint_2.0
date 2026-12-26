@@ -2,7 +2,7 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad } from './cache.js';
 export async function printersPage(ctx) {
-  const { renderPrinterConnectPage } = await import('./printer-connect.js?v=2.7.0');
+  const { renderPrinterConnectPage } = await import('./printer-connect.js?v=2.8.0');
   return renderPrinterConnectPage(ctx);
 }
 
@@ -273,6 +273,7 @@ function ensureRazorpayLoaded() {
   return razorpayScriptPromise;
 }
 
+const toldStates = new Set();
 export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode, openCheckout, initialOrder = null, initialPaymentData = null }) {
   if (!receipt) {
     mount(`<main class="customer-order-shell" style="max-width: 580px; margin: 40px auto; padding: 24px;">
@@ -316,9 +317,9 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
   const order = initialOrder?.id === receipt.id ? initialOrder : await api(`/api/orders/${receipt.id}`, { token: receipt.token });
   const labels = {
     awaiting_payment: 'Waiting for payment',
-    queued: 'Ready in print queue',
+    queued: order.waiting_for_printer ? 'Saved · waiting for the printer' : 'In the print queue',
     printing: 'Printing your document',
-    awaiting_confirmation: 'Checking physical print output',
+    awaiting_confirmation: 'Printed · the shop is checking it',
     completed: 'Print complete · Ready for pickup',
     expired: 'File expired',
     cancelled: 'Order cancelled',
@@ -363,6 +364,8 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
     </section>`;
   }
 
+  const unfinished = !['completed', 'expired', 'cancelled'].includes(order.status);
+  const canAlert = unfinished && typeof Notification !== 'undefined' && Notification.permission === 'default';
   mount(`<main class="container tracking">
     <a href="#print" class="back-link">← Print another file</a>
     <section class="panel spaced">
@@ -372,6 +375,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
             ${labels[order.status] || escape(order.status)}
           </span>
           <h1 class="order-id-title">Order #${escape(order.id.slice(0, 8).toUpperCase())}</h1>
+          ${order.shop_name ? `<p class="muted">${escape(order.shop_name)}</p>` : ''}
           <p class="muted tracking-filename">${icon('file')} ${escape(order.file_name || 'document.pdf')}</p>
         </div>
         <div class="total-badge">
@@ -422,6 +426,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
       </div>` : ''}
       <div class="tracking-actions">
         <button id="refresh" class="secondary">${icon('refresh')} Refresh status</button>
+        ${canAlert ? `<button id="alert-me" class="secondary" type="button">${icon('bell')} Tell me when it is ready</button>` : ''}
       </div>
       <p class="foot">${order.deleted_at ? 'The live print file has been permanently deleted from server memory after confirmed printing.' : 'Your file is securely encrypted in transit and deleted upon completion.'}</p>
     </section>
@@ -429,17 +434,35 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
   </main>`);
 
   document.querySelector('#refresh').onclick = refresh;
+  const alertBtn = document.querySelector('#alert-me');
+  if (alertBtn) alertBtn.onclick = async () => {
+    try {
+      const { requestNotificationPermission } = await import('./notifications.js');
+      const answer = await requestNotificationPermission('Keep this page open in a tab. We tell you when your print is ready.');
+      if (answer !== 'default') alertBtn.remove();
+      if (answer === 'denied') notify('Alerts are blocked in this browser. This page still updates by itself.');
+    } catch (error) { notify(error.message); }
+  };
+  // Told once per state, also while the customer is looking at another tab.
+  const tell = status => {
+    const text = { printing: 'Your document is printing.', completed: 'Your print is ready for pickup.', failed: 'The shop needs to help with your order.', needs_review: 'The shop is checking your print.' }[status];
+    if (!text || status === order.status || toldStates.has(`${order.id}:${status}`)) return;
+    toldStates.add(`${order.id}:${status}`);
+    import('./notifications.js').then(({ sendRealNotification }) => sendRealNotification(`Order #${order.id.slice(0, 8).toUpperCase()}`, { body: text, tag: `order-${order.id}`, data: { url: '/#track' } })).catch(() => {});
+  };
   const streamAbort = typeof AbortController === 'function' ? new AbortController() : null;
-  let streamConnected = false;
-  if (streamAbort && typeof fetch === 'function' && typeof TextDecoder === 'function' && !['completed', 'expired', 'cancelled'].includes(order.status)) {
+  if (streamAbort && typeof fetch === 'function' && typeof TextDecoder === 'function' && unfinished) {
+    // Reconnects by itself: phones drop the line whenever the screen locks.
     (async () => {
+      for (let wait = 2000; !streamAbort.signal.aborted; wait = Math.min(30000, wait * 2)) {
       try {
         const res = await fetch(`/api/orders/${receipt.id}/stream`, {
           headers: { Authorization: `Bearer ${receipt.token}` },
           signal: streamAbort.signal
         });
-        if (!res.ok || !res.body) return;
-        streamConnected = true;
+        if (res.status === 404 || !res.body) return;
+        if (!res.ok) throw new Error('stream');
+        wait = 2000;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';
@@ -451,14 +474,17 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           buf = frames.pop() || '';
           for (const frame of frames) {
             if (frame.includes('event: order')) {
+              try { tell(JSON.parse(frame.split('data: ')[1]).status); } catch {}
               void refresh();
             }
           }
         }
       } catch {}
+      if (!streamAbort.signal.aborted) await new Promise(resolve => setTimeout(resolve, wait));
+      }
     })();
   }
-  watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh, streamConnected ? 15000 : 5000, { onStop: () => streamAbort?.abort() });
+  watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh, 5000, { onStop: () => streamAbort?.abort() });
 
   const payOnlineBtn = document.querySelector('#pay-online-btn');
   if (payOnlineBtn) {
@@ -474,7 +500,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           if (delay) await new Promise(resolve => setTimeout(resolve, delay));
           const result = await api(`/api/orders/${receipt.id}/payment/verify`, { method: 'POST', token: receipt.token, body });
           if (result.verified) {
-            notify(result.status === 'payment_review' ? 'Payment verified. Contact the shop for help with this order.' : 'Payment verified! Your document has been sent to the printer automatically.');
+            notify(result.status === 'payment_review' ? 'Payment verified. Contact the shop for help with this order.' : 'Payment verified! Your document is in the print queue.');
             refresh();
             return;
           }
@@ -507,7 +533,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           key: orderData.key,
           amount: orderData.amount,
           currency: orderData.currency || 'INR',
-          name: 'PrintFlow',
+          name: order.shop_name || 'Print order',
           description: `Order #${receipt.id.slice(0, 8).toUpperCase()}`,
           order_id: orderData.order_id,
           handler: response => verifyPayment({

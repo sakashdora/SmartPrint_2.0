@@ -11,7 +11,7 @@ import { probePrinterCapabilities, classifyConnection, guessCapabilities, detect
 import { startBridge, BRIDGE_PORT } from './local-bridge.js';
 import { classifyPrinterHealth } from '../server/printer-health.js';
 import { normalizeConfig, upsertPrinter, removePrinter, renamePrinter } from './config.js';
-import { createWorker } from './worker.js';
+import { createWorker, createKeepAwake } from './worker.js';
 import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress, discoverNetworkPrinters, tcpOpen } from './network-printer.js';
 import { createAutoUpdater } from './updater.js';
 
@@ -60,7 +60,7 @@ export function loadConfig() {
 const saveConfig = cfg => writeFile(settingsPath, JSON.stringify(cfg, null, 2), 'utf8');
 
 let config = normalizeConfig(loadConfig());
-const CONNECTOR_VERSION = '3.3.0';
+const CONNECTOR_VERSION = '3.4.0';
 const machineName = hostname();
 const machineId = createHash('sha256').update(`${machineName}|${process.platform}|${process.arch}`).digest('hex').slice(0, 24);
 if (config.MachineId && config.MachineId !== machineId) {
@@ -840,7 +840,7 @@ process.on('exit', cleanupPid);
 
 // Resolve linked printers, SumatraPDF engine, and stale spooler cleanup after the HTTP bridge is live.
 await resolveConfiguredPrinters();
-if (!workers.size) log('[Connector] Not linked yet. Open SmartPrint > Printers on this PC and click Connect on each printer you want to use.');
+if (!workers.size) log('[Connector] Not linked yet. Open the Printers page on this PC and click Connect on each printer you want to use.');
 else log(`  Status      : ONLINE · Listening for shop print jobs on ${workers.size} printer${workers.size === 1 ? '' : 's'}...`);
 if (!sumatra) {
   ensureSumatraPDF().then(resolved => {
@@ -859,6 +859,11 @@ setTimeout(clearStale, 3000).unref?.();
 const staleCleaner = setInterval(clearStale, 10 * 60000);
 if (workers.size) scanAndReportLocalPrinters().catch(() => { });
 const printerScanner = setInterval(() => scanAndReportLocalPrinters(), 60000);
+// While a printer is held back by a fault, look more often, so jobs resume seconds after paper is added.
+const faultScanner = setInterval(() => { if ([...workers.values()].some(w => w.health?.blocking)) scanAndReportLocalPrinters({ maxAge: 8000 }); }, 12000);
+const keepAwake = createKeepAwake({ log });
+keepAwake.set(workers.size > 0);
+const awakeCheck = setInterval(() => keepAwake.set(running && workers.size > 0), 15000);
 
 // Conversion can take minutes, so it has its own loop, outside the paid-print workers. Any linked printer's key may
 // claim a preparation (they belong to the shop, not to one printer).

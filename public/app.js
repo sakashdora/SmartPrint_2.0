@@ -191,7 +191,7 @@ async function busy(button, action) {
   try { await action(); } catch (error) { notify(error.message); } finally { if (button) button.disabled = false; }
 }
 async function customer() {
-  const { renderCustomer } = await import('./customer.js?v=2.6.0');
+  const { renderCustomer } = await import('./customer.js?v=2.8.0');
   return renderCustomer({ api, mount, money, escape, health, notify, onOrder: (result, method) => {
     receipt = { id: result.id, token: result.token };
     checkoutOrderId = method === 'online' ? result.id : undefined;
@@ -202,7 +202,7 @@ async function customer() {
   } });
 }
 async function tracking() {
-  const { trackingPage } = await import('./workspaces.js?v=2.7.0');
+  const { trackingPage } = await import('./workspaces.js?v=2.8.0');
   const openCheckout = Boolean(receipt && checkoutOrderId === receipt.id);
   const initialOrder = pendingCheckoutOrder?.id === receipt?.id ? pendingCheckoutOrder : null;
   const initialPaymentData = openCheckout ? pendingPaymentData : null;
@@ -463,6 +463,18 @@ function startNotificationStream() {
   startStationHeartbeat();
   try {
     notificationSource = new EventSource('/api/owner/notifications/stream');
+    const refreshSoon = () => {
+      if (!['owner', 'queue', 'transactions'].includes(location.hash.slice(1))) return;
+      cachedOwnerTimestamp = 0;
+      invalidateSwr('owner:');
+      clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = setTimeout(() => {
+        const busyUi = document.querySelector('dialog[open], .pc-modal-backdrop, .action-dropdown-menu:not([hidden])') || document.activeElement?.matches('input,select,textarea');
+        if (!busyUi && ['owner', 'queue', 'transactions'].includes(location.hash.slice(1))) {
+          route({ force: true, background: true });
+        }
+      }, 250);
+    };
     const handleEvent = event => {
       try {
         const data = JSON.parse(event.data);
@@ -476,21 +488,12 @@ function startNotificationStream() {
         if (autoPrint && evtType === 'payment.confirmed' && data.data?.autoPrint && data.data?.orderId) {
           triggerDirectPrint(data.data.orderId, { claimBrowser: true });
         }
-        const current = location.hash.slice(1);
-        if (['owner', 'queue', 'transactions'].includes(current)) {
-          cachedOwnerTimestamp = 0;
-          invalidateSwr('owner:');
-          clearTimeout(sseRefreshTimer);
-          sseRefreshTimer = setTimeout(() => {
-            const busyUi = document.querySelector('dialog[open], .pc-modal-backdrop, .action-dropdown-menu:not([hidden])') || document.activeElement?.matches('input,select,textarea');
-            if (!busyUi && ['owner', 'queue', 'transactions'].includes(location.hash.slice(1))) {
-              route({ force: true, background: true });
-            }
-          }, 250);
-        }
+        refreshSoon();
       } catch {}
     };
     notificationSource.addEventListener('notification', handleEvent);
+    // An order or printer changed state: refresh the open page now, without a sound or a pop-up.
+    notificationSource.addEventListener('change', refreshSoon);
     notificationSource.onmessage = handleEvent;
     notificationSource.onerror = () => {};
   } catch {}
@@ -627,7 +630,7 @@ async function refreshSetup(isStale) {
   if (cachedSetup?.finished || Date.now() - setupLoadedAt < 10000) return;
   setupLoadedAt = Date.now();
   try {
-    const [setup, { renderSetup }] = await Promise.all([api('/api/owner/setup'), import('./print-actions.js?v=2.7.0')]);
+    const [setup, { renderSetup }] = await Promise.all([api('/api/owner/setup'), import('./print-actions.js?v=2.8.0')]);
     cachedSetup = setup;
     const slot = document.querySelector('#setup-checklist');
     if (slot && !isStale()) {
@@ -651,7 +654,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
   startNotificationStream();
   if (view === 'shop-finance') {
     workspacePending('shop-finance', false);
-    const { financePage } = await import('./shop-finance.js?v=2.7.0');
+    const { financePage } = await import('./shop-finance.js?v=2.8.0');
     if (nav.isStale()) return;
     return financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin: false, nav });
   }
@@ -659,13 +662,13 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
   if (view === 'payments') { location.hash = 'shop-finance'; return; }
   if (view === 'printers') {
     workspacePending('printers', false);
-    const { printersPage } = await import('./workspaces.js?v=2.7.0');
+    const { printersPage } = await import('./workspaces.js?v=2.8.0');
     if (nav.isStale()) return;
     return printersPage({ api, workspace, workspacePending, setNavProgress, escape, notify, nav, userId: me?.id || '' });
   }
 
   const [{ ownerDashboard }] = await Promise.all([
-    import('./dashboards.js?v=1.1.0')
+    import('./dashboards.js?v=1.2.0')
   ]);
   if (nav.isStale()) return;
 
@@ -776,7 +779,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
     if (view === 'owner') refreshSetup(() => nav.isStale());
     document.querySelector('#reload').onclick = () => { setupLoadedAt = 0; return route({ force: true }); };
     document.querySelector('#remote-print-btn')?.addEventListener('click', async () => {
-      const { printerOptions } = await import('./print-actions.js?v=2.7.0');
+      const { printerOptions } = await import('./print-actions.js?v=2.8.0');
       const dialog = document.createElement('dialog');
       dialog.className = 'crop-dialog remote-print-dialog';
       dialog.innerHTML = `
@@ -936,7 +939,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
       if (action === 'reroute' || action === 'retry-on') {
         const order = orders.find(o => o.id === id);
         if (!order) return;
-        const { choosePrinter } = await import('./print-actions.js?v=2.7.0');
+        const { choosePrinter } = await import('./print-actions.js?v=2.8.0');
         const choice = await choosePrinter({ order, devices, escape, title: action === 'reroute' ? 'Send to another printer' : 'Retry on another printer', submit: action === 'reroute' ? 'Send job' : 'Retry print' });
         if (!choice) return;
         const result = await api(`/api/owner/orders/${id}/${action === 'reroute' ? 'reroute' : 'retry'}`, { method: 'POST', body: choice });
@@ -1078,14 +1081,14 @@ async function admin(view, nav = activeNavContext(), opts = {}) {
   if (view === 'admin-printers') { setHashQuiet('admin'); view = 'admin'; }
   if (view === 'admin-finance') {
     workspacePending('admin-finance', true);
-    const { financePage } = await import('./shop-finance.js?v=2.7.0');
+    const { financePage } = await import('./shop-finance.js?v=2.8.0');
     if (nav.isStale()) return;
     return financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin: true, nav });
   }
 
   const force = Boolean(opts.force);
   const background = Boolean(opts.background);
-  const { adminDashboard } = await import('./dashboards.js?v=1.1.0');
+  const { adminDashboard } = await import('./dashboards.js?v=1.2.0');
   if (nav.isStale()) return;
 
   const cacheGroup = view === 'audit' ? 'admin:audit' : view === 'reports' ? 'admin:reports' : ['admin', 'shops'].includes(view) ? 'admin:dashboard' : null;
@@ -1459,12 +1462,12 @@ function prefetchView(rawTarget) {
   } else if (target === 'admin-finance') {
     import('./shop-finance.js').then(m => m.prefetchFinance(api, { admin: true })).catch(() => {});
   } else if (target === 'printers') {
-    import('./printer-connect.js?v=2.7.0').then(m => m.prefetchPrinters(api, null, me?.id || '')).catch(() => {});
+    import('./printer-connect.js?v=2.8.0').then(m => m.prefetchPrinters(api, null, me?.id || '')).catch(() => {});
   } else if (target === 'account') {
     import('./workspaces.js').catch(() => {});
     swrLoad('account:mfa-status', () => api('/api/auth/mfa/status'), { maxAgeMs: 25000 }).catch(() => {});
   } else if (target === 'settings') {
-    import('./dashboards.js?v=1.1.0').catch(() => {});
+    import('./dashboards.js?v=1.2.0').catch(() => {});
     if (!cachedQrData) api('/api/owner/qr').then(d => { cachedQrData = d; }).catch(() => {});
   } else if (target === 'registrations') {
     import('./platform.js').catch(() => {});
@@ -1476,7 +1479,7 @@ function prefetchView(rawTarget) {
     import('./field.js').catch(() => {});
     swrLoad('field:shops', () => api('/api/field/shops'), { maxAgeMs: 20000 }).catch(() => {});
   } else if (target === 'owner' || target === 'queue') {
-    import('./dashboards.js?v=1.1.0').catch(() => {});
+    import('./dashboards.js?v=1.2.0').catch(() => {});
   }
 }
 function scheduleIdlePreload() {
@@ -1485,18 +1488,18 @@ function scheduleIdlePreload() {
   const run = () => {
     if (!me) return;
     if (me.role === 'owner') {
-      import('./dashboards.js?v=1.1.0').catch(() => {});
+      import('./dashboards.js?v=1.2.0').catch(() => {});
       import('./workspaces.js').catch(() => {});
       import('./shop-finance.js').catch(() => {});
       if (!cachedQrData) api('/api/owner/qr').then(d => { cachedQrData = d; }).catch(() => {});
     } else if (me.role === 'admin') {
-      import('./dashboards.js?v=1.1.0').catch(() => {});
+      import('./dashboards.js?v=1.2.0').catch(() => {});
       import('./platform.js').catch(() => {});
       import('./admin-field-workers.js').catch(() => {});
       import('./shop-finance.js').catch(() => {});
     } else if (me.role === 'field_worker') {
       import('./field.js').catch(() => {});
-      import('./printer-connect.js?v=2.7.0').catch(() => {});
+      import('./printer-connect.js?v=2.8.0').catch(() => {});
     }
   };
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });

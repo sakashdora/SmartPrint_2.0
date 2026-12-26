@@ -171,7 +171,7 @@ test('a printer that reports a fault is not offered paid work, and gets it back 
   assert.equal(await status(), 'printing');
 });
 
-test('online payment is refused, before any charge, while the shop printer cannot print the job', async t => {
+test('a printer fault keeps orders open, and online payment is refused before any charge once the printer has been gone for a day', async t => {
   const { db, request, connect, report, makeQuote } = await start(t);
   const device = await connect(); // B&W only printer
   await report(device, 0);
@@ -181,12 +181,17 @@ test('online payment is refused, before any charge, while the shop printer canno
   const ok = await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } });
   assert.equal(ok.status, 201);
 
-  // Jammed: refused, quote left untouched so the customer can pick cash or retry.
+  // Jammed: the order is accepted and waits for the printer.
   await report(device, 0x8);
+  quote = await makeQuote();
+  assert.equal((await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } })).status, 201);
+
+  // Not seen for a day: refused, quote left untouched so the customer can pick cash or retry.
+  await db.query('UPDATE devices SET heartbeat=$1', [new Date(Date.now() - 25 * 3600000).toISOString()]);
   quote = await makeQuote();
   const jammed = await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } });
   assert.equal(jammed.status, 409);
-  assert.match(jammed.body.error, /Paper jam/);
+  assert.doesNotMatch(jammed.body.error, /jam|connector|HP|Brother/i, 'customers are not told about the shop equipment');
   assert.match(jammed.body.error, /not been charged/);
   assert.equal((await db.query('SELECT used FROM quotes WHERE id=$1', [quote.quoteId]))[0].used, 0);
   // Counter payment is still allowed: the customer can wait or the owner can fix the printer.
@@ -304,7 +309,7 @@ test('an unplugged USB printer is not ready even though Windows calls it normal'
   assert.equal(classifyPrinterHealth(null, { usbPresent: true }).state, 'unknown', 'an attached cable alone does not prove the printer is healthy');
 });
 
-test('an unplugged wired printer takes no jobs and no online payment, and the server ignores made-up flags', async t => {
+test('an unplugged wired printer takes no jobs, and the server ignores made-up flags', async t => {
   const { request, owner, connect, makeQuote } = await start(t);
   const device = await connect();
   const send = health => request('/api/device/printers/scanned', { method: 'POST', token: device.token, body: { printers: [], health } });
@@ -318,9 +323,8 @@ test('an unplugged wired printer takes no jobs and no online payment, and the se
   assert.equal((await request('/api/device/claim', { method: 'POST', token: device.token })).body, null);
   assert.equal((await request('/api/shops/campus-print')).body.printersReady, 0);
   const quote = await makeQuote();
-  const refused = await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } });
-  assert.equal(refused.status, 409);
-  assert.match(refused.body.error, /USB cable not detected/);
+  const kept = await request('/api/orders', { method: 'POST', token: quote.secret, body: { quoteId: quote.quoteId, method: 'online' } });
+  assert.equal(kept.status, 201, 'the order is accepted and waits for the cable');
 
   // values that are not real booleans are not believed
   await send({ code: 0, usbPresent: 'false', workOffline: 'true' });

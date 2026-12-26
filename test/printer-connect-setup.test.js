@@ -314,7 +314,7 @@ test('shop-scoped connector pairing prevents silent shop hijacking, supports tra
   // Shop 2 querying /api/owner/connectors?connectorId=... immediately sees the ownership conflict
   const preCheck = await request('/api/owner/connectors?connectorId=conn-multi-1', { cookie: owner2 });
   assert.equal(preCheck.status, 200);
-  assert.deepEqual(preCheck.body.conflict, { connectorId: 'conn-multi-1', ownerShopName: 'Campus Print Studio' });
+  assert.deepEqual(preCheck.body.conflict, { connectorId: 'conn-multi-1', elsewhere: true });
 
   // Shop 2 trying to pair without transfer gets 409 with structured ownership_conflict details
   const pt2a = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner2 });
@@ -324,7 +324,7 @@ test('shop-scoped connector pairing prevents silent shop hijacking, supports tra
   });
   assert.equal(conflict.status, 409);
   assert.equal(conflict.body.code, 'connector.ownership_conflict');
-  assert.equal(conflict.body.ownerShopName, 'Campus Print Studio');
+  assert.doesNotMatch(JSON.stringify(conflict.body), /Campus Print Studio/, 'another shop is never named');
 
   // Transfer without pairingToken is rejected (400)
   const noTok = await request('/api/owner/connectors/pair', {
@@ -682,8 +682,8 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
 
   // Opening Printers on Shop 2 shows ownership conflict banner and disables Connect
   await renderPrinterConnectPage({ api, workspace, escape, notify });
-  assert.match(currentHtml, /Connector ownership conflict/);
-  assert.match(currentHtml, /Campus Print Studio/);
+  assert.match(currentHtml, /This computer is not set up for your shop yet/);
+  assert.doesNotMatch(currentHtml, /Campus Print Studio/, 'another shop is never named');
   const releaseBtn = doc.getElementById('pc-release-transfer');
   assert.ok(releaseBtn);
   assert.equal(elements.find(e => 'data-pc-connect' in e.attrs).disabled, true);
@@ -717,7 +717,7 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   // Switch back to Shop 1: page load immediately detects server-side conflict via ?connectorId=
   activeCookie = l1.headers.get('set-cookie').split(';')[0];
   await renderPrinterConnectPage({ api, workspace, escape, notify });
-  assert.match(currentHtml, /Digital Store Two/);
+  assert.doesNotMatch(currentHtml, /Digital Store Two/);
   assert.ok(doc.getElementById('pc-release-transfer'));
 
   // Release & connect Shop 1 cleanly
@@ -789,7 +789,7 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   await renderPrinterConnectPage({ api, workspace, escape, notify });
   assert.doesNotMatch(currentHtml, /AkyTeq/);
   assert.doesNotMatch(currentHtml, /localhost:3001/);
-  assert.doesNotMatch(currentHtml, /Connector ownership conflict/);
+  assert.doesNotMatch(currentHtml, /This computer is not set up for your shop yet/);
 });
 
 test('cloud-relay auto-connect connects ready physical printers, skips virtual/offline, and respects owner requirements', async t => {

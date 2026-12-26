@@ -6,7 +6,7 @@ import QRCode from 'qrcode';
 import { openDatabase } from './db.js';
 import { createReadCache } from './read-cache.js';
 import { token, digest, hashPassword, loadKey, encrypt } from './security.js';
-import { evaluateDevice, shopPrinterAvailability, describeAbilities, stationReadiness } from './printer-health.js';
+import { evaluateDevice, shopPrinterAvailability, describeAbilities, stationReadiness, printerExpected } from './printer-health.js';
 import { sendPrintEmail } from './mailer.js';
 import { detectManufacturer } from './printer-capabilities.js';
 import { price, validateOptions } from './print-options.js';
@@ -18,7 +18,7 @@ import { waitingReason } from './print-routing.js';
 import { shopSetup } from './shop-setup.js';
 import { paymentRoutes } from './payments.js';
 import { shopFinance } from './shop-finance.js';
-import { notificationRoutes, createNotification, notifyOrderUpdate, closeAllStreams } from './notifications.js';
+import { notificationRoutes, createNotification, notifyOrderUpdate, closeAllStreams, onShopChange } from './notifications.js';
 import { uploadRoutes, resolveUploads, sendPdf } from './uploads.js';
 import { getIdempotentResult, saveIdempotentResult } from './idempotency.js';
 import { requestLogger } from './logger.js';
@@ -57,6 +57,7 @@ export async function createApp({ database, seed = true } = {}) {
   }
   const db = database ?? await openDatabase();
   const readCache = createReadCache(db);
+  onShopChange(shopId => readCache.invalidateShop(shopId));
   try {
     await db.migrate();
     console.log(`[SmartPrint DB] Database schema verified and up to date (${db.kind}).`);
@@ -134,7 +135,7 @@ export async function createApp({ database, seed = true } = {}) {
     }
     readCache.invalidateShop(order.shop_id);
     readCache.invalidateAdmin();
-    notifyOrderUpdate(order.id, { status: targetStatus, payment: 'paid' });
+    notifyOrderUpdate(order.id, { status: targetStatus, payment: 'paid' }, order.shop_id);
     if (targetStatus === 'payment_review') {
       createNotification(db, {
         shopId: order.shop_id,
@@ -151,7 +152,7 @@ export async function createApp({ database, seed = true } = {}) {
     if (!order?.id || !order?.shop_id) return;
     readCache.invalidateShop(order.shop_id);
     notifyShopJobReady(order.shop_id);
-    notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' });
+    notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' }, order.shop_id);
     let parsed = {};
     try { parsed = typeof order.options === 'string' ? JSON.parse(order.options) : (order.options || {}); } catch {}
     const fileName = parsed.file_name || order.file_name || 'document.pdf';
@@ -181,7 +182,7 @@ export async function createApp({ database, seed = true } = {}) {
                 await audit(tx, 'system', 'print.email_dispatched', order.id);
               }
             });
-            notifyOrderUpdate(order.id, { status: 'awaiting_confirmation' });
+            notifyOrderUpdate(order.id, { status: 'awaiting_confirmation' }, order.shop_id);
           }
         }
       } catch (err) {
@@ -195,7 +196,7 @@ export async function createApp({ database, seed = true } = {}) {
       eventType: 'payment.confirmed',
       title: 'Online Payment Confirmed',
       body: `Order #${order.id.slice(0, 8).toUpperCase()} (₹${(order.amount / 100).toFixed(2)}) paid via Razorpay. ${useEmailToPrint ? 'Sent to Cloud Email Printer.' : 'Ready for automatic printing.'}`,
-      data: { orderId: order.id, method: 'online', amount: order.amount, fileName, autoPrint: !useEmailToPrint }
+      data: { orderId: order.id, method: 'online', amount: order.amount, fileName, autoPrint: !useEmailToPrint && station.browserAllowed && !order.target_device_id }
     }).catch(() => {});
   };
   app.post('/api/payments/webhook', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res) => {
@@ -318,7 +319,7 @@ export async function createApp({ database, seed = true } = {}) {
       const ready = devices.filter(d => evaluateDevice(d).claimable);
       const printersReady = ready.length + (station.ready ? 1 : 0);
       // colorAvailable / duplexAvailable: some connected printer OR active print station CAN do it.
-      const onlinePayments = (!requireAutomaticPrinter || printersReady > 0) && allowOnline;
+      const onlinePayments = (!requireAutomaticPrinter || printersReady > 0 || devices.some(d => printerExpected(d))) && allowOnline;
       const colorAvailable = devices.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
       const duplexAvailable = devices.some(d => Number(d.duplex) === 1) || (station.ready && station.stationDuplex);
       const colorReady = ready.some(d => Number(d.color) === 1) || (station.ready && station.stationColor);
@@ -464,7 +465,7 @@ export async function createApp({ database, seed = true } = {}) {
       ]);
       if (!docRows.length) throw fail(409, 'The print file expired. Upload it again before paying.');
       if (!availability.available || (requireAutomaticPrinter && availability.manual)) {
-        throw fail(409, (availability.reason ?? 'This shop needs a connected printer for online checkout.') + ' You have not been charged.');
+        throw fail(409, (availability.reason ?? 'Online payment is not available at this shop right now.') + ' You have not been charged.');
       }
       const marker = `creating:${randomUUID()}`;
       const transfers = await finance.claimCheckout(activeOrder, marker);
@@ -523,7 +524,7 @@ export async function createApp({ database, seed = true } = {}) {
       if (pending) {
         const availability = await shopPrinterAvailability(db, pending.shop_id, JSON.parse(pending.options));
         if (!availability.available || (requireAutomaticPrinter && availability.manual)) {
-          throw fail(409, (availability.reason ?? 'This shop needs a connected printer for online checkout.') + ' Choose cash at the counter, or try again shortly. You have not been charged.');
+          throw fail(409, (availability.reason ?? 'Online payment is not available at this shop right now.') + ' Choose cash at the counter, or try again shortly. You have not been charged.');
         }
       }
     }
@@ -589,12 +590,13 @@ export async function createApp({ database, seed = true } = {}) {
   app.get('/api/orders/:id', async (req, res) => {
     const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(bearer(req))]);
     if (!order) throw fail(404, 'Order not found. Use your private receipt.');
-    const [activeOrders, status, printers] = await Promise.all([
+    const [activeOrders, status, printers, [shop]] = await Promise.all([
       order.status === 'queued'
         ? db.query("SELECT id, options, created FROM orders WHERE shop_id=$1 AND status IN ('queued','printing')", [order.shop_id])
         : Promise.resolve([]),
       order.method === 'online' ? finance.receiptStatus(order.id) : Promise.resolve({}),
-      order.status === 'queued' ? db.query('SELECT * FROM devices WHERE shop_id=$1', [order.shop_id]) : Promise.resolve([])
+      order.status === 'queued' ? db.query('SELECT * FROM devices WHERE shop_id=$1', [order.shop_id]) : Promise.resolve([]),
+      db.query('SELECT name FROM shops WHERE id=$1', [order.shop_id])
     ]);
     let queuePosition = 1;
     if (order.status === 'queued') {
@@ -604,7 +606,9 @@ export async function createApp({ database, seed = true } = {}) {
         return p > currentPriority || (p === currentPriority && o.created <= order.created);
       }).length);
     }
-    res.json({ ...publicOrder(order), ...status, queue_position: queuePosition, waiting_for_printer: Boolean(waitingReason(order, printers)) });
+    // Which printer or computer handles the job is the shop's business, not the customer's.
+    const { target_device_id, ...visible } = publicOrder(order);
+    res.json({ ...visible, ...status, shop_name: shop?.name ?? null, queue_position: queuePosition, waiting_for_printer: Boolean(waitingReason(order, printers)) });
   });
   app.post('/api/orders/:id/payment', async (req, res) => {
     const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(bearer(req))]);
@@ -806,7 +810,7 @@ export async function createApp({ database, seed = true } = {}) {
       if (order.method === 'online') await finance.syncLedger(tx, order.id);
     });
     deleteExternalObjectKeys(deletedKeys).catch(() => {});
-    notifyOrderUpdate(order.id, { status: 'completed', deleted_at: now() });
+    notifyOrderUpdate(order.id, { status: 'completed', deleted_at: now() }, order.shop_id);
     if (order.file_name === 'SmartPrint_Diagnostic_Test.pdf') {
       await syncShopProgressFromEvent(db, { shopId: order.shop_id, actorId: req.user.id, event: 'test_print_passed', orderId: order.id, deviceId: order.target_device_id, detail: 'Diagnostic test print confirmed' });
     }
@@ -849,7 +853,7 @@ export async function createApp({ database, seed = true } = {}) {
       await audit(tx, req.user.id, 'cash.collected', order.id);
     });
     notifyShopJobReady(order.shop_id);
-    notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' });
+    notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' }, order.shop_id);
     createNotification(db, {
       shopId: order.shop_id,
       orderId: order.id,
@@ -880,7 +884,7 @@ export async function createApp({ database, seed = true } = {}) {
       throw fail(409, 'Only a paid queued order with an available file can start.');
     }
     await audit(db, req.user.id, 'print.started', order.id);
-    notifyOrderUpdate(order.id, { status: 'printing' });
+    notifyOrderUpdate(order.id, { status: 'printing' }, order.shop_id);
     createNotification(db, {
       shopId: order.shop_id,
       orderId: order.id,
