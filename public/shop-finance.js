@@ -1,4 +1,4 @@
-import { payoutPanel } from './shop-payouts.js';
+import { payoutPanel } from './shop-payouts.js?v=2.8.0';
 import { balanceCards, financeSupplement } from './shop-finance-views.js';
 import { swrLoad, invalidatePrefix } from './cache.js';
 

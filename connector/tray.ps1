@@ -2,21 +2,21 @@ $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$MutexName = 'Global\SmartPrintConnectorTrayMutex'
+$MutexName = 'Local\PrintFlowConnectorTrayMutex'
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, $MutexName, [ref]$createdNew)
 if (-not $createdNew) { exit 0 }
 
 $connectorDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appRoot = Split-Path -Parent $connectorDir
-$localRoot = Join-Path $env:LOCALAPPDATA 'SmartPrintConnector'
+$localRoot = Join-Path $env:LOCALAPPDATA 'PrintFlowConnector'
 $logPath = Join-Path $localRoot 'connector.log'
 $settingsPath = Join-Path $localRoot 'settings.json'
 $vbsPath = Join-Path $connectorDir 'silent-launcher.vbs'
 
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = [System.Drawing.SystemIcons]::Information
-$notify.Text = 'SmartPrint Connector'
+$notify.Text = 'Shop printing'
 $notify.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -52,7 +52,7 @@ function Read-SettingsUrl {
     $envFile = Join-Path $appRoot '.env'
     if (Test-Path $envFile) {
       foreach ($line in Get-Content $envFile) {
-        if ($line -match '^\s*SMARTPRINT_URL\s*=\s*(.+)$') { return $Matches[1].Trim().Trim('"').Trim("'") }
+        if ($line -match '^\s*(?:PRINTFLOW|SMARTPRINT)_URL\s*=\s*(.+)$') { return $Matches[1].Trim().Trim('"').Trim("'") }
       }
     }
   } catch {}
@@ -61,22 +61,30 @@ function Read-SettingsUrl {
 
 function Refresh-TrayStatus {
   try {
-    $resp = Invoke-RestMethod -Uri 'http://127.0.0.1:17631/status?printers=0' -Headers @{ Origin = 'http://127.0.0.1:17631' } -TimeoutSec 2
+    # Other print programs may run on this PC. Only this one's own answer counts.
+    $resp = $null
+    foreach ($port in 17650, 17651, 17652) {
+      try {
+        $r = Invoke-RestMethod -Uri "http://127.0.0.1:$port/status?printers=0" -Headers @{ Origin = "http://127.0.0.1:$port" } -TimeoutSec 2
+        if ($r.app -eq 'printflow-connector') { $resp = $r; break }
+      } catch {}
+    }
+    if (-not $resp) { throw 'not running' }
     if ($resp.server) { $script:lastBase = [string]$resp.server }
     $count = @($resp.linkedPrinters).Count
     $script:lastPrintersCount = $count
     if ($resp.linked) {
-      $msg = "SmartPrint: Online ($count printer$(if($count -eq 1){''}else{'s'}))"
+      $msg = "Shop printing: on ($count printer$(if($count -eq 1){''}else{'s'}))"
       $notify.Icon = [System.Drawing.SystemIcons]::Application
     } else {
-      $msg = 'SmartPrint: Running (Ready to link)'
+      $msg = 'Shop printing: ready to set up'
       $notify.Icon = [System.Drawing.SystemIcons]::Information
     }
     $statusItem.Text = $msg
     $notify.Text = $msg.Substring(0, [Math]::Min(63, $msg.Length))
   } catch {
-    $statusItem.Text = 'SmartPrint: Starting connector...'
-    $notify.Text = 'SmartPrint: Starting connector...'
+    $statusItem.Text = 'Shop printing: starting...'
+    $notify.Text = 'Shop printing: starting...'
     $notify.Icon = [System.Drawing.SystemIcons]::Warning
   }
 }
@@ -94,7 +102,7 @@ $logItem.Add_Click({
 
 $restartItem.Add_Click({
   try {
-    Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*connector*index.js*' } | ForEach-Object {
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains("$connectorDir\index.js") } | ForEach-Object {
       Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
   } catch {}
@@ -106,14 +114,14 @@ $restartItem.Add_Click({
 
 $pairItem.Add_Click({
   $form = New-Object System.Windows.Forms.Form
-  $form.Text = 'Link PC to SmartPrint Shop'
+  $form.Text = 'Set up this PC for your shop'
   $form.Size = New-Object System.Drawing.Size(380, 210)
   $form.StartPosition = 'CenterScreen'
   $form.FormBorderStyle = 'FixedDialog'
   $form.MaximizeBox = $false
 
   $lblUrl = New-Object System.Windows.Forms.Label
-  $lblUrl.Text = 'SmartPrint URL:'
+  $lblUrl.Text = 'Website address:'
   $lblUrl.Location = New-Object System.Drawing.Point(16, 16)
   $lblUrl.AutoSize = $true
   $txtUrl = New-Object System.Windows.Forms.TextBox
@@ -144,7 +152,7 @@ $pairItem.Add_Click({
       if (-not (Test-Path $localRoot)) { New-Item -ItemType Directory -Path $localRoot -Force | Out-Null }
       $payload = @{ url = $u; linkCode = $c; requestedAt = (Get-Date).ToString('o') } | ConvertTo-Json
       Set-Content -Path (Join-Path $localRoot 'pair-request.json') -Value $payload -Encoding utf8
-      $notify.ShowBalloonTip(3000, 'SmartPrint Connector', 'Linking this PC to your shop...', [System.Windows.Forms.ToolTipIcon]::Info)
+      $notify.ShowBalloonTip(3000, 'Shop printing', 'Linking this PC to your shop...', [System.Windows.Forms.ToolTipIcon]::Info)
     }
   }
 })

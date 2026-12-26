@@ -72,17 +72,23 @@ export const HEALTH_STATES = Object.freeze({
   out_of_memory: { label: 'Printer out of memory', blocking: true },
   paused: { label: 'Windows print queue is paused', blocking: true },
   output_bin_full: { label: 'Output tray full', blocking: true },
-  not_available: { label: 'Not available', blocking: true }
+  not_available: { label: 'Not available', blocking: true },
+  network_unreachable: { label: 'Not answering on the network (switched off, or on another network)', blocking: true },
+  driver_missing: { label: 'Not installed in Windows (driver or printer removed)', blocking: true }
 });
 
 // code: the numeric/string PrinterStatus Windows returned (null/undefined/'' when it could not be read).
 // Two more facts from the Windows scan sharpen it, because Windows keeps calling an unplugged USB printer "normal":
 //   usbPresent  true / false / null: is the USB device behind a USB00x port attached right now? (null = not a USB port or unknown)
 //   workOffline Windows' "Use Printer Offline" switch, which Windows also turns on by itself when it cannot reach the printer
+//   networkReachable true / false / null: did a network printer answer the connector? (null = not a network printer, or not tested)
+//   installed   false only when a successful Windows scan did not list the printer at all (null = unknown, older connectors)
 // Returns { state, label, blocking, flags }. `blocking` means a job sent now would very likely not print.
-export function classifyPrinterHealth(code, { usbPresent = null, workOffline = false } = {}) {
+export function classifyPrinterHealth(code, { usbPresent = null, workOffline = false, networkReachable = null, installed = null } = {}) {
+  if (installed === false) return { state: 'driver_missing', ...HEALTH_STATES.driver_missing, flags: [] };
   const base = classifyStatusCode(code);
   if (usbPresent === false) return { state: 'usb_missing', ...HEALTH_STATES.usb_missing, flags: ['No USB device is attached to this printer\'s port', ...base.flags] };
+  if (networkReachable === false && !base.blocking) return { state: 'network_unreachable', ...HEALTH_STATES.network_unreachable, flags: ['The printer did not answer the shop PC', ...base.flags] };
   if (workOffline === true && !base.blocking) return { state: 'offline', ...HEALTH_STATES.offline, flags: ['Windows is set to "Use Printer Offline"', ...base.flags] };
   return base;
 }
@@ -148,8 +154,13 @@ export function describeAbilities(device) {
   };
 }
 
+// A shop printer seen this recently is expected back, so its jobs wait for it.
+export const PRINTER_EXPECTED_MS = 24 * 3600000;
+export const printerExpected = (device, nowMs = Date.now()) => Boolean(Number(device?.active)) && nowMs - Date.parse(device.heartbeat || 0) <= PRINTER_EXPECTED_MS;
+
 export async function stationReadiness(db, shopId, nowMs = Date.now()) {
   let station = null;
+  const [printer] = await db.query('SELECT id FROM devices WHERE shop_id=$1 AND active=1 AND heartbeat>$2 LIMIT 1', [shopId, new Date(nowMs - PRINTER_EXPECTED_MS).toISOString()]);
   try {
     [station] = await db.query('SELECT * FROM shop_print_stations WHERE shop_id=$1', [shopId]);
   } catch {
@@ -157,7 +168,10 @@ export async function stationReadiness(db, shopId, nowMs = Date.now()) {
   }
   const mode = station?.mode || 'auto';
   const beatMs = station?.station_heartbeat ? Date.parse(station.station_heartbeat) : NaN;
-  const browserOnline = ['auto', 'browser'].includes(mode) && Number.isFinite(beatMs) && nowMs - beatMs <= STATION_FRESH_MS;
+  // An open shop tab stands in for a printer only when the shop has none. Otherwise it would take paid jobs
+  // from the real printer and leave them behind a print dialog nobody is looking at.
+  const browserAllowed = mode === 'browser' || (mode === 'auto' && !printer);
+  const browserOnline = browserAllowed && Number.isFinite(beatMs) && nowMs - beatMs <= STATION_FRESH_MS;
   const emailConfigured = Boolean(station?.printer_email) && (Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM) || process.env.NODE_ENV === 'test');
   const emailReady = ['auto', 'email'].includes(mode) && emailConfigured;
   const stationColor = Number(station?.station_color) === 1;
@@ -165,6 +179,7 @@ export async function stationReadiness(db, shopId, nowMs = Date.now()) {
   return {
     mode,
     station,
+    browserAllowed,
     browserOnline,
     emailReady,
     ready: browserOnline || emailReady,
@@ -189,7 +204,7 @@ export async function shopPrinterAvailability(db, shopId, options, nowMs = Date.
     if (claimable.some(e => printerSupports(e.device, options))) {
       return { available: true, manual: false, reason: null };
     }
-    if (!station.ready) {
+    if (!station.ready && !devices.some(d => printerExpected(d, nowMs) && printerSupports(d, options))) {
       const needs = [options.color === 'color' && 'colour', options.duplex && 'two-sided'].filter(Boolean).join(' and ');
       return { available: false, manual: false, reason: `No ready printer at this shop supports ${needs || 'these'} printing.` };
     }
@@ -206,6 +221,8 @@ export async function shopPrinterAvailability(db, shopId, options, nowMs = Date.
   }
 
   if (!devices.length) return { available: true, manual: true, reason: null };
-  const why = evaluated.find(e => e.health.connector_online)?.health.label ?? 'No printer connector or print station is active at this shop.';
-  return { available: false, manual: false, reason: `The shop's printer is not ready: ${why}.` };
+  // The printer has a problem but was running today: the order is accepted, kept, and printed when it is back.
+  if (devices.some(d => printerExpected(d, nowMs) && printerSupports(d, options))) return { available: true, manual: false, waits: true, reason: null };
+  // Customers read this, so it never names a printer, a fault or the shop's software.
+  return { available: false, manual: false, reason: 'This shop cannot print right now.' };
 }

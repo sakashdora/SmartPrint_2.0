@@ -40,11 +40,11 @@ test('Production Authentication Audit: Customer, Admin, and Owner Full Lifecycle
   // 1. Direct navigation to /workspace serves public index.html with 200 OK
   const workspaceHtml = await call('/workspace');
   assert.equal(workspaceHtml.status, 200);
-  assert.ok(typeof workspaceHtml.data === 'string' && workspaceHtml.data.includes('<title>SmartPrint'), 'Must serve HTML shell on /workspace');
+  assert.ok(typeof workspaceHtml.data === 'string' && workspaceHtml.data.includes('<title>PrintFlow'), 'Must serve HTML shell on /workspace');
 
   const loginHtml = await call('/login');
   assert.equal(loginHtml.status, 200);
-  assert.ok(typeof loginHtml.data === 'string' && loginHtml.data.includes('<title>SmartPrint'), 'Must serve HTML shell on /login');
+  assert.ok(typeof loginHtml.data === 'string' && loginHtml.data.includes('<title>PrintFlow'), 'Must serve HTML shell on /login');
 
   // 2. Unauthenticated session check returns null
   const unauthMe = await call('/api/me');

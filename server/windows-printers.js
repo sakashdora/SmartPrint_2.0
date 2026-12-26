@@ -12,10 +12,12 @@ export function getScannedPrinters(shopId) {
   const entry = shopScannedPrinters.get(shopId);
   if (!entry) return [];
   if (Array.isArray(entry)) return entry;
+  // Two shop PCs often have a printer with the same Windows name: they are different entries.
   const merged = new Map();
-  for (const list of entry.values()) {
+  for (const [source, list] of entry) {
     for (const p of list) {
-      if (p && p.name && !merged.has(p.name)) merged.set(p.name, p);
+      const id = `${p?.connectorId || source}\n${p?.name}`;
+      if (p && p.name && !merged.has(id)) merged.set(id, p);
     }
   }
   return Array.from(merged.values()).slice(0, MAX_SCANNED_PRINTERS);
@@ -50,7 +52,7 @@ export function cleanPrinterList(list) {
   for (const p of Array.isArray(list) ? list : []) {
     if (!p || typeof p.name !== 'string' || !p.name.trim()) continue;
     const item = {};
-    for (const [k, v] of Object.entries(p).slice(0, 25)) {
+    for (const [k, v] of Object.entries(p).slice(0, 40)) {
       if (typeof v === 'string') item[k] = v.slice(0, 200);
       else if (typeof v === 'number' || typeof v === 'boolean') item[k] = v;
       else if (k === 'paperSizes' && Array.isArray(v)) item.paperSizes = v.slice(0, 12).map(s => String(s).slice(0, 40)).filter(Boolean);

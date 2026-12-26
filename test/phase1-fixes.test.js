@@ -23,8 +23,8 @@ test('a failed online-payment attempt leaves a cash order payable at the counter
   const { db, call } = await boot(t);
   const quote = (await call('/api/quotes', { method: 'POST', body: { slug: 'campus-print', files: [{ data: await pdfData() }], options: {} } })).body;
   const order = (await call('/api/orders', { method: 'POST', token: quote.token, body: { quoteId: quote.id, method: 'cash' } })).body;
-  // Online payments are not configured in this fixture, so the request fails ...
-  assert.equal((await call(`/api/orders/${order.id}/payment`, { method: 'POST', token: order.token })).status, 503);
+  // A cash order cannot be opened for online payment, so the request fails ...
+  assert.equal((await call(`/api/orders/${order.id}/payment`, { method: 'POST', token: order.token })).status, 409);
   assert.equal((await call(`/api/orders/${order.id}/payment/verify`, { method: 'POST', token: order.token, body: { razorpay_payment_id: 'pay_x', razorpay_order_id: 'order_x', razorpay_signature: 'bad' } })).status >= 400, true);
   // ... and must not have converted the order, so the owner can still collect cash.
   assert.equal((await db.query('SELECT method FROM orders WHERE id=$1', [order.id]))[0].method, 'cash');

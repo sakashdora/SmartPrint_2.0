@@ -102,7 +102,7 @@ export function getNotificationPermission() {
   return Notification.permission;
 }
 
-export async function requestNotificationPermission() {
+export async function requestNotificationPermission(body = 'You will be told about new orders and verified payments.') {
   if (!isNotificationSupported()) {
     throw new Error('Notifications are not supported in this browser.');
   }
@@ -110,8 +110,8 @@ export async function requestNotificationPermission() {
   const permission = await Notification.requestPermission();
   if (permission === 'granted') {
     playChime('payment');
-    await sendRealNotification('🔔 SmartPrint Alerts Active', {
-      body: 'You will receive real-time notifications for incoming orders and verified payments.',
+    await sendRealNotification('Alerts are on', {
+      body,
       tag: 'smartprint-welcome',
       sound: true
     });

@@ -34,7 +34,7 @@ export async function financeSupplement({ api, base, section, page, data, money,
       const activeMethod = pd?.method === 'bank' ? 'bank' : 'upi';
       return {
         html: `<section class="panel finance-panel"><h2>Bank &amp; UPI payout settings</h2>
-          <p class="muted">Online customer payments are collected by SmartPrint via Razorpay and transferred to your saved UPI ID or bank account after you submit a payout request.</p>
+          <p class="muted">Online customer payments are collected through Razorpay and transferred to your saved UPI ID or bank account after you submit a payout request.</p>
           ${pd ? `<div class="notice-inline" style="margin-bottom:14px;">
             <strong>Current payout destination:</strong>
             ${pd.method === 'bank'
