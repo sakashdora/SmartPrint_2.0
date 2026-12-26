@@ -268,6 +268,47 @@ export function selectPrintTarget(printerName, installed, { strict = false } = {
   return resolution;
 }
 
+// Hands the PDF to the first print engine that accepts it, always with the customer's settings. An engine that
+// cannot apply settings is used only when leaving them out changes nothing the customer paid for.
+export async function submitPdf({ pdfPath, targetPrinter, options = {}, sumatraPath = null, exec = run, findHelper = ensureSumatraPDF, windows = process.platform === 'win32', exists = existsSync }) {
+  const copies = Math.max(1, Number(options.copies) || 1);
+  const plain = copies === 1 && !options.duplex;
+  const settings = [options.color === 'color' ? 'color' : 'monochrome', options.duplex ? 'duplex' : 'simplex', `${copies}x`, 'paper=A4', 'fit'].join(',');
+  let lastError = null;
+  const attempt = async (method, file, args, opts) => {
+    try {
+      await exec(file, args, { windowsHide: true, maxBuffer: 65536, ...opts });
+      return method;
+    } catch (error) {
+      // Stopped by the time limit: the job may already be in the Windows queue. Sending it again could print it twice.
+      if (error.killed || error.signal || error.code === 'ETIMEDOUT') throw new Error(`Printing to "${targetPrinter}" took too long, so it is not known whether it printed. Check the printer before printing it again.`);
+      console.warn(`[Print Helper] ${method} failed: ${error.message}`);
+      lastError = error;
+      return null;
+    }
+  };
+  const sumatra = (method, exe, withSettings) => attempt(method, exe, ['-print-to', targetPrinter, ...(withSettings ? ['-print-settings', settings] : []), '-silent', pdfPath], { timeout: 180000 });
+
+  if (sumatraPath && exists(sumatraPath)) {
+    const done = await sumatra('sumatrapdf-settings', sumatraPath, true) || (plain && await sumatra('sumatrapdf-simple', sumatraPath, false));
+    if (done) return done;
+  }
+  const helper = await findHelper();
+  if (helper && exists(helper) && helper !== sumatraPath) {
+    const done = await sumatra('sumatrapdf-portable', helper, true) || (plain && await sumatra('sumatrapdf-portable', helper, false));
+    if (done) return done;
+  }
+  if (windows && plain) {
+    console.log(`[Print Helper] Falling back to Windows native spooler for "${targetPrinter}"...`);
+    // Paths and printer names travel in environment variables, never inside the command text.
+    const psCommand = 'Start-Process -FilePath $env:SMARTPRINT_PDF -Verb PrintTo -ArgumentList (\'"\' + $env:SMARTPRINT_TARGET + \'"\') -Wait -PassThru -WindowStyle Hidden';
+    const done = await attempt('powershell-spooler', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCommand], { timeout: 60000, env: { ...process.env, SMARTPRINT_PDF: pdfPath, SMARTPRINT_TARGET: targetPrinter } });
+    if (done) return done;
+  }
+  const wanted = [copies > 1 && `${copies} copies`, options.duplex && 'two-sided'].filter(Boolean).join(', ');
+  throw new Error(`Could not print to "${targetPrinter}"${wanted ? ` with these settings (${wanted})` : ''}. ${lastError ? lastError.message.split(/\r?\n/)[0].slice(0, 150) : 'No working print engine is available.'}`);
+}
+
 export async function printPdfToWindowsPrinter({ pdfPath, printerName, options = {}, sumatraPath = null, strict = false }) {
   if (!existsSync(pdfPath)) {
     throw new Error(`Print file not found at ${pdfPath}`);
@@ -286,71 +327,7 @@ export async function printPdfToWindowsPrinter({ pdfPath, printerName, options =
 
   if (!targetPrinter) throw new Error('No printer is installed in Windows. Install the printer driver and print a Windows test page first.');
 
-  const cleanSettings = [
-    options.color === 'color' ? 'color' : 'monochrome',
-    options.duplex ? 'duplex' : 'simplex',
-    `${Math.max(1, Number(options.copies) || 1)}x`,
-    'paper=A4',
-    'fit'
-  ].join(',');
-
-  let printMethod = null;
-  if (sumatraPath && existsSync(sumatraPath)) {
-    try {
-      await run(sumatraPath, [
-        '-print-to', targetPrinter,
-        '-print-settings', cleanSettings,
-        '-silent',
-        pdfPath
-      ], { timeout: 180000, windowsHide: true, maxBuffer: 65536 });
-      printMethod = 'sumatrapdf-settings';
-    } catch (sumatraErr) {
-      console.warn(`[Print Helper] SumatraPDF advanced settings print failed (${sumatraErr.message}). Retrying with simple print...`);
-      try {
-        await run(sumatraPath, [
-          '-print-to', targetPrinter,
-          '-silent',
-          pdfPath
-        ], { timeout: 180000, windowsHide: true, maxBuffer: 65536 });
-        printMethod = 'sumatrapdf-simple';
-      } catch (retryErr) {
-        console.warn(`[Print Helper] SumatraPDF simple print also failed (${retryErr.message}).`);
-      }
-    }
-  }
-
-  if (!printMethod) {
-    const helper = await ensureSumatraPDF();
-    if (helper && existsSync(helper) && helper !== sumatraPath) {
-      try {
-        await run(helper, [
-          '-print-to', targetPrinter,
-          '-silent',
-          pdfPath
-        ], { timeout: 180000, windowsHide: true, maxBuffer: 65536 });
-        printMethod = 'sumatrapdf-portable';
-      } catch (helperErr) {
-        console.warn(`[Print Helper] Portable SumatraPDF failed: ${helperErr.message}`);
-      }
-    }
-  }
-
-  // Windows Spooler Native Fallback via PowerShell
-  if (!printMethod && process.platform === 'win32') {
-    try {
-      console.log(`[Print Helper] Falling back to Windows native spooler for "${targetPrinter}"...`);
-      // Paths and printer names travel in environment variables, never inside the command text.
-      const psCommand = 'Start-Process -FilePath $env:SMARTPRINT_PDF -Verb PrintTo -ArgumentList (\'"\' + $env:SMARTPRINT_TARGET + \'"\') -Wait -PassThru -WindowStyle Hidden';
-      await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCommand], { timeout: 60000, windowsHide: true, env: { ...process.env, SMARTPRINT_PDF: pdfPath, SMARTPRINT_TARGET: targetPrinter } });
-      printMethod = 'powershell-spooler';
-    } catch (psErr) {
-      throw new Error(`Windows Print Spooler submission failed for "${targetPrinter}": ${psErr.message}`);
-    }
-  }
-
-  if (!printMethod) {
-    throw new Error(`Could not print document to "${targetPrinter}". No working print engine available.`);
-  }
+  const printMethod = await submitPdf({ pdfPath, targetPrinter, options, sumatraPath });
 
   // Windows accepts a job even when the printer is unplugged or off, and would print it whenever the
   // cable is connected again, long after the owner gave up on it. Wait until the printer takes the job;

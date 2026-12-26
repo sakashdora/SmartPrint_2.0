@@ -1,3 +1,6 @@
+// Razorpay confirms a Route settlement. A merchant transfer is only what an admin recorded, so it is never called "settled".
+const isRoutePayout = payout => String(payout.account_id || '').startsWith('acc_');
+const payoutLabel = payout => payout.status === 'settled' && !isRoutePayout(payout) ? 'Transferred (recorded by admin)' : statuses[payout.status];
 const statuses = {
   requested: 'Awaiting approval', on_hold: 'On hold', declined: 'Declined', cancelled: 'Cancelled', reversed: 'Reversed', processing: 'Releasing transfers',
   bank_pending: 'Bank settlement pending', partly_settled: 'Partly settled', settled: 'Settled', review: 'Needs review'
@@ -79,8 +82,8 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
     <td class="finance-number" data-label="Gross">${money(payout.gross)}</td>
     <td class="finance-number" data-label="Fee">${money(payout.fee)}</td>
     <td class="finance-number" data-label="Net"><strong>${money(payout.net)}</strong></td>
-    <td>${status(statuses[payout.status], payout.status)}
-      <span class="finance-subline">${payout.settledCount} of ${payout.orderCount} settled${payout.transfer_reference ? ` · Ref ${escape(payout.transfer_reference)}` : ''}</span></td>
+    <td>${status(payoutLabel(payout), payout.status)}
+      <span class="finance-subline">${payout.settledCount} of ${payout.orderCount} ${isRoutePayout(payout) ? 'settled' : 'transferred'}${payout.transfer_reference ? ` · Ref ${escape(payout.transfer_reference)}` : ''}</span></td>
     <td><button class="secondary small" type="button" data-payout-detail="${escape(payout.id)}">${admin && payout.decision === 'requested' ? 'Review' : 'Details'}</button></td>
   </tr>`).join('');
 
@@ -196,11 +199,11 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
           <div class="payout-step ${step1}"><span class="payout-step-num">Step 1</span><span class="payout-step-label">Requested</span></div>
           <div class="payout-step ${step2}"><span class="payout-step-num">Step 2</span><span class="payout-step-label">${payout.hold_reason ? 'On hold' : payout.decision === 'declined' ? 'Declined' : payout.status === 'cancelled' ? 'Cancelled' : 'Admin review'}</span></div>
           <div class="payout-step ${step3}"><span class="payout-step-num">Step 3</span><span class="payout-step-label">${isRoute ? 'Razorpay release' : 'UTR transfer'}</span></div>
-          <div class="payout-step ${step4}"><span class="payout-step-num">Step 4</span><span class="payout-step-label">Settled</span></div>
+          <div class="payout-step ${step4}"><span class="payout-step-num">Step 4</span><span class="payout-step-label">${isRoute ? 'Settled' : 'Recorded'}</span></div>
         </div>`;
         present(admin ? payout.shop_name : `Payout #${payout.id.slice(0, 8).toUpperCase()}`, `
           <p class="muted">${escape(time(payout.created))} · ${payout.mode === 'live' ? 'Live Mode' : 'Test Mode'} · ${isRoute ? `Account ending ${escape(payout.account_id.slice(-6))}` : 'Platform merchant transfer'}</p>
-          ${status(statuses[payout.status], payout.status)}
+          ${status(payoutLabel(payout), payout.status)}
           ${stepper}
           ${moneySummary(payout.gross, payout.fee, payout.net)}
           ${destBlock}
@@ -212,7 +215,7 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
             <td class="finance-number">${money(order.gross)}</td>
             <td class="finance-number">${money(order.fee ?? (order.gross - order.net))}</td>
             <td class="finance-number"><strong>${money(order.net)}</strong></td>
-            <td>${escape(order.settlement_id && order.settlement_state === 'settled' && order.state === 'released' ? 'Settled' : itemStatuses[order.state])}
+            <td>${escape(order.settlement_id && order.settlement_state === 'settled' && order.state === 'released' ? (isRoute ? 'Settled' : 'Transferred') : itemStatuses[order.state])}
               ${order.settlement_id ? `<span class="finance-subline">${escape(order.settlement_id)}</span>` : ''}
               ${order.error_message || order.review_reason ? `<span class="finance-subline">${escape(order.error_message || order.review_reason)}</span>` : ''}
             </td></tr>`).join('')}</tbody></table></div>
@@ -227,7 +230,7 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
           await api(`${path}/decision`, { method: 'POST', body: { decision, reason, ...(transferReference ? { transferReference } : {}), confirmed: true, expectedNet: payout.net } });
           dialog.close();
           const messages = {
-            approve: isRoute ? 'Payout approved. Razorpay releases will be checked in the background.' : 'Payout marked transferred and settled.',
+            approve: isRoute ? 'Payout approved. Razorpay releases will be checked in the background.' : 'Transfer recorded with your reference.',
             decline: 'Payout declined. Eligible orders are available again.',
             hold: 'Payout put on hold.', resume: 'Payout review resumed.'
           };

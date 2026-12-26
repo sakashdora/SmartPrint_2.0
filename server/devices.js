@@ -17,6 +17,7 @@ import {
   cleanPrinterList, formatPrinterList, scanWindowsPrinters, isLocalRequest
 } from './windows-printers.js';
 import { connectorRelayRoutes } from './connector-relay.js';
+import { waitingReason, requirePrinterFor, preferredPrinter, headStartLeft, deviceLabel, parseOptions, TEST_PAGE_NAME } from './print-routing.js';
 
 export { cleanPrinterList, formatPrinterList, scanWindowsPrinters, isLocalRequest, shopScannedPrinters, printerSupports };
 
@@ -117,6 +118,14 @@ export async function holdBacklog(db, device) {
   return { cancelledTests: staleTests.length, held: waiting };
 }
 
+// A name the owner typed for a printer or computer; empty clears it.
+function cleanLabel(value) {
+  if (value !== null && typeof value !== 'string') throw fail(400, 'Enter a name.');
+  const label = String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (label.length > 60) throw fail(400, 'Use a name of 60 characters or fewer.');
+  return label || null;
+}
+
 export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, maintenance, notifyShopJobReady: externalNotify = null, onProgress = null, readCache = null }) {
   const owner = requireRole('owner', 'field_worker');
   const jobEvents = new EventEmitter();
@@ -133,9 +142,10 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const localList = process.platform === 'win32' && isLocalRequest(req) ? await scanWindowsPrinters({ fresh }) : [];
     const connectorList = getScannedPrinters(shopId);
     const merged = new Map();
-    for (const p of [...localList, ...connectorList]) {
-      if (p && p.name && !merged.has(p.name)) merged.set(p.name, p);
-    }
+    // The server's own scan has no computer attached, so it only adds printers no connector already listed.
+    for (const p of connectorList) if (p?.name) merged.set(`${p.connectorId || ''}\n${p.name}`, p);
+    const known = new Set(connectorList.map(p => p?.name));
+    for (const p of localList) if (p?.name && !known.has(p.name)) merged.set(`\n${p.name}`, p);
     return Array.from(merged.values());
   };
 
@@ -299,7 +309,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   const getOwnerConnectorsData = async (shop, checkId = '') => {
     const [rows, other] = await Promise.all([
       db.query(
-        'SELECT id, shop_id, machine_id, machine_name, version, status, drivers_json, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, last_heartbeat DESC NULLS LAST, created DESC',
+        'SELECT id, shop_id, machine_id, machine_name, display_name, version, status, drivers_json, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, last_heartbeat DESC NULLS LAST, created DESC',
         [shop.id]
       ).catch(() => db.query('SELECT id, shop_id, machine_id, machine_name, version, status, last_heartbeat, last_scan, created, revoked_at FROM connectors WHERE shop_id=$1 ORDER BY status ASC, created DESC', [shop.id])),
       checkId
@@ -335,6 +345,15 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     res.json(await getOwnerConnectorsData(shop, checkId));
   });
 
+  app.patch('/api/owner/connectors/:id', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const displayName = cleanLabel(req.body.displayName);
+    const [changed] = await db.query('UPDATE connectors SET display_name=$1 WHERE id=$2 AND shop_id=$3 RETURNING id', [displayName, req.params.id, shop.id]);
+    if (!changed) throw fail(404, 'Computer not found.');
+    await audit(db, req.user.id, 'connector.renamed', changed.id);
+    res.json({ ok: true, id: changed.id, displayName });
+  });
+
   app.get('/api/owner/connector/download', owner, async (req, res) => {
     const shop = await ownerShop(req);
     const rawProto = String(req.get('x-forwarded-proto') || req.protocol || (req.secure ? 'https' : 'http')).split(',')[0].trim();
@@ -359,7 +378,13 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   app.post('/api/owner/connectors/pairing-token', owner, async (req, res) => {
     const shop = await ownerShop(req);
     const raw = token();
-    const linkCode = String(randomInt(100000, 1000000));
+    let linkCode = String(randomInt(100000, 1000000));
+    // Two shops must never hold the same live code, or a computer could join the wrong one.
+    for (let i = 0; i < 5; i++) {
+      const [taken] = await db.query('SELECT id FROM connector_pairings WHERE link_code=$1 AND used_at IS NULL AND expires>$2 LIMIT 1', [linkCode, now()]);
+      if (!taken) break;
+      linkCode = String(randomInt(100000, 1000000));
+    }
     const id = randomUUID();
     const expires = new Date(Date.now() + 15 * 60000).toISOString();
     await db.query(
@@ -479,6 +504,14 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     res.json({ ok: true, connectorId });
   });
 
+  // A computer with its own cloud link that is running right now stays paired when its last printer is
+  // disconnected, so another printer can be chosen without pairing again. Any other connector has nothing
+  // left to do and is retired. "Remove computer" always revokes.
+  const staysLinked = async (tx, shopId, connectorId) => {
+    const [conn] = await tx.query("SELECT token_hash, last_heartbeat FROM connectors WHERE id=$1 AND shop_id=$2 AND status='active'", [connectorId, shopId]);
+    return Boolean(conn?.token_hash) && Date.now() - Date.parse(conn.last_heartbeat ?? '') <= 180000;
+  };
+
   const autoconnectShopPrinter = async ({
     shopId,
     actorId,
@@ -525,7 +558,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
           await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2', [oldDev.id, shopId]);
           if (oldDev.connector_id && oldDev.connector_id !== connectorId) {
             const [remaining] = await tx.query('SELECT id FROM devices WHERE shop_id=$1 AND connector_id=$2 AND active=1 LIMIT 1', [shopId, oldDev.connector_id]);
-            if (!remaining) {
+            if (!remaining && !(await staysLinked(tx, shopId, oldDev.connector_id))) {
               await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3 AND status='active'", [now(), oldDev.connector_id, shopId]);
               retiredConnId = oldDev.connector_id;
             }
@@ -562,7 +595,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     if (!device) {
       const id = randomUUID();
       await db.query(
-        'INSERT INTO devices (id,shop_id,name,token,color,duplex,active,cap_source,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)',
+        'INSERT INTO devices (id,shop_id,name,token,color,duplex,active,cap_source,port_name,driver_name,connection_type,os_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)',
         [
           id, shopId, printerName, digest(secret), colFlag ?? 0, dupFlag ?? 0,
           manual ? 'manual' : 'driver', portName, driverName, connectionType, isDefault,
@@ -577,12 +610,12 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       const isOnlineSameConn = Number(device.active) === 1 && (!connectorId || device.connector_id === connectorId) && Number.isFinite(beatMs) && Date.now() - beatMs <= 180000;
       if (!isOnlineSameConn) {
         await db.query(
-          'UPDATE devices SET name=$1, token=$2, active=1, heartbeat=NULL, health=NULL, health_detail=NULL, health_checked=NULL, health_source=NULL, color=$3, duplex=$4, cap_source=$5, port_name=COALESCE($6,port_name), driver_name=COALESCE($7,driver_name), connection_type=COALESCE($8,connection_type), is_default=$9, paper_sizes=COALESCE($10,paper_sizes), resolution_dpi=COALESCE($11,resolution_dpi), machine_name=COALESCE($12,machine_name), connector_id=COALESCE($13,connector_id), connector_version=COALESCE($14,connector_version) WHERE id=$15',
+          'UPDATE devices SET name=$1, token=$2, active=1, heartbeat=NULL, health=NULL, health_detail=NULL, health_checked=NULL, health_source=NULL, color=$3, duplex=$4, cap_source=$5, port_name=COALESCE($6,port_name), driver_name=COALESCE($7,driver_name), connection_type=COALESCE($8,connection_type), os_default=$9, paper_sizes=COALESCE($10,paper_sizes), resolution_dpi=COALESCE($11,resolution_dpi), machine_name=COALESCE($12,machine_name), connector_id=COALESCE($13,connector_id), connector_version=COALESCE($14,connector_version) WHERE id=$15',
           [printerName, digest(secret), color, duplex, manual || keep ? 'manual' : 'driver', portName, driverName, connectionType, isDefault, paperSizes, resolutionDpi, machineName, connectorId, connectorVersion, device.id]
         );
       } else {
         await db.query(
-          'UPDATE devices SET name=$1, color=$2, duplex=$3, cap_source=$4, port_name=COALESCE($5,port_name), driver_name=COALESCE($6,driver_name), connection_type=COALESCE($7,connection_type), is_default=$8, paper_sizes=COALESCE($9,paper_sizes), resolution_dpi=COALESCE($10,resolution_dpi), machine_name=COALESCE($11,machine_name), connector_id=COALESCE($12,connector_id), connector_version=COALESCE($13,connector_version) WHERE id=$14',
+          'UPDATE devices SET name=$1, color=$2, duplex=$3, cap_source=$4, port_name=COALESCE($5,port_name), driver_name=COALESCE($6,driver_name), connection_type=COALESCE($7,connection_type), os_default=$8, paper_sizes=COALESCE($9,paper_sizes), resolution_dpi=COALESCE($10,resolution_dpi), machine_name=COALESCE($11,machine_name), connector_id=COALESCE($12,connector_id), connector_version=COALESCE($13,connector_version) WHERE id=$14',
           [printerName, color, duplex, manual || keep ? 'manual' : 'driver', portName, driverName, connectionType, isDefault, paperSizes, resolutionDpi, machineName, connectorId, connectorVersion, device.id]
         );
         pendingKeys.set(digest(secret), { deviceId: device.id, expires: Date.now() + PENDING_KEY_MS });
@@ -626,7 +659,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   });
 
   const listOwnerDevices = async shopId => {
-    const rows = await db.query('SELECT id,name,active,heartbeat,color,duplex,paused,paused_note,cap_source,health,health_detail,health_checked,health_source,det_color,det_duplex,det_at,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version,queue_jobs FROM devices WHERE shop_id=$1 ORDER BY active DESC, is_default DESC, name ASC', [shopId]);
+    const rows = await db.query('SELECT id,name,active,heartbeat,color,duplex,paused,paused_note,cap_source,health,health_detail,health_checked,health_source,det_color,det_duplex,det_at,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version,queue_jobs,display_name,os_default FROM devices WHERE shop_id=$1 ORDER BY active DESC, is_default DESC, name ASC', [shopId]);
     return rows.map(row => {
       const { paused, paused_note, health: _h, health_detail: _d, health_checked: _c, health_source: _s, det_color: _dc, det_duplex: _dd, det_at: _da, paper_sizes, ...d } = row;
       const health = evaluateDevice(row);
@@ -688,6 +721,13 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const shop = await ownerShop(req);
     const [device] = await db.query('SELECT id, color, duplex, cap_source, det_color, det_duplex, det_at FROM devices WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]);
     if (!device) throw fail(404, 'Printer not found.');
+    if (req.body.displayName !== undefined) {
+      // Only the label changes. `name` stays the Windows name, because printing depends on it.
+      const displayName = cleanLabel(req.body.displayName);
+      await db.query('UPDATE devices SET display_name=$1 WHERE id=$2 AND shop_id=$3', [displayName, device.id, shop.id]);
+      await audit(db, req.user.id, 'device.renamed', device.id);
+      if (typeof req.body.color !== 'boolean' && typeof req.body.duplex !== 'boolean' && req.body.useDetected !== true) return res.json({ ok: true, displayName });
+    }
     if (req.body.useDetected === true) {
       // Back to automatic: take what the driver last reported right away (when it has reported); otherwise the next scan fills it in.
       const known = Boolean(device.det_at);
@@ -729,7 +769,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
 
   app.get('/api/owner/devices/:id/diagnostics', owner, async (req, res) => {
     const shop = await ownerShop(req);
-    const [device] = await db.query('SELECT id,name,active,heartbeat,color,duplex,paused,paused_note,cap_source,health,health_detail,health_checked,health_source,det_color,det_duplex,det_at,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version,queue_jobs FROM devices WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]);
+    const [device] = await db.query('SELECT id,name,active,heartbeat,color,duplex,paused,paused_note,cap_source,health,health_detail,health_checked,health_source,det_color,det_duplex,det_at,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version,queue_jobs,display_name,os_default FROM devices WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]);
     if (!device) throw fail(404, 'Printer not found.');
     const leases = await db.query(
       'SELECT l.order_id, l.state, l.detail, l.expires, o.status AS order_status, o.file_name, o.created FROM print_leases l JOIN orders o ON o.id=l.order_id WHERE l.device_id=$1 ORDER BY o.created DESC LIMIT 10',
@@ -806,14 +846,17 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
 
   app.post('/api/owner/print-job', owner, async (req, res) => {
     const shop = await ownerShop(req);
-    const onlineDevices = await db.query(
-      'SELECT id, name, color, duplex FROM devices WHERE shop_id=$1 AND active=1 AND heartbeat>$2 ORDER BY is_default DESC, (heartbeat) DESC',
-      [shop.id, new Date(Date.now() - 180000).toISOString()]
-    );
+    const connected = (await db.query('SELECT * FROM devices WHERE shop_id=$1 AND active=1 ORDER BY is_default DESC, heartbeat DESC', [shop.id]))
+      .map(device => ({ device, health: evaluateDevice(device) }));
+    const onlineDevices = connected.filter(c => c.health.claimable).map(c => c.device);
     if (!onlineDevices.length) {
+      const nearest = connected.find(c => c.health.connector_online);
+      if (nearest) throw fail(409, `No printer is ready. ${deviceLabel(nearest.device)}: ${nearest.health.label}.`);
       throw fail(503, 'No shop printer is currently online. Ensure the print connector is active on your shop computer.');
     }
-    let onlineDevice = onlineDevices[0];
+    const chosenId = req.body.deviceId ? String(req.body.deviceId) : null;
+    if (chosenId) await requirePrinterFor(db, shop.id, chosenId, {});
+    let onlineDevice = onlineDevices.find(device => device.id === chosenId) ?? onlineDevices[0];
 
     let files;
     if (req.body.files) {
@@ -840,7 +883,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       throw fail(400, err.message);
     }
     // A colour or two-sided job must go to a printer that can do it, never to whichever printer checked in last.
-    onlineDevice = onlineDevices.find(device => printerSupports(device, options));
+    onlineDevice = chosenId ? await requirePrinterFor(db, shop.id, chosenId, options) : onlineDevices.find(device => printerSupports(device, options));
     if (!onlineDevice) throw fail(409, 'No online shop printer supports these settings. Choose black & white / single-sided, or connect a compatible printer.');
 
     let prepared;
@@ -856,8 +899,8 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
 
     await db.transaction(async tx => {
       await saveShopDocument(tx, { id: docId, shopId: shop.id, sealed, expires: new Date(Date.now() + 86400000).toISOString() });
-      await tx.query("INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created,file_name,priority) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'owner_remote','paid','queued',$10,$11,$12)", [orderId, shop.id, docId, digest(receiptToken), JSON.stringify(options), prepared.pages, pricing.sides, pricing.sheets, 0, now(), fileName, 25]);
-      await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), orderId, 'created', 'queued', req.user.id, 'owner.remote_print', `Target: ${onlineDevice.name}`, now()]);
+      await tx.query("INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created,file_name,priority,target_device_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'owner_remote','paid','queued',$10,$11,$12,$13)", [orderId, shop.id, docId, digest(receiptToken), JSON.stringify(options), prepared.pages, pricing.sides, pricing.sheets, 0, now(), fileName, 25, onlineDevice.id]);
+      await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), orderId, 'created', 'queued', req.user.id, 'owner.remote_print', `Target: ${deviceLabel(onlineDevice)}`, now()]);
       await audit(tx, req.user.id, 'owner.remote_print_submitted', orderId);
     });
     notifyJob(shop.id);
@@ -875,9 +918,10 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       ok: true,
       orderId,
       token: receiptToken,
-      printer: onlineDevice.name,
+      printer: deviceLabel(onlineDevice),
+      deviceId: onlineDevice.id,
       pages: prepared.pages,
-      message: `Print job #${orderId.slice(0, 8).toUpperCase()} (${prepared.pages} pages) sent directly to ${onlineDevice.name}!`
+      message: `Print job #${orderId.slice(0, 8).toUpperCase()} (${prepared.pages} ${prepared.pages === 1 ? 'page' : 'pages'}) is queued for ${deviceLabel(onlineDevice)}.`
     });
   });
 
@@ -890,6 +934,30 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     await db.query('UPDATE orders SET options=$1 WHERE id=$2', [JSON.stringify(opts), order.id]);
     await audit(db, req.user.id, 'order.prioritized', req.params.id);
     res.json({ ok: true });
+  });
+
+  // Moves a job that is still waiting to another printer (deviceId), or to any printer that can print it (null).
+  // Only a queued job can move: once a printer has taken it, moving it could print it twice.
+  app.post('/api/owner/orders/:id/reroute', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const wanted = req.body.deviceId ?? null;
+    if (wanted !== null && typeof wanted !== 'string') throw fail(400, 'Choose a printer.');
+    const target = await db.transaction(async tx => {
+      const [order] = await tx.query('SELECT id, status, payment, options, target_device_id, file_name FROM orders WHERE id=$1 AND shop_id=$2', [req.params.id, shop.id]);
+      if (!order) throw fail(404, 'Order not found.');
+      if (order.status !== 'queued') throw fail(409, 'Only a waiting job can be sent to another printer. Refresh and check its status.');
+      const options = parseOptions(order);
+      if ((options.file_name || order.file_name) === TEST_PAGE_NAME) throw fail(409, 'A test page belongs to one printer. Start a new test from the other printer.');
+      const device = wanted ? await requirePrinterFor(tx, shop.id, wanted, options) : null;
+      // Conditional on the job still being queued, so it cannot race with a printer claiming it.
+      const [moved] = await tx.query("UPDATE orders SET target_device_id=$1 WHERE id=$2 AND status='queued' RETURNING id", [device?.id ?? null, order.id]);
+      if (!moved) throw fail(409, 'A printer has just taken this job, so it was not moved.');
+      await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, 'queued', 'queued', req.user.id, 'order.rerouted', device ? deviceLabel(device) : 'any printer', now()]);
+      await audit(tx, req.user.id, 'order.rerouted', order.id);
+      return device;
+    });
+    notifyJob(shop.id);
+    res.json({ ok: true, deviceId: target?.id ?? null, message: target ? `Job sent to ${deviceLabel(target)}.` : 'The next ready printer will take this job.' });
   });
 
   app.post('/api/owner/orders/:id/retry', owner, async (req, res) => {
@@ -924,14 +992,17 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
 
       const opts = typeof order.options === 'string' ? JSON.parse(order.options) : (order.options || {});
       opts.priority = Math.max((opts.priority || 0), 5);
+      // The owner may retry on another printer; without a choice the job keeps its printer.
+      let targetId = order.target_device_id;
+      if (req.body.deviceId !== undefined) targetId = req.body.deviceId ? (await requirePrinterFor(tx, shop.id, req.body.deviceId, opts)).id : null;
       const nextAttempt = (opts.attempt || 1) + 1;
       opts.attempt = nextAttempt;
 
       // Conditional on the status read above, and taking the order row before the lease row (the same
       // order as device events and cancellation), so a concurrent cancel cannot be re-queued.
       const requeued = await tx.query(
-        "UPDATE orders SET status='queued', options=$1 WHERE id=$2 AND status=$3 AND payment='paid' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$4) RETURNING id",
-        [JSON.stringify(opts), order.id, order.status, now()]
+        "UPDATE orders SET status='queued', options=$1, target_device_id=$5 WHERE id=$2 AND status=$3 AND payment='paid' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$4) RETURNING id",
+        [JSON.stringify(opts), order.id, order.status, now(), targetId]
       );
       if (!requeued.length) throw fail(409, 'This order changed while retrying. Refresh and check its status.');
       await tx.query("DELETE FROM print_leases WHERE order_id=$1", [order.id]);
@@ -949,14 +1020,15 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
   });
   app.delete('/api/owner/devices/:id', owner, async (req, res) => {
     const shop = await ownerShop(req);
-    let retiredConnId = null;
+    let retiredConnId = null, keptConnector = false;
     await db.transaction(async tx => {
       const changed = await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2 RETURNING id, connector_id', [req.params.id, shop.id]);
       if (!changed.length) throw fail(404, 'Device not found.');
       const connId = changed[0].connector_id;
       if (connId) {
         const [remaining] = await tx.query('SELECT id FROM devices WHERE shop_id=$1 AND connector_id=$2 AND active=1 LIMIT 1', [shop.id, connId]);
-        if (!remaining) {
+        if (!remaining && await staysLinked(tx, shop.id, connId)) keptConnector = true;
+        else if (!remaining) {
           await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3 AND status='active'", [now(), connId, shop.id]);
           retiredConnId = connId;
         }
@@ -965,7 +1037,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     });
     if (retiredConnId) clearScannedPrinters(shop.id, retiredConnId);
     const [otherActive] = await db.query('SELECT id FROM devices WHERE shop_id=$1 AND active=1 LIMIT 1', [shop.id]);
-    if (!otherActive) clearScannedPrinters(shop.id);
+    if (!otherActive && !keptConnector) clearScannedPrinters(shop.id);
     res.json({ ok: true });
   });
   app.get('/api/preparations/:id', async (req, res) => {
@@ -1046,7 +1118,8 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const list = cleanPrinterList(req.body.printers);
     if (list.length) {
       const sourceKey = req.body.connector?.id ? String(req.body.connector.id).slice(0, 100) : (req.device.connector_id || req.device.id);
-      setScannedPrinters(req.device.shop_id, sourceKey, list);
+      const machineName = req.body.connector?.machineName ? String(req.body.connector.machineName).slice(0, 100) : req.device.machine_name;
+      setScannedPrinters(req.device.shop_id, sourceKey, list.map(p => ({ ...p, connectorId: sourceKey, ...(machineName ? { machineName } : {}) })));
     }
     // The connector reports the driver-verified capabilities of the printer it prints to. Only this
     // device's own row is updated, and only from explicit booleans.
@@ -1061,7 +1134,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const conn = req.body.connector;
     if ((info && typeof info === 'object') || (conn && typeof conn === 'object')) {
       await db.query(
-        'UPDATE devices SET port_name=COALESCE($1,port_name), driver_name=COALESCE($2,driver_name), connection_type=COALESCE($3,connection_type), is_default=COALESCE($4,is_default), queue_jobs=COALESCE($5,queue_jobs), machine_name=COALESCE($6,machine_name), connector_id=COALESCE($7,connector_id), connector_version=COALESCE($8,connector_version) WHERE id=$9',
+        'UPDATE devices SET port_name=COALESCE($1,port_name), driver_name=COALESCE($2,driver_name), connection_type=COALESCE($3,connection_type), os_default=COALESCE($4,os_default), queue_jobs=COALESCE($5,queue_jobs), machine_name=COALESCE($6,machine_name), connector_id=COALESCE($7,connector_id), connector_version=COALESCE($8,connector_version) WHERE id=$9',
         [
           info?.portName ? String(info.portName).slice(0, 120) : null,
           info?.driverName ? String(info.driverName).slice(0, 150) : null,
@@ -1093,7 +1166,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     // connector (or anything holding its key) cannot invent a state name; "code: null" means Windows could not say.
     if (req.body.health && typeof req.body.health === 'object') {
       const reported = req.body.health;
-      const verdict = classifyPrinterHealth(reported.code ?? null, { usbPresent: typeof reported.usbPresent === 'boolean' ? reported.usbPresent : null, workOffline: reported.workOffline === true });
+      const verdict = classifyPrinterHealth(reported.code ?? null, { usbPresent: typeof reported.usbPresent === 'boolean' ? reported.usbPresent : null, workOffline: reported.workOffline === true, networkReachable: typeof reported.networkReachable === 'boolean' ? reported.networkReachable : null, installed: typeof reported.installed === 'boolean' ? reported.installed : null });
       const [before] = await db.query('SELECT health FROM devices WHERE id=$1', [req.device.id]);
       await db.query('UPDATE devices SET health=$1, health_detail=$2, health_checked=$3, health_source=$4 WHERE id=$5', [verdict.state, verdict.flags.join(', ').slice(0, 200) || null, now(), 'windows-spooler', req.device.id]);
       // One notification per change into a problem, not one per scan.
@@ -1101,8 +1174,8 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         await createNotification(db, {
           shopId: req.device.shop_id,
           eventType: 'printer.problem',
-          title: `${req.device.name}: ${verdict.label}`,
-          body: `Windows reports this printer as "${verdict.label}". New orders will wait until it is fixed, and online payment is paused for shops with no other ready printer.`,
+          title: `${deviceLabel(req.device)}: ${verdict.label}`,
+          body: `The shop PC reports: ${verdict.label}. New orders will wait until it is fixed, and online payment is paused for shops with no other ready printer.`,
           data: { deviceId: req.device.id, state: verdict.state }
         }).catch(() => { });
       }
@@ -1173,7 +1246,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const tryClaim = async () => {
       const leaseToken = token();
       const skipped = [];
-      let claimable = false;
+      let claimable = false, retryIn = Infinity;
       const result = await db.transaction(async tx => {
         // Serialize claims from duplicated connector processes using the same credential, and read the
         // device's capabilities under that lock so a capability report mid-request is respected.
@@ -1191,11 +1264,15 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
           try { return { order: o, options: typeof o.options === 'string' ? JSON.parse(o.options) : (o.options || {}) }; }
           catch { return { order: o, options: null }; }
         }).filter(c => c.options);
+        const preferred = parsed.length ? await preferredPrinter(tx, device) : null;
         parsed.sort((a, b) => ((b.options.priority || 0) - (a.options.priority || 0)) || a.order.created.localeCompare(b.order.created));
         for (const { order, options } of parsed) {
           if (order.target_device_id && order.target_device_id !== req.device.id) continue;
           // An incompatible job stays queued for a capable printer; it is never "only job, print anyway".
           if (!printerSupports(device, options)) { skipped.push({ id: order.id, options }); continue; }
+          // The owner's default printer goes first; this one steps in if it has not taken the job shortly.
+          const left = await headStartLeft(tx, order, options, preferred);
+          if (left) { retryIn = Math.min(retryIn, left); continue; }
           const changed = await tx.query("UPDATE orders SET status='printing' WHERE id=$1 AND status='queued' AND payment='paid' AND EXISTS (SELECT id FROM documents WHERE id=orders.document_id AND expires>$2) RETURNING id", [order.id, now()]);
           if (!changed.length) continue; // taken by another printer or expired; try the next compatible job
           await tx.query("DELETE FROM print_leases WHERE order_id=$1", [order.id]);
@@ -1209,7 +1286,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
         }
         return null;
       });
-      return { result, skipped, claimable };
+      return { result, skipped, claimable, retryIn };
     };
     let attempt = await tryClaim();
     if (!attempt.result && attempt.claimable && waitMs >= 1000) {
@@ -1225,7 +1302,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
           resolve();
         };
         const onWake = () => finish();
-        const timer = setTimeout(finish, waitMs);
+        const timer = setTimeout(finish, Math.min(waitMs, attempt.retryIn + 50));
         timer.unref?.();
         jobEvents.on(keyName, onWake);
         req.on('close', finish);
@@ -1345,11 +1422,11 @@ export async function sweepLeases(db) {
       await tx.query('UPDATE orders SET status=status WHERE id=$1', [lease.order_id]);
       const removed = await tx.query("DELETE FROM print_leases WHERE order_id=$1 AND state='claimed' RETURNING order_id", [lease.order_id]);
       if (removed.length) {
-        const requeued = await tx.query("UPDATE orders SET status='queued' WHERE id=$1 AND status='printing' RETURNING id", [lease.order_id]);
+        const requeued = await tx.query("UPDATE orders SET status=CASE WHEN EXISTS (SELECT id FROM documents WHERE id=orders.document_id) THEN 'queued' ELSE 'expired' END WHERE id=$1 AND status='printing' RETURNING id, status", [lease.order_id]);
         if (requeued.length) {
           await tx.query(
             'INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
-            [randomUUID(), lease.order_id, 'printing', 'queued', 'system', 'lease.requeued', 'claimed_lease_expired_before_submit', now()]
+            [randomUUID(), lease.order_id, 'printing', requeued[0].status, 'system', 'lease.requeued', 'claimed_lease_expired_before_submit', now()]
           );
         }
       }

@@ -125,6 +125,7 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
         const body = await readJson(req);
         return send(200, await connector.probe({ ip: body.ip }));
       }
+      if (req.method === 'POST' && path === '/discover' && connector.discover) return send(200, await connector.discover());
       if (req.method === 'POST' && path === '/network-printer' && connector.addNetworkPrinter) {
         const body = await readJson(req);
         const added = await connector.addNetworkPrinter({ ip: body.ip, name: body.name, driver: body.driver });

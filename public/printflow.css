@@ -343,3 +343,27 @@ nav.tabs a.active,
     background: var(--pf-slate);
   }
 }
+
+/* Waiting jobs, printer choice and shop setup */
+.order-waiting-note { margin-top: 6px; max-width: 32ch; font-size: 12px; line-height: 1.4; color: #92400E; }
+.mobile-order-card .order-waiting-note { max-width: none; }
+.pc-computer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.pc-discover-result ul { list-style: none; margin: 8px 0 14px; padding: 0; max-height: 200px; overflow: auto; }
+.pc-discover-result li { padding: 8px 0; border-bottom: 1px solid var(--pf-border); }
+.setup-card { margin-bottom: 18px; padding: 18px 20px; }
+.setup-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.setup-head h2 { margin: 0 0 4px; font-size: 18px; }
+.setup-head p { margin: 0; }
+.setup-head progress { width: 180px; height: 8px; accent-color: var(--pf-orange); }
+.setup-steps { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 4px 24px; margin: 14px 0 0; padding: 0; }
+.setup-steps li { display: flex; align-items: center; gap: 12px; min-height: 52px; }
+.setup-steps li > div { flex: 1; min-width: 0; }
+.setup-steps strong, .setup-steps small { display: block; font-size: 14px; }
+.setup-steps small { font-size: 12px; line-height: 1.4; }
+.setup-mark { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border: 2px solid var(--pf-border); border-radius: 50%; }
+.setup-mark svg { width: 14px; height: 14px; }
+.setup-steps .is-done .setup-mark { border-color: #15803D; background: #15803D; color: #FFFFFF; }
+.setup-steps .is-next .setup-mark { border-color: var(--pf-orange); }
+/* .small sizes buttons; small text must not inherit its padding and height. */
+p.small, .muted.small { min-height: 0 !important; padding: 0 !important; }
+@media (max-width: 600px) { .pc-status-pill { white-space: normal; border-radius: 12px; } }

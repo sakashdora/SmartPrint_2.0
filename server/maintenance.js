@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { digest } from './security.js';
 import { deleteExternalObjectKeys, sweepObjectStore } from './storage.js';
 import { sweepLeases } from './devices.js';
 import { sweepAttempts } from './queue.js';
 import { sweepReservations } from './offline.js';
+import { alertWaitingJobs, parseOptions, TEST_PAGE_NAME } from './print-routing.js';
+import { createNotification } from './notifications.js';
 import { runMonitoring } from './monitoring.js';
 import { runDeliveries } from './webhooks.js';
 import { retryOutbox } from './mailer.js';
@@ -14,7 +17,7 @@ export function createMaintenance({ db, finance, collect, audit }) {
   let timer = null;
 
   const cleanup = async () => {
-    const deletedKeys = [];
+    const deletedKeys = [], unprinted = [];
     await db.transaction(async tx => {
       const expiredChunks = await tx.query('SELECT uc.object_key FROM upload_chunks uc JOIN uploads u ON u.id=uc.upload_id WHERE u.expires<=$1 AND uc.object_key IS NOT NULL', [now()]);
       for (const row of expiredChunks) deletedKeys.push(row.object_key);
@@ -23,7 +26,16 @@ export function createMaintenance({ db, finance, collect, audit }) {
       const expired = await tx.query('SELECT id, object_key FROM documents WHERE expires<=$1', [now()]);
       for (const doc of expired) {
         if (doc.object_key) deletedKeys.push(doc.object_key);
-        await tx.query("UPDATE orders SET status='expired',deleted_at=$1 WHERE document_id=$2 AND status<>'completed'", [now(), doc.id]);
+        // Only an order still waiting for payment or a printer expires with its file. Every other status is the
+        // record of what happened (cancelled, failed, sent to the printer, under review) and must survive.
+        const waiting = await tx.query("SELECT id, shop_id, status, payment, amount, options, file_name FROM orders WHERE document_id=$1 AND status IN ('awaiting_payment','queued')", [doc.id]);
+        for (const order of waiting) {
+          const [gone] = await tx.query("UPDATE orders SET status='expired' WHERE id=$1 AND status=$2 RETURNING id", [order.id, order.status]);
+          if (!gone) continue;
+          await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'expired', 'system', 'file.expired', null, now()]);
+          if (order.payment === 'paid' && (parseOptions(order).file_name || order.file_name) !== TEST_PAGE_NAME) unprinted.push(order);
+        }
+        await tx.query("UPDATE orders SET deleted_at=$1 WHERE document_id=$2 AND deleted_at IS NULL", [now(), doc.id]);
         await tx.query('DELETE FROM documents WHERE id=$1', [doc.id]);
         await audit(tx, 'cleanup', 'file.expired.deleted', doc.id);
       }
@@ -40,6 +52,16 @@ export function createMaintenance({ db, finance, collect, audit }) {
       await tx.query('DELETE FROM notifications WHERE created<=$1', [new Date(Date.now() - 90 * 86400000).toISOString()]);
     });
     deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    for (const order of unprinted) {
+      await createNotification(db, {
+        shopId: order.shop_id,
+        orderId: order.id,
+        eventType: 'print.expired_unprinted',
+        title: 'A paid order expired without being printed',
+        body: `Order #${order.id.slice(0, 8).toUpperCase()} (₹${(order.amount / 100).toFixed(2)}) was paid but never printed, and its file has now been deleted. Refund the customer or ask for a new upload.`,
+        data: { orderId: order.id, amount: order.amount }
+      }).catch(error => console.warn('[Maintenance] expiry notice failed:', error.message));
+    }
   };
 
   const maintain = async () => {
@@ -51,6 +73,7 @@ export function createMaintenance({ db, finance, collect, audit }) {
     try {
       await cleanup();
       await sweepLeases(db);
+      await alertWaitingJobs(db).catch(error => console.warn('[Printing] waiting-job check failed:', error.message));
       await sweepAttempts(db);
       await sweepReservations(db).catch(error => console.warn('[Offline] reservation sweep failed:', error.message));
       await sweepObjectStore(db).catch(error => console.warn('[Storage] sweep failed:', error.message));

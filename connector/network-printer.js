@@ -1,4 +1,6 @@
 import { connect } from 'node:net';
+import { request as httpRequest } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { isVirtualPrinter, detectManufacturer } from '../server/printer-capabilities.js';
@@ -54,6 +56,91 @@ export async function probePrinterAddress(ip, { open = tcpOpen } = {}) {
   const address = validatePrinterAddress(ip);
   const answered = (await Promise.all(PRINT_PORTS.map(async p => (await open(address, p.port)) ? p : null))).filter(Boolean);
   return { ip: address, reachable: answered.length > 0, ports: answered };
+}
+
+// ---- finding printers on the shop's network ----
+// Runs only when the owner presses "Find printers". It tries the three printing ports on this PC's own private
+// subnet (at most 254 addresses for each real network adapter) and asks IPP printers for their model. Nothing is
+// ever sent to port 9100: many printers put whatever arrives there on paper.
+const VIRTUAL_ADAPTER = /vethernet|virtualbox|vmware|hyper-v|wsl|docker|loopback|tailscale|zerotier|wireguard|openvpn|\bvpn\b|\btap\b|bluetooth/i;
+export function localPrinterSubnets(interfaces = networkInterfaces()) {
+  const subnets = new Map();
+  for (const [adapter, addresses] of Object.entries(interfaces)) {
+    if (VIRTUAL_ADAPTER.test(adapter)) continue;
+    for (const { address, family, internal } of addresses ?? []) {
+      if (internal || (family !== 'IPv4' && family !== 4)) continue;
+      const [a, b, c] = address.split('.').map(Number);
+      if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) continue;
+      const prefix = `${a}.${b}.${c}`;
+      if (!subnets.has(prefix)) subnets.set(prefix, { prefix, adapter, own: new Set() });
+      subnets.get(prefix).own.add(address);
+    }
+  }
+  return [...subnets.values()].slice(0, 3);
+}
+
+// Smallest useful IPP request: Get-Printer-Attributes for the model and name.
+function ippModelRequest(ip) {
+  const attr = (tag, name, value) => {
+    const n = Buffer.from(name), v = Buffer.from(value), head = Buffer.alloc(3), len = Buffer.alloc(2);
+    head[0] = tag; head.writeUInt16BE(n.length, 1); len.writeUInt16BE(v.length);
+    return Buffer.concat([head, n, len, v]);
+  };
+  return Buffer.concat([
+    Buffer.from([1, 1, 0, 0x0b, 0, 0, 0, 1, 1]),
+    attr(0x47, 'attributes-charset', 'utf-8'), attr(0x48, 'attributes-natural-language', 'en'),
+    attr(0x45, 'printer-uri', `ipp://${ip}/ipp/print`),
+    attr(0x44, 'requested-attributes', 'printer-make-and-model'),
+    Buffer.from([3])
+  ]);
+}
+export function parseIppModel(bytes) {
+  let at = 8;
+  while (at < bytes.length) {
+    const tag = bytes[at++];
+    if (tag === 3) return null;
+    if (tag < 0x10) continue; // start of an attribute group
+    if (at + 2 > bytes.length) return null;
+    const nameLength = bytes.readUInt16BE(at); at += 2;
+    const name = bytes.toString('utf8', at, at + nameLength); at += nameLength;
+    if (at + 2 > bytes.length) return null;
+    const valueLength = bytes.readUInt16BE(at); at += 2;
+    if (name === 'printer-make-and-model') return bytes.toString('utf8', at, at + valueLength).replace(/[^\x20-\x7e]/g, '').trim().slice(0, 100) || null;
+    at += valueLength;
+  }
+  return null;
+}
+export function askIppModel(ip, { port = 631, timeoutMs = 2500 } = {}) {
+  return new Promise(resolve => {
+    const body = ippModelRequest(ip);
+    const req = httpRequest({ host: ip, port, path: '/ipp/print', method: 'POST', timeout: timeoutMs, headers: { 'Content-Type': 'application/ipp', 'Content-Length': body.length } }, res => {
+      const parts = []; let size = 0;
+      res.on('data', d => { size += d.length; if (size > 65536) { req.destroy(); resolve(null); } else parts.push(d); });
+      res.on('end', () => { try { resolve(res.statusCode === 200 ? parseIppModel(Buffer.concat(parts)) : null); } catch { resolve(null); } });
+      res.on('error', () => resolve(null));
+    });
+    const timer = setTimeout(() => { req.destroy(); resolve(null); }, timeoutMs + 500);
+    req.on('close', () => clearTimeout(timer));
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(null));
+    req.end(body);
+  });
+}
+
+export async function discoverNetworkPrinters({ subnets = localPrinterSubnets(), open = (ip, port) => tcpOpen(ip, port, 700), model = askIppModel, concurrency = 48 } = {}) {
+  const hosts = subnets.flatMap(s => Array.from({ length: 254 }, (_, i) => `${s.prefix}.${i + 1}`).filter(ip => !s.own.has(ip)));
+  const found = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, hosts.length) }, async () => {
+    while (next < hosts.length) {
+      const probe = await probePrinterAddress(hosts[next++], { open }).catch(() => null);
+      if (!probe?.reachable) continue;
+      const name = probe.ports.some(p => p.port === 631) ? await model(probe.ip).catch(() => null) : null;
+      found.push({ ip: probe.ip, ports: probe.ports.map(p => p.label), model: name, manufacturer: name ? detectManufacturer(name) : null });
+    }
+  }));
+  const lastPart = p => p.ip.split('.').reduce((sum, n) => sum * 256 + Number(n), 0);
+  return { printers: found.sort((a, b) => lastPart(a) - lastPart(b)).slice(0, 60), checked: hosts.length, networks: subnets.map(s => `${s.prefix}.0/24`) };
 }
 
 // Drivers already installed in Windows, without the software "printers" that never put paper out.

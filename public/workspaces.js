@@ -2,7 +2,7 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad } from './cache.js';
 export async function printersPage(ctx) {
-  const { renderPrinterConnectPage } = await import('./printer-connect.js?v=2.6.2');
+  const { renderPrinterConnectPage } = await import('./printer-connect.js?v=2.7.0');
   return renderPrinterConnectPage(ctx);
 }
 
@@ -395,7 +395,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
             <span class="queue-pos-num">#${order.queue_position || 1}</span>
             <div>
               <strong>Current Queue Position</strong>
-              <p class="muted small">Printing starts automatically when a compatible connected printer is ready.</p>
+              <p class="muted small">${order.waiting_for_printer ? 'The shop\'s printer is not ready yet. Your file is saved and stays in the queue. You do not need to order or pay again.' : 'Printing starts automatically when a printer is ready.'}</p>
             </div>
           </div>
         </div>

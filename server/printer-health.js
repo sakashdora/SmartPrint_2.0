@@ -72,17 +72,23 @@ export const HEALTH_STATES = Object.freeze({
   out_of_memory: { label: 'Printer out of memory', blocking: true },
   paused: { label: 'Windows print queue is paused', blocking: true },
   output_bin_full: { label: 'Output tray full', blocking: true },
-  not_available: { label: 'Not available', blocking: true }
+  not_available: { label: 'Not available', blocking: true },
+  network_unreachable: { label: 'Not answering on the network (switched off, or on another network)', blocking: true },
+  driver_missing: { label: 'Not installed in Windows (driver or printer removed)', blocking: true }
 });
 
 // code: the numeric/string PrinterStatus Windows returned (null/undefined/'' when it could not be read).
 // Two more facts from the Windows scan sharpen it, because Windows keeps calling an unplugged USB printer "normal":
 //   usbPresent  true / false / null: is the USB device behind a USB00x port attached right now? (null = not a USB port or unknown)
 //   workOffline Windows' "Use Printer Offline" switch, which Windows also turns on by itself when it cannot reach the printer
+//   networkReachable true / false / null: did a network printer answer the connector? (null = not a network printer, or not tested)
+//   installed   false only when a successful Windows scan did not list the printer at all (null = unknown, older connectors)
 // Returns { state, label, blocking, flags }. `blocking` means a job sent now would very likely not print.
-export function classifyPrinterHealth(code, { usbPresent = null, workOffline = false } = {}) {
+export function classifyPrinterHealth(code, { usbPresent = null, workOffline = false, networkReachable = null, installed = null } = {}) {
+  if (installed === false) return { state: 'driver_missing', ...HEALTH_STATES.driver_missing, flags: [] };
   const base = classifyStatusCode(code);
   if (usbPresent === false) return { state: 'usb_missing', ...HEALTH_STATES.usb_missing, flags: ['No USB device is attached to this printer\'s port', ...base.flags] };
+  if (networkReachable === false && !base.blocking) return { state: 'network_unreachable', ...HEALTH_STATES.network_unreachable, flags: ['The printer did not answer the shop PC', ...base.flags] };
   if (workOffline === true && !base.blocking) return { state: 'offline', ...HEALTH_STATES.offline, flags: ['Windows is set to "Use Printer Offline"', ...base.flags] };
   return base;
 }

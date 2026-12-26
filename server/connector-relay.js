@@ -1,4 +1,4 @@
-import { token, digest } from './security.js';
+import { token, digest, limitRate, clientIp } from './security.js';
 import { connectorBundlePayload, CONNECTOR_VERSION, CONNECTOR_BUNDLE_HASH } from './connector-bundle.js';
 import { cleanPrinterList, setScannedPrinters, clearScannedPrinters } from './windows-printers.js';
 
@@ -12,6 +12,9 @@ export function connectorRelayRoutes(app, { db, audit, onProgress = null, autoco
     const pairingToken = req.body.pairingToken ? String(req.body.pairingToken).trim() : null;
     const linkCode = req.body.linkCode ? String(req.body.linkCode).trim() : null;
     if (!pairingToken && !linkCode) throw fail(400, 'Pairing token or 6-digit link code is required.');
+    // A 6-digit code can be guessed, and a hit would hand this shop's documents to a stranger's computer.
+    // The long pairing token cannot be guessed, so it needs no extra limit.
+    if (!pairingToken) await limitRate(db, 'connector-link-code', clientIp(req), 10, 900);
     const machineId = req.body.machineId ? String(req.body.machineId).trim().slice(0, 120) : null;
     const machineName = req.body.machineName ? String(req.body.machineName).trim().slice(0, 100) : null;
     const version = req.body.version ? String(req.body.version).trim().slice(0, 40) : null;
@@ -101,10 +104,11 @@ export function connectorRelayRoutes(app, { db, audit, onProgress = null, autoco
       );
       const claimed = [];
       for (const cmd of pending) {
-        const [updated] = await tx.query("UPDATE connector_commands SET state='claimed' WHERE id=$1 AND state='pending' RETURNING id, type, payload", [cmd.id]);
+        const [updated] = await tx.query("UPDATE connector_commands SET state='claimed', payload='{}' WHERE id=$1 AND state='pending' RETURNING id, type", [cmd.id]);
         if (updated) {
+          // A command can carry a printer's device key. It is delivered once and not kept afterwards.
           let payload = {};
-          try { payload = JSON.parse(updated.payload || '{}'); } catch {}
+          try { payload = JSON.parse(cmd.payload || '{}'); } catch {}
           claimed.push({ id: updated.id, type: updated.type, payload });
         }
       }

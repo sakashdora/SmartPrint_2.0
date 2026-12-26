@@ -374,7 +374,7 @@ test('assertTransition, reserve-first idempotency, pages_printed, and cash->onli
     method: 'POST',
     bearer: cashOrder.body.token
   });
-  assert.equal(flipAttempt.status, 404);
+  assert.equal(flipAttempt.status, 409);
   assert.equal(flipAttempt.body.code, 'order.not_payable_online');
 });
 

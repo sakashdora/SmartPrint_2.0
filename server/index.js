@@ -14,6 +14,8 @@ import { configuration } from './config.js';
 import { authRoutes } from './auth.js';
 import { processDocument, localProcess, supportsLocalPreparation } from './process-client.js';
 import { deviceRoutes, queuePreparation } from './devices.js';
+import { waitingReason } from './print-routing.js';
+import { shopSetup } from './shop-setup.js';
 import { paymentRoutes } from './payments.js';
 import { shopFinance } from './shop-finance.js';
 import { notificationRoutes, createNotification, notifyOrderUpdate, closeAllStreams } from './notifications.js';
@@ -587,11 +589,12 @@ export async function createApp({ database, seed = true } = {}) {
   app.get('/api/orders/:id', async (req, res) => {
     const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(bearer(req))]);
     if (!order) throw fail(404, 'Order not found. Use your private receipt.');
-    const [activeOrders, status] = await Promise.all([
+    const [activeOrders, status, printers] = await Promise.all([
       order.status === 'queued'
         ? db.query("SELECT id, options, created FROM orders WHERE shop_id=$1 AND status IN ('queued','printing')", [order.shop_id])
         : Promise.resolve([]),
-      order.method === 'online' ? finance.receiptStatus(order.id) : Promise.resolve({})
+      order.method === 'online' ? finance.receiptStatus(order.id) : Promise.resolve({}),
+      order.status === 'queued' ? db.query('SELECT * FROM devices WHERE shop_id=$1', [order.shop_id]) : Promise.resolve([])
     ]);
     let queuePosition = 1;
     if (order.status === 'queued') {
@@ -601,11 +604,14 @@ export async function createApp({ database, seed = true } = {}) {
         return p > currentPriority || (p === currentPriority && o.created <= order.created);
       }).length);
     }
-    res.json({ ...publicOrder(order), ...status, queue_position: queuePosition });
+    res.json({ ...publicOrder(order), ...status, queue_position: queuePosition, waiting_for_printer: Boolean(waitingReason(order, printers)) });
   });
   app.post('/api/orders/:id/payment', async (req, res) => {
-    const [order] = await db.query("SELECT * FROM orders WHERE id=$1 AND token=$2 AND method='online' AND payment='pending' AND status='awaiting_payment'", [req.params.id, digest(bearer(req))]);
-    if (!order) throw fail(404, 'Payable online order not found.', 'order.not_payable_online');
+    const [order] = await db.query('SELECT * FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(bearer(req))]);
+    if (!order) throw fail(404, 'Order not found. Use your private receipt.');
+    if (order.method !== 'online' || order.payment !== 'pending' || order.status !== 'awaiting_payment') {
+      throw fail(409, order.payment === 'paid' ? 'This order is already paid. Do not pay again.' : 'This order cannot be paid online. Check its status.', 'order.not_payable_online');
+    }
     res.json(await prepareRazorpayOrder(order));
   });
   app.post('/api/orders/:id/payment/verify', async (req, res) => {
@@ -672,16 +678,20 @@ export async function createApp({ database, seed = true } = {}) {
     const rows = await db.query(
       `SELECT o.*,
               CASE WHEN pl.order_id IS NOT NULL THEN 1 ELSE 0 END AS automatic,
-              d.name AS printer_name
+              COALESCE(d.display_name, d.name) AS printer_name,
+              COALESCE(t.display_name, t.name) AS target_printer_name
        FROM orders o
        LEFT JOIN print_leases pl ON pl.order_id=o.id
        LEFT JOIN devices d ON d.id=pl.device_id
+       LEFT JOIN devices t ON t.id=o.target_device_id
        WHERE o.shop_id=$1
        ORDER BY o.created DESC
        LIMIT 200`,
       [shopId]
     );
-    const formatted = rows.map(publicOrder);
+    const queued = rows.some(row => row.status === 'queued');
+    const printers = queued ? await db.query('SELECT * FROM devices WHERE shop_id=$1', [shopId]) : [];
+    const formatted = rows.map(row => ({ ...publicOrder(row), ...(row.status === 'queued' ? { waiting: waitingReason(row, printers) } : {}) }));
     const statusTier = status => {
       if (['printing', 'awaiting_confirmation'].includes(status)) return 1;
       if (status === 'queued') return 2;
@@ -749,6 +759,7 @@ export async function createApp({ database, seed = true } = {}) {
     }, { tags: [`shop:${shop.id}`], ttlMs: 3500 });
     res.json(data);
   });
+  app.get('/api/owner/setup', shopMaintainer, async (req, res) => res.json(await shopSetup(db, await ownerShop(req), config)));
   app.put('/api/owner/prices', shopMaintainer, async (req, res) => {
     const shop = await ownerShop(req), { bw, color } = req.body;
     if (![bw, color].every(n => Number.isInteger(n) && n >= 1 && n <= 100000)) throw fail(400, 'Prices must be ₹0.01–₹1,000 per side.');

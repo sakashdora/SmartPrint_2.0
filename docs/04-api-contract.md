@@ -43,6 +43,15 @@ Options: `{color:"bw"|"color",duplex:boolean,layout:"single"|"two"|"card",copies
 | GET/PUT /api/owner/payments | upi_id, payee; future orders use new payee |
 | GET/POST /api/owner/devices | List or create name/color/duplex capability; token shown once |
 | DELETE /api/owner/devices/:id | Revoke own device |
+| PATCH /api/owner/devices/:id | color, duplex, displayName (up to 60 characters; empty restores the Windows name) |
+| POST /api/owner/devices/:id/default | Make this the shop default. It gets a 15-second head start on compatible jobs. The Windows default is not changed |
+| PATCH /api/owner/connectors/:id | displayName of a shop computer |
+| POST /api/owner/connectors/release | connectorId → remove a computer; its access stops at once |
+| POST /api/owner/connectors/:id/command | Command for a linked computer. `scan` with `payload.discover=true` searches its network and returns `discovered` (connector 3.3.0 or later) |
+| GET /api/owner/setup | Setup checklist worked out from real records: steps, completed, total, finished, next |
+| POST /api/owner/print-job | file, options, optional deviceId. 404 unknown printer; 409 when it cannot do the options or is not ready |
+| POST /api/owner/orders/:id/reroute | deviceId, or null for any ready printer. Queued orders only; 409 once a printer has the job |
+| POST /api/owner/orders/:id/retry | Failed → queued; optional deviceId |
 | POST /api/owner/orders/:id/cash | Collect pending cash order |
 | POST /api/owner/orders/:id/upi-confirm | confirmed=true + bank-verified reference → collection |
 | POST /api/owner/orders/:id/start | Paid queued → printing for manual fallback |
@@ -52,7 +61,11 @@ Options: `{color:"bw"|"color",duplex:boolean,layout:"single"|"two"|"card",copies
 | POST /api/owner/orders/:id/cancel | Non-running permitted state → cancel + delete |
 | POST /api/owner/orders/:id/refund | Stopped/expired paid order, confirmed=true, returned-money reference → refund ledger + delete |
 
+Owner orders carry `waiting` (`null`, or `code` and `message`), `printer_name` and `target_printer_name`. The customer's receipt carries only `waiting_for_printer`. Paying online returns 404 for an unknown order and 409 (`order.not_payable_online`) for one in the wrong state.
+
 ## Device, administration and operations
+
+`POST /api/connector/register` accepts 10 link-code attempts per 15 minutes from one address, then answers 429.
 
 Device endpoints: POST `/api/device/heartbeat`, POST `/api/device/preparations/claim`, GET `/api/device/preparations/:id/files/:file/:part`, POST `/api/device/preparations/:id/result` (byte size), PUT `/api/device/preparations/:id/result/:part` (base64 chunk), POST `/api/device/preparations/:id/complete` (source pages), POST `/api/device/preparations/:id/fail` (bounded error). Claims/downloads are assigned-device and shop scoped.
 

@@ -3,7 +3,7 @@
 ; smartprint://pair protocol handler, and clean background auto-start.
 
 #ifndef AppVersion
-  #define AppVersion "3.2.0"
+  #define AppVersion "3.3.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\connector-stage"
