@@ -34,7 +34,11 @@ const PAPER_LABELS = {
   JISB4: 'B4', JISB5: 'B5',
   NorthAmericaLetter: 'Letter', NorthAmericaLegal: 'Legal', NorthAmericaExecutive: 'Executive',
   NorthAmericaStatement: 'Statement', NorthAmerica11x17: '11x17',
-  NorthAmericaNumber10Envelope: 'Env #10', ISODLEnvelope: 'Env DL'
+  NorthAmericaTabloid: 'Tabloid', NorthAmericaQuarto: 'Quarto', NorthAmerica4x6: '4x6 Photo',
+  OtherMetricFolio: 'Folio',
+  JapanLPhoto: 'L Photo', Japan2LPhoto: '2L Photo', JapanHagakiPostcard: 'Postcard',
+  NorthAmericaNumber9Envelope: 'Env #9', NorthAmericaNumber10Envelope: 'Env #10',
+  NorthAmericaMonarchEnvelope: 'Env Monarch', ISODLEnvelope: 'Env DL'
 };
 export function normalizePaperSizes(raw) {
   if (!Array.isArray(raw)) return [];

@@ -6,7 +6,8 @@ import { createServer } from 'node:http';
 export const BRIDGE_PORT = Number(process.env.PRINTFLOW_BRIDGE_PORT || process.env.SMARTPRINT_BRIDGE_PORT) || 17650;
 export const DEFAULT_TRUSTED_ORIGINS = [
   'https://printflow.onrender.com',
-  'https://printflow-2-0.onrender.com'
+  'https://printflow-2-0.onrender.com',
+  'https://smartprint-2-0.onrender.com'
 ];
 
 const originOf = value => { try { return new URL(value).origin; } catch { return ''; } };
@@ -139,6 +140,14 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
       if (req.method === 'POST' && path === '/refresh' && connector.refresh) {
         const result = await connector.refresh();
         return send(200, { ok: true, ...result });
+      }
+      if (req.method === 'POST' && path === '/shutdown' && connector.shutdown) {
+        if (origin !== 'http://127.0.0.1' || req.headers['x-printflow-takeover'] !== '1') {
+          return send(403, { error: 'Shutdown only allowed for local connector replacement.' });
+        }
+        send(200, { ok: true, shuttingDown: true });
+        setTimeout(() => { connector.shutdown().catch(() => {}); }, 40);
+        return;
       }
       return send(404, { error: 'Not found.' });
     } catch (error) {

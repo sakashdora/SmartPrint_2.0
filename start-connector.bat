@@ -37,7 +37,7 @@ if %ERRORLEVEL% NEQ 0 (
 echo Starting PrintFlow Connector in the background...
 wscript.exe "%~dp0connector\silent-launcher.vbs"
 
-powershell.exe -NoProfile -Command "$ok=$false; for($i=0;$i -lt 16;$i++){ foreach($p in 17650,17651,17652){ try{ $r=Invoke-RestMethod -Uri ('http://127.0.0.1:'+$p+'/status?printers=0') -Headers @{Origin='http://127.0.0.1'} -TimeoutSec 2 -ErrorAction Stop; if($r.app -eq 'printflow-connector'){ $ok=$true; break } } catch {} }; if($ok){ break }; Start-Sleep -Milliseconds 500 }; if(-not $ok){ exit 1 }" >nul 2>&1
+powershell.exe -NoProfile -Command "$ok=$false; for($i=0;$i -lt 24;$i++){ foreach($p in 17650,17651,17652){ try{ $r=Invoke-RestMethod -Uri ('http://127.0.0.1:'+$p+'/status?printers=0') -Headers @{Origin='http://127.0.0.1'} -TimeoutSec 2 -ErrorAction Stop; if($r.app -eq 'printflow-connector'){ $ok=$true; break } } catch {} }; if($ok){ break }; Start-Sleep -Milliseconds 500 }; if(-not $ok){ exit 1 }" >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     echo.
     echo ============================================================
