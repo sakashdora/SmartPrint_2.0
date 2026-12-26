@@ -88,6 +88,15 @@ main.auth h1 { color: var(--pf-slate); }
   border-radius: 12px;
   padding: 8px 12px;
   margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.workspace .sidebar #nav-toggle {
+  color: var(--pf-slate);
+  background: transparent;
+  border-color: transparent;
 }
 .workspace .sidebar .nav-caption {
   color: #94A3B8;
@@ -110,14 +119,24 @@ main.auth h1 { color: var(--pf-slate); }
   font-weight: 700;
   box-shadow: 0 4px 12px rgba(241, 139, 0, 0.35);
 }
+.workspace .sidebar .nav-link.active .icon,
+.workspace .sidebar .nav-link[aria-current="page"] .icon,
 .workspace .sidebar .nav-link .icon {
   color: currentColor;
 }
 .workspace .sidebar .sidebar-account {
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 12px;
+  padding: 12px;
   color: #FFFFFF;
+}
+.workspace .sidebar .sidebar-account strong {
+  color: #FFFFFF !important;
+  font-weight: 700;
+}
+.workspace .sidebar .sidebar-account a {
+  color: #CBD5E1;
 }
 .workspace .sidebar .sidebar-account .avatar {
   background: var(--pf-orange);
@@ -128,11 +147,14 @@ main.auth h1 { color: var(--pf-slate); }
   color: #CBD5E1 !important;
 }
 .workspace .sidebar .sidebar-account .icon-button {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.24);
   color: #FFFFFF;
 }
 .workspace .sidebar .sidebar-account .icon-button:hover {
-  background: rgba(241, 139, 0, 0.2);
-  color: #FED7AA;
+  background: var(--pf-orange);
+  border-color: var(--pf-orange);
+  color: #FFFFFF;
 }
 
 .workspace-progress-bar.is-loading {
@@ -148,6 +170,45 @@ main.auth h1 { color: var(--pf-slate); }
 .admin-avatar-sm {
   background: var(--pf-orange);
   color: #FFFFFF;
+}
+.admin-icon-btn {
+  background: #FFFFFF;
+  color: var(--pf-slate);
+  border: 1px solid var(--pf-border);
+}
+.admin-icon-btn:hover {
+  background: var(--pf-orange-soft);
+  color: var(--pf-orange);
+  border-color: var(--pf-orange-border);
+}
+.admin-search-box {
+  background: #F8FAFC;
+  border: 1px solid var(--pf-border);
+  color: var(--pf-slate);
+}
+.admin-search-box input {
+  color: var(--pf-slate);
+  background: transparent;
+}
+.modal-close-btn {
+  color: var(--pf-slate-muted);
+  background: transparent;
+}
+.modal-close-btn:hover {
+  color: var(--pf-slate);
+  background: #F1F5F9;
+}
+button.primary, a.primary {
+  background: var(--pf-orange);
+  color: #FFFFFF !important;
+}
+button.primary:hover:not(:disabled), a.primary:hover {
+  background: var(--pf-orange-hover);
+}
+button.secondary, a.secondary {
+  background: #FFFFFF;
+  color: var(--pf-slate) !important;
+  border-color: #CBD5E1;
 }
 .notif-badge-dot {
   background: var(--pf-orange);
