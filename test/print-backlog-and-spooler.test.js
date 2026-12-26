@@ -69,7 +69,7 @@ test('fresh jobs print normally when the printer checks in', async t => {
 
 test('a job the printer never starts is taken back out of the Windows queue', () => {
   const file = '6240c4f3-aaaa-bbbb-cccc-1234567890ab.pdf';
-  const own = { Id: 7, DocumentName: `C:\\Users\\shop\\AppData\\Local\\SmartPrintConnector\\${file}`, JobStatus: '', PagesPrinted: 0 };
+  const own = { Id: 7, DocumentName: `C:\\Users\\shop\\AppData\\Local\\PrintFlowConnector\\${file}`, JobStatus: '', PagesPrinted: 0 };
   assert.equal(spoolerVerdict([], file, { idleMs: 0, idleLimit: 90000 }).verdict, 'taken', 'left the queue: printed');
   assert.equal(spoolerVerdict([{ ...own, JobStatus: 'Printing' }], file, { idleMs: 0, idleLimit: 90000 }).verdict, 'taken');
   assert.equal(spoolerVerdict([own], file, { idleMs: 5000, idleLimit: 90000 }).verdict, 'wait');

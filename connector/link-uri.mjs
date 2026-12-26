@@ -7,7 +7,7 @@ const rawArg = process.argv[2] || '';
 let url = '';
 let pairingToken = '';
 
-if (rawArg.startsWith('smartprint://')) {
+if (rawArg.startsWith('printflow://')) {
   try {
     const parsed = new URL(rawArg);
     if (parsed.hostname === 'pair' || parsed.pathname === '//pair') {
@@ -29,11 +29,11 @@ try {
 } catch { }
 
 if (!validUrl || !/^[A-Za-z0-9_-]{16,200}$/.test(pairingToken)) {
-  console.error('[SmartPrint Link] Invalid smartprint://pair link.');
+  console.error('[PrintFlow Link] Invalid printflow://pair link.');
   process.exit(1);
 }
 
-const root = resolve(process.env.LOCALAPPDATA || '.', 'SmartPrintConnector');
+const root = resolve(process.env.LOCALAPPDATA || '.', 'PrintFlowConnector');
 if (!existsSync(root)) mkdirSync(root, { recursive: true });
 writeFileSync(join(root, 'pair-request.json'), JSON.stringify({
   url,

@@ -14,7 +14,7 @@ export async function ensureSumatraPDF() {
   const localApp = process.env.LOCALAPPDATA || '.';
   const candidatePaths = [
     process.env.SUMATRA_PATH,
-    join(localApp, 'SmartPrintConnector', 'SumatraPDF.exe'),
+    join(localApp, 'PrintFlowConnector', 'SumatraPDF.exe'),
     join(__dirname, 'bin', 'SumatraPDF.exe'),
     join(__dirname, 'SumatraPDF.exe'),
     'C:\\Program Files\\SumatraPDF\\SumatraPDF.exe',
@@ -32,8 +32,8 @@ export async function ensureSumatraPDF() {
     }
   }
 
-  // Auto-download portable SumatraPDF to %LOCALAPPDATA%\SmartPrintConnector\SumatraPDF.exe
-  const targetDir = resolve(localApp, 'SmartPrintConnector');
+  // Auto-download portable SumatraPDF to %LOCALAPPDATA%\PrintFlowConnector\SumatraPDF.exe
+  const targetDir = resolve(localApp, 'PrintFlowConnector');
   await mkdir(targetDir, { recursive: true });
   const targetExe = join(targetDir, 'SumatraPDF.exe');
   const tempZip = join(targetDir, 'sumatra_portable.zip');

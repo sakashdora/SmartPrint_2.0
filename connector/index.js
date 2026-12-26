@@ -16,7 +16,7 @@ import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress } from './
 import { createAutoUpdater } from './updater.js';
 
 const run = promisify(execFile);
-const root = resolve(process.env.LOCALAPPDATA || '.', 'SmartPrintConnector');
+const root = resolve(process.env.LOCALAPPDATA || '.', 'PrintFlowConnector');
 await mkdir(root, { recursive: true });
 
 const logFile = join(root, 'connector.log');
@@ -629,11 +629,11 @@ try {
       log(`[Connector] Added network printer "${added.name}" (${added.ip}) using the installed driver "${added.driver}".`);
       return added;
     }
-  }, { extraOrigins: String(process.env.SMARTPRINT_TRUSTED_ORIGINS || '').split(',').filter(Boolean), log });
+  }, { extraOrigins: String(process.env.PRINTFLOW_TRUSTED_ORIGINS || process.env.SMARTPRINT_TRUSTED_ORIGINS || '').split(',').filter(Boolean), log });
 } catch (err) {
   if (err.code === 'EADDRINUSE') {
     // One connector per PC: a second copy would compete for the same jobs.
-    log(`[Connector] Another SmartPrint connector is already running on this PC (port ${BRIDGE_PORT}). Exiting.`);
+    log(`[Connector] Another PrintFlow connector is already running on this PC (port ${BRIDGE_PORT}). Exiting.`);
     cleanupPid();
     process.exit(0);
   }

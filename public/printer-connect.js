@@ -2,7 +2,7 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad, invalidatePrefix } from './cache.js';
 
-const CONNECTOR_ORIGINS = ['http://127.0.0.1:17631', 'http://localhost:17631'];
+const CONNECTOR_ORIGINS = ['http://127.0.0.1:17632', 'http://localhost:17632'];
 let preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
 let lastFetchRef = null;
 const BRANDS = ['HP', 'Brother', 'Epson', 'Canon'];
@@ -102,6 +102,18 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
       connectorDeadUntil = 0;
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
+      if (path.startsWith('/status')) {
+        if (data.app !== 'printflow-connector') {
+          throw Object.assign(new Error('Ignoring non-PrintFlow connector.'), { status: 404 });
+        }
+        if (data.linked && data.server) {
+          let remoteOrigin = '';
+          try { remoteOrigin = new URL(data.server).origin; } catch {}
+          if (remoteOrigin && remoteOrigin !== location.origin) {
+            throw Object.assign(new Error('Connector is registered to a different platform.'), { status: 404 });
+          }
+        }
+      }
       return data;
     } catch (err) {
       if (err?.name === 'AbortError' && signal?.aborted) throw err;
@@ -289,7 +301,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
   if (!pc) {
     const installerUrl = connectorsData?.installerUrl;
     const ld = uiState.linkDetails;
-    const pairUri = ld ? `smartprint://pair?url=${encodeURIComponent(location.origin)}&token=${encodeURIComponent(ld.pairingToken)}` : '';
+    const pairUri = ld ? `printflow://pair?url=${encodeURIComponent(location.origin)}&token=${encodeURIComponent(ld.pairingToken)}` : '';
     return `
       <section class="panel pc-setup-guide">
         <div class="pc-setup-head">
@@ -300,7 +312,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             ${installerUrl ? `<a class="primary small" href="${escape(installerUrl)}" target="_blank" rel="noopener noreferrer">Download Installer (.exe)</a>` : ''}
-            <a class="${installerUrl ? 'secondary' : 'primary'} small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip" id="pc-download-connector">Download Connector (.zip)</a>
+            <a class="${installerUrl ? 'secondary' : 'primary'} small" href="/api/owner/connector/download" download="PrintFlow-Connector.zip" id="pc-download-connector">Download Connector (.zip)</a>
             <button type="button" class="secondary small" id="pc-generate-link-code">Link Installed PC</button>
             <button type="button" class="secondary small" id="pc-check-connector">${icon('refresh')} Retry Connection</button>
           </div>
@@ -348,7 +360,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
           <strong>Connector update available${latestVer ? ` (v${escape(latestVer)})` : ''}</strong>
           <p class="small muted" style="margin:2px 0 0;">${pc.linked && pc.bundleHash ? 'Your running connector will download and apply this update automatically on its next heartbeat.' : 'Download the latest connector package and restart start-connector.bat to update this PC.'}</p>
         </div>
-        <a class="secondary small" href="/api/owner/connector/download" download="SmartPrint-Connector.zip">Download Update (.zip)</a>
+        <a class="secondary small" href="/api/owner/connector/download" download="PrintFlow-Connector.zip">Download Update (.zip)</a>
       </div>
     `;
   }
@@ -384,7 +396,7 @@ function renderDiscoveryBar(pc, items, escape) {
       </div>
       <div class="pc-discovery-meta">
         <span>Last scan: <strong>${escape(lastScan)}</strong></span>
-        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline" role="status">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button> <a href="/api/owner/connector/download" download="SmartPrint-Connector.zip" class="link-btn">Download Connector</a></span>` : ''}
+        ${pc?.lastScanError || uiState.scanError ? `<span class="pc-error-inline" role="status">${icon('alert')} ${escape(uiState.scanError || pc.lastScanError)} <button type="button" class="link-btn" id="pc-retry-scan">Retry</button> <a href="/api/owner/connector/download" download="PrintFlow-Connector.zip" class="link-btn">Download Connector</a></span>` : ''}
       </div>
     </section>
   `;
@@ -799,7 +811,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     </section>
   `;
   const bodyHtml = `
-    ${container ? `<div style="display:flex;justify-content:flex-end;margin-bottom:12px;"><a class="secondary small" href="${downloadHref}" download="SmartPrint-Connector.zip">Download Connector (.zip)</a></div>` : `
+    ${container ? `<div style="display:flex;justify-content:flex-end;margin-bottom:12px;"><a class="secondary small" href="${downloadHref}" download="PrintFlow-Connector.zip">Download Connector (.zip)</a></div>` : `
     <div class="workhead">
       <div>
         <h1>Print Setup</h1>
@@ -810,7 +822,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     <details class="panel" ${hasConnectorSetup ? 'open' : ''}>
       <summary style="cursor:pointer;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:12px;">
         <span>Advanced: Windows Connector (Optional for multi-printer USB shops)</span>
-        <a class="secondary small" id="pc-adv-download" href="${downloadHref}" download="SmartPrint-Connector.zip">Download Connector (.zip)</a>
+        <a class="secondary small" id="pc-adv-download" href="${downloadHref}" download="PrintFlow-Connector.zip">Download Connector (.zip)</a>
       </summary>
       <div style="margin-top:16px;">
         ${renderOverview(allItems, pc, connEval, escape)}
