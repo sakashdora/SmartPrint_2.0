@@ -10,4 +10,10 @@
 8. [Vercel deployment and Windows shop setup](08-deployment-and-shop-setup.md)
 9. [Operations, backup and account recovery](09-operations-and-recovery.md)
 
+December 2026 printing update:
+
+- [System audit](audit-2026-12-system-audit.md)
+- [Printer connectivity](printer-connectivity.md)
+- [Release notes, test record and hardware checklist](release-2026-12-printing-update.md)
+
 Updated 23 October 2026 for Neon, Vercel, shop-PC processing and direct UPI/cash. These are editable product/engineering documents. Policy text requires operator review before public use.

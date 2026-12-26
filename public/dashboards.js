@@ -1,4 +1,5 @@
 import { icon } from './ui.js';
+import { printerName, renderSetup } from './print-actions.js';
 
 const attention = order => ['awaiting_payment', 'awaiting_confirmation', 'needs_review', 'payment_review', 'failed'].includes(order.status);
 
@@ -13,11 +14,17 @@ function tabs(items, selected, attribute) {
   </div>`;
 }
 
-function statusPill(status, badge) {
+function statusPill(status, badge, waiting = null) {
+  if (status === 'queued' && waiting) {
+    return `<span class="status-pill status-payment"><span class="status-dot"></span> Waiting for printer</span>`;
+  }
+  if (status === 'awaiting_confirmation') {
+    return `<span class="status-pill status-review">Check output</span>`;
+  }
   if (status === 'printing') {
     return `<span class="status-pill status-printing"><span class="status-dot"></span> Printing</span>`;
   }
-  if (status === 'needs_review' || status === 'awaiting_confirmation') {
+  if (status === 'needs_review') {
     return `<span class="status-pill status-review">Needs Review</span>`;
   }
   if (status === 'queued') {
@@ -48,6 +55,7 @@ function actions(order, money) {
     menuItems.push({ action: 'cancel', label: 'Cancel order', danger: true });
   } else if (order.status === 'queued') {
     primaryBtn = `<button class="primary btn-print-now" data-action="print-direct" data-id="${order.id}">${icon('printer')} Print Now</button>`;
+    menuItems.push({ action: 'reroute', label: 'Send to another printer' });
     menuItems.push({ action: 'start', label: 'Manual print' });
     if (!order.priority) menuItems.push({ action: 'priority', label: '⚡ Rush job' });
     menuItems.push({ action: 'document', label: 'Download PDF' });
@@ -56,9 +64,11 @@ function actions(order, money) {
     primaryBtn = `<button class="btn-confirm-output" data-action="complete" data-id="${order.id}">${icon('check')} Confirm Output</button>`;
     menuItems.push({ action: 'resolve-failed', label: 'Print failed / stop', danger: true });
     if (!order.automatic) menuItems.push({ action: 'document', label: 'Download PDF' });
-    menuItems.push({ action: 'cancel', label: 'Cancel order', danger: true });
+    // Once output is being checked the server refuses to cancel; stopping the print comes first.
+    if (order.status === 'printing') menuItems.push({ action: 'cancel', label: 'Cancel order', danger: true });
   } else if (order.status === 'failed') {
     primaryBtn = `<button class="primary btn-retry" data-action="retry" data-id="${order.id}">🔄 Retry Print</button>`;
+    menuItems.push({ action: 'retry-on', label: 'Retry on another printer' });
     menuItems.push({ action: 'cancel', label: 'Cancel order', danger: true });
     if (order.payment === 'paid') menuItems.push(order.method === 'online'
       ? { action: 'refund-online', label: 'Request refund', danger: true }
@@ -85,9 +95,18 @@ function actions(order, money) {
   `;
 }
 
-export function ownerDashboard({ view, head, store, orders, summary, devices, qr, printStation = null, payoutConfigured = true, filter, escape, money, time, badge, empty }) {
+// "printed by" or "aimed at" a printer; nothing when no printer is involved yet.
+function orderPrinter(order, escape) {
+  if (order.printer_name) return ` · ${escape(order.printer_name)}`;
+  if (order.target_printer_name) return ` · For ${escape(order.target_printer_name)}`;
+  return '';
+}
+
+export function ownerDashboard({ view, head, store, orders, summary, devices, qr, printStation = null, payoutConfigured = true, setup = null, filter, escape, money, time, badge, empty }) {
   const activeDevices = devices.filter(device => device.active);
-  const online = activeDevices.filter(device => device.heartbeat && Date.now() - Date.parse(device.heartbeat) < 180000);
+  // Ready means the printer can take a job now, not merely that its connector is running.
+  const online = activeDevices.filter(device => device.health?.claimable);
+  const connectorAlive = activeDevices.some(device => device.health?.connector_online);
   const filtered = orders.filter(order => filter === 'ready' ? order.status === 'queued' : filter === 'printing' ? order.status === 'printing' : filter === 'attention' ? attention(order) : filter === 'completed' ? order.status === 'completed' : true);
   const visible = view === 'owner' ? filtered.slice(0, 10) : filtered;
   const waitingUpi = orders.filter(order => order.status === 'awaiting_payment' && order.method === 'upi');
@@ -96,6 +115,10 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
   const printingCount = orders.filter(order => order.status === 'printing').length;
   const todayOrders = orders.filter(o => new Date(o.created).toDateString() === new Date().toDateString());
   const todayCount = todayOrders.length;
+  const startOfYesterday = new Date(); startOfYesterday.setHours(0, 0, 0, 0); startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+  const yesterdayCount = orders.filter(o => new Date(o.created).toDateString() === startOfYesterday.toDateString()).length;
+  // The list holds the latest 200 orders, so yesterday is only stated when the list reaches back that far.
+  const yesterdayKnown = orders.length < 200 || orders.some(o => new Date(o.created) < startOfYesterday);
   const autoPrintActive = typeof localStorage !== 'undefined' && localStorage.getItem('smartprint_autoprint') !== 'false';
 
   return `
@@ -129,8 +152,10 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
       </div>
     ` : ''}
 
-    ${!payoutConfigured ? `
-      <div class="attention-banner banner-pending" style="margin-bottom:14px;">
+    <div id="setup-checklist">${view === 'owner' ? renderSetup(setup, escape) : ''}</div>
+
+    ${!payoutConfigured && !(view === 'owner' && setup && !setup.finished) ? `
+      <div class="attention-banner banner-pending" id="payout-reminder" style="margin-bottom:14px;">
         ${icon('wallet')}
         <div style="flex:1;">
           <strong>Bank / UPI payout account not saved yet:</strong> Add your bank account (Account Number &amp; IFSC) or UPI ID so Admin can transfer your online payment earnings.
@@ -166,10 +191,10 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
         <div class="metric-card-icon-wrap icon-green">
           ${icon('printer')}
         </div>
-        <span class="metric-card-label">Printers online</span>
+        <span class="metric-card-label">Printers ready</span>
         <strong class="metric-card-value">${online.length ? `${online.length} of ${activeDevices.length}` : printStation?.emailReady ? 'Cloud Email' : printStation?.browserOnline ? 'Browser Live' : `0 of ${activeDevices.length}`}</strong>
-        <div class="metric-card-sub text-green">
-          <span class="status-dot dot-green"></span> <span>${online.length ? 'Connector active' : printStation?.emailReady ? 'Cloud Email-to-Print ready' : printStation?.browserOnline ? 'Browser Auto-Print Station active' : 'Open Print Setup'}</span>
+        <div class="metric-card-sub ${online.length || printStation?.ready || printStation?.browserOnline ? 'text-green' : ''}">
+          <span class="status-dot ${online.length || printStation?.browserOnline || printStation?.emailReady ? 'dot-green' : 'dot-amber'}"></span> <span>${online.length ? 'Taking jobs' : printStation?.emailReady ? 'Cloud Email-to-Print ready' : printStation?.browserOnline ? 'Browser Auto-Print Station active' : connectorAlive ? 'Check the printer' : activeDevices.length ? 'Shop computer is offline' : 'Connect a printer'}</span>
         </div>
       </div>
 
@@ -178,9 +203,9 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
           ${icon('trending')}
         </div>
         <span class="metric-card-label">Today's orders</span>
-        <strong class="metric-card-value">${todayCount || orders.length}</strong>
-        <div class="metric-card-sub text-green">
-          ${icon('trending')} <span>${todayCount > 0 ? '+12% from yesterday' : 'Today\'s total'}</span>
+        <strong class="metric-card-value">${todayCount}</strong>
+        <div class="metric-card-sub">
+          <span>${yesterdayKnown ? `Yesterday: ${yesterdayCount}` : 'Since midnight'}</span>
         </div>
       </div>
     </div>
@@ -217,7 +242,7 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
           let queuePosition = 0;
           const queueSequenceMap = new Map();
           for (const o of orders) {
-            if (['printing', 'awaiting_confirmation'].includes(o.status)) {
+            if (o.status === 'printing') {
               queueSequenceMap.set(o.id, { label: 'Printing', pillClass: 'seq-printing' });
             } else if (o.status === 'queued') {
               queuePosition++;
@@ -262,7 +287,7 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
                             ${escape(order.file_name || 'document.pdf')}
                           </div>
                           <div class="order-time-device">
-                            ${time(order.created)} · ${escape(order.printer_name || 'DCP-T820DW')}
+                            ${time(order.created)}${orderPrinter(order, escape)}
                           </div>
                         </div>
                       </div>
@@ -276,7 +301,8 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
                       <div class="amount-method">${escape(order.method.toUpperCase())}</div>
                     </td>
                     <td class="col-status">
-                      ${statusPill(order.status, badge)}
+                      ${statusPill(order.status, badge, order.waiting)}
+                      ${order.waiting ? `<div class="order-waiting-note">${escape(order.waiting.message)}</div>` : ''}
                     </td>
                     <td class="col-actions">
                       ${actions(order, money)}
@@ -306,9 +332,10 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
                     <span>${escape(order.file_name || 'document.pdf')}</span>
                   </div>
                   <div class="mobile-meta-row">
-                    <span>${time(order.created)} · ${escape(order.printer_name || 'DCP-T820DW')}</span>
-                    ${statusPill(order.status, badge)}
+                    <span>${time(order.created)}${orderPrinter(order, escape)}</span>
+                    ${statusPill(order.status, badge, order.waiting)}
                   </div>
+                  ${order.waiting ? `<div class="order-waiting-note">${escape(order.waiting.message)}</div>` : ''}
                   <div class="mobile-options-row">
                     ${order.options.color === 'bw' ? 'B&W' : 'Colour'} · ${order.options.copies} copy · ${order.options.duplex ? 'Both sides' : 'One-sided'} (${order.sheets} sh)
                   </div>
@@ -366,18 +393,18 @@ export function ownerDashboard({ view, head, store, orders, summary, devices, qr
             <a href="#printers" class="utility-header-link">Manage →</a>
           </div>
           <div class="utility-printers-list">
-            ${activeDevices.length ? activeDevices.slice(0, 3).map((device, idx) => {
+            ${activeDevices.length ? activeDevices.slice(0, 3).map(device => {
               const isDevOnline = online.includes(device);
               return `
                 <div class="printer-item-row">
                   <div class="printer-item-icon">${icon('printer')}</div>
                   <div class="printer-item-details">
-                    <strong class="printer-item-name">${escape(device.name)}</strong>
-                    <small class="printer-item-sub">${idx === 0 ? 'Main Printer' : 'Secondary Printer'}</small>
+                    <strong class="printer-item-name">${escape(printerName(device))}</strong>
+                    <small class="printer-item-sub">${[Number(device.is_default) ? 'Shop default' : '', device.machine_name].filter(Boolean).map(escape).join(' · ')}</small>
                   </div>
-                  <span class="printer-status-pill ${isDevOnline ? (device.is_paused ? 'is-paused' : 'is-online') : 'is-offline'}">
+                  <span class="printer-status-pill ${isDevOnline ? 'is-online' : device.is_paused ? 'is-paused' : 'is-offline'}" title="${escape(device.health?.label || '')}">
                     <span class="dot"></span>
-                    ${isDevOnline ? (device.is_paused ? 'Paused' : 'Online') : 'Offline'}
+                    ${isDevOnline ? 'Ready' : device.is_paused ? 'Paused' : device.health?.connector_online ? 'Needs attention' : 'Offline'}
                   </span>
                 </div>
               `;
@@ -653,7 +680,7 @@ export function adminDashboard({ view, shops, events, stats, fieldWorkers = [], 
           <div class="metric-card-icon-wrap icon-green">
             ${icon('shop')}
           </div>
-          <span class="trend-badge trend-green">${ordersToday > 0 ? `${ordersToday} today` : 'Active network'}</span>
+          <span class="trend-badge trend-green">${ordersToday} today</span>
         </div>
         <span class="metric-card-label">Registered shops</span>
         <strong class="metric-card-value">${totalShopsCount}</strong>
@@ -665,7 +692,7 @@ export function adminDashboard({ view, shops, events, stats, fieldWorkers = [], 
           <div class="metric-card-icon-wrap icon-blue">
             ${icon('users')}
           </div>
-          <span class="trend-badge trend-blue">${totalShopsCount ? `${activeShopsCount} / ${totalShopsCount} live` : 'Online'}</span>
+          <span class="trend-badge trend-blue">${totalShopsCount ? `${activeShopsCount} / ${totalShopsCount} live` : 'No shops yet'}</span>
         </div>
         <span class="metric-card-label">Active shops</span>
         <strong class="metric-card-value">${activeShopsCount}</strong>

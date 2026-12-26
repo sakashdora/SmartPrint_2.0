@@ -91,7 +91,10 @@ export function classifyConnection({ name = '', port = '', driver = '', shared =
   if (/^\\\\/.test(n) || /^\\\\/.test(p) || /point and print/i.test(driver)) {
     return { kind: 'shared', connectionType: 'Shared Network Printer', isWifi: true, isWired: false };
   }
-  if (/^(USB|DOT4|LPT|COM|BRUSB|EPUSB|CNUSB|CNBJNP[_-]?USB|MFPUSB|HPUSB)\d*/i.test(p) || /^HPUSB|usb/i.test(p) || /\busb\b/i.test(n)) {
+  if (/^BTH/i.test(p) || /bluetooth/i.test(`${n} ${p}`)) return { kind: 'bluetooth', connectionType: 'Bluetooth', isWifi: false, isWired: false };
+  // Windows gives a paired Bluetooth printer a COM port too, so a COM port alone does not say which it is.
+  if (/^COM\d+/i.test(p)) return { kind: 'serial', connectionType: 'Serial or Bluetooth (COM port)', isWifi: false, isWired: false };
+  if (/^(USB|DOT4|LPT|BRUSB|EPUSB|CNUSB|CNBJNP[_-]?USB|MFPUSB|HPUSB)\d*/i.test(p) || /^HPUSB|usb/i.test(p) || /\busb\b/i.test(n)) {
     return { kind: 'usb', connectionType: 'Wired USB Cable', isWifi: false, isWired: true };
   }
   if (/^(IP_|TCP|LPR|RAW)/i.test(p) || /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(p)) {

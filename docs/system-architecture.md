@@ -75,6 +75,8 @@ graph TB
 - `idempotency_keys` table guarantees that replayed submissions (e.g., duplicate clicks, network retries) safely return the original successful response without re-executing state transitions or generating duplicate transactions.
 
 ### D. Windows Print Agent Subsystem
+- **Routing and status:** `server/print-routing.js` decides which printer may take a job, why a job is waiting and when the owner is alerted. `server/printer-health.js` turns connector reports into one status. See [printer-connectivity.md](printer-connectivity.md).
+- **Setup checklist:** `server/shop-setup.js` works out each step from existing records and stores no progress of its own.
 - **Architecture:** Decoupled client application located in `connector/index.js` running natively on the shop's Windows PC.
 - **Authentication:** Authenticates to `/api/device/*` via a hashed pairing token stored in `%LOCALAPPDATA%\SmartPrintConnector\settings.json`.
 - **Durable Leases:** Claims jobs using atomic database transactions (`print_leases`). Leases have short expiry windows (180s) and automatic recovery if a connector process crashes.

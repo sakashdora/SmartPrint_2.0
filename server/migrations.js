@@ -327,6 +327,16 @@ export const migrations = [
       )`);
       await tx.query("UPDATE orders SET completed_at=COALESCE(deleted_at, created) WHERE status='completed' AND completed_at IS NULL");
     }
+  },
+  {
+    // Adds nullable columns only (created by the schema step). Undo: drop the three columns and the index; no data depends on them.
+    id: '0034_device_names_and_defaults',
+    description: 'Owner-chosen names for printers and computers, and the Windows default kept apart from the shop default',
+    async up(tx) {
+      await tx.query('SELECT display_name, os_default FROM devices LIMIT 1');
+      await tx.query('SELECT display_name FROM connectors LIMIT 1');
+      await tx.query("CREATE INDEX IF NOT EXISTS orders_queued_created ON orders(created) WHERE status='queued'");
+    }
   }
 ];
 

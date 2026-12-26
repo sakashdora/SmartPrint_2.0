@@ -12,7 +12,7 @@ import { startBridge, BRIDGE_PORT } from './local-bridge.js';
 import { classifyPrinterHealth } from '../server/printer-health.js';
 import { normalizeConfig, upsertPrinter, removePrinter, renamePrinter } from './config.js';
 import { createWorker } from './worker.js';
-import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress, tcpOpen } from './network-printer.js';
+import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress, discoverNetworkPrinters, tcpOpen } from './network-printer.js';
 import { createAutoUpdater } from './updater.js';
 
 const run = promisify(execFile);
@@ -60,7 +60,7 @@ export function loadConfig() {
 const saveConfig = cfg => writeFile(settingsPath, JSON.stringify(cfg, null, 2), 'utf8');
 
 let config = normalizeConfig(loadConfig());
-const CONNECTOR_VERSION = '3.2.0';
+const CONNECTOR_VERSION = '3.3.0';
 const machineName = hostname();
 const machineId = createHash('sha256').update(`${machineName}|${process.platform}|${process.arch}`).digest('hex').slice(0, 24);
 if (config.MachineId && config.MachineId !== machineId) {
@@ -262,11 +262,15 @@ async function collectLocalPrinters({ maxAge = 15000, includeVirtual = false } =
       if (p.isVirtual || p.windowsBlocking) return;
       const hostMatch = p.printerHostAddress || p.portName?.match(/^(?:IP_|TCP_)?(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/i)?.[1] || null;
       if (!hostMatch) return;
-      const res = await probePrinterAddress(hostMatch, { open: fastTcpOpen }).catch(() => null);
+      let res = await probePrinterAddress(hostMatch, { open: fastTcpOpen }).catch(() => null);
+      // A sleeping printer can miss the first quick try, so it gets a slower second one before it is called unreachable.
+      if (res?.reachable === false) res = await probePrinterAddress(hostMatch, { open: (host, portNum) => tcpOpen(host, portNum, 2500) }).catch(() => null);
+      if (res) p.networkReachable = res.reachable;
       if (res && res.reachable === false) {
+        const unreachable = classifyPrinterHealth(0, { networkReachable: false });
         p.status = 'Offline';
-        p.windowsState = 'offline';
-        p.windowsStateLabel = 'Network printer unreachable';
+        p.windowsState = unreachable.state;
+        p.windowsStateLabel = unreachable.label;
         p.windowsBlocking = true;
       }
     }));
@@ -323,13 +327,19 @@ async function scanAndReportLocalPrinters({ maxAge = 20000 } = {}) {
     let first = true;
     for (const worker of linked) {
       if (!worker.running || worker.authFailed || workers.get(keyOf(worker.name)) !== worker) continue;
-      const own = printers.find(p => p?.name && keyOf(p.name) === keyOf(worker.name));
+      let own = printers.find(p => p?.name && keyOf(p.name) === keyOf(worker.name));
+      // With one linked printer, jobs follow a reinstalled queue such as "HP LaserJet 1020 (Copy 1)", so report on that one.
+      if (!own && workers.size === 1 && lastScan.raw?.length) {
+        const follow = pickPrinter(worker.name, lastScan.raw).name;
+        own = follow ? printers.find(p => p?.name && keyOf(p.name) === keyOf(follow)) : undefined;
+      }
+      // "Not installed" is claimed only when Windows was actually read just now.
+      const installed = own ? true : lastScan.error ? null : false;
+      const networkReachable = typeof own?.networkReachable === 'boolean' ? own.networkReachable : null;
       const code = own ? (own.printerStatusCode ?? own.status ?? null) : null;
       const usbPresent = typeof own?.usbPresent === 'boolean' ? own.usbPresent : null;
       const workOffline = own?.workOffline === true;
-      const verdict = own?.windowsState === 'offline' && own?.windowsBlocking
-        ? { blocking: true, label: own.windowsStateLabel || 'Offline', state: 'offline' }
-        : classifyPrinterHealth(code, { usbPresent, workOffline });
+      const verdict = classifyPrinterHealth(code, { usbPresent, workOffline, networkReachable, installed });
       worker.health = { blocking: verdict.blocking, label: verdict.label, state: verdict.state, at: Date.now() };
       const caps = own?.verified ? { color: own.color, duplex: own.duplex, paperSizes: own.paperSizes, resolutionDpi: own.resolutionDpi } : null;
       const printerInfo = own ? {
@@ -343,7 +353,7 @@ async function scanAndReportLocalPrinters({ maxAge = 20000 } = {}) {
         method: 'POST',
         body: {
           printers: first ? printers : [],
-          health: { code, usbPresent, workOffline },
+          health: { code, usbPresent, workOffline, networkReachable, installed },
           connector: { id: connectorId, version: CONNECTOR_VERSION, machineName },
           ...(printerInfo ? { printerInfo } : {}),
           ...(caps ? { capabilities: caps } : {})
@@ -579,7 +589,9 @@ async function handleRelayCommand(cmd) {
     }).catch(() => { });
   };
   try {
-    if (cmd.type === 'scan') {
+    if (cmd.type === 'scan' && cmd.payload?.discover === true) {
+      await report(true, { result: { discovered: await discoverNetworkPrinters() } });
+    } else if (cmd.type === 'scan') {
       lastScan.at = 0;
       const list = await collectLocalPrinters({ maxAge: 0 });
       lastRelayScanAt = Date.now();
@@ -716,6 +728,7 @@ const bridgeTarget = {
     return driverCache.list.map(name => ({ name, manufacturer: detectManufacturer('', name) }));
   },
   probe: ({ ip }) => probePrinterAddress(ip),
+  discover: () => discoverNetworkPrinters(),
   addNetworkPrinter: async input => {
     const added = await addNetworkPrinter(input, { existingNames: (await getWindowsPrinters()).map(p => p.Name) });
     lastScan.at = 0; driverCache.at = 0;

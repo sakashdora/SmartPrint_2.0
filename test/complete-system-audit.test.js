@@ -97,7 +97,7 @@ test('Unified /workspace route and account status enforcement (active, suspended
   const wsRes = await fetch(base + '/workspace');
   assert.equal(wsRes.status, 200, '/workspace must route to public app entry');
   const wsHtml = await wsRes.text();
-  assert.match(wsHtml, /SmartPrint/i);
+  assert.match(wsHtml, /PrintFlow/i);
 
   // 2. Insert test accounts: active owner, suspended owner, disabled owner
   const adminId = 'admin-user-audit-1';

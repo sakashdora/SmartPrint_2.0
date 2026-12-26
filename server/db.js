@@ -149,6 +149,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
             ['shop_payout_requests', 'transferred_at', 'TEXT'],
             ['shop_payout_requests', 'transferred_by', 'TEXT'],
             ['connectors', 'token_hash', 'TEXT'],
+            ['connectors', 'display_name', 'TEXT'],
+            ['devices', 'display_name', 'TEXT'],
+            ['devices', 'os_default', 'INTEGER'],
             ['connectors', 'drivers_json', "TEXT DEFAULT '[]'"],
             ['connector_pairings', 'link_code', 'TEXT'],
             ['documents', 'object_key', 'TEXT'],
@@ -256,6 +259,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       try { sqlite.exec("ALTER TABLE devices ADD COLUMN paper_sizes TEXT DEFAULT '[]';"); } catch {}
       try { sqlite.exec("ALTER TABLE devices ADD COLUMN queue_jobs INTEGER DEFAULT 0;"); } catch {}
       try { sqlite.exec("ALTER TABLE orders ADD COLUMN target_device_id TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE devices ADD COLUMN display_name TEXT;"); } catch {}
+      try { sqlite.exec("ALTER TABLE devices ADD COLUMN os_default INTEGER;"); } catch {}
+      try { sqlite.exec("ALTER TABLE connectors ADD COLUMN display_name TEXT;"); } catch {}
       try { sqlite.exec("DROP INDEX IF EXISTS devices_shop_active_name;"); } catch {}
       try { sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1;"); } catch {}
       try { sqlite.exec("ALTER TABLE shop_payout_requests ADD COLUMN transfer_reference TEXT;"); } catch {}

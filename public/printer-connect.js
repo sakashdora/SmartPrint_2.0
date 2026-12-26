@@ -41,10 +41,13 @@ let uiState = {
   configPrinter: null,
   diagDeviceId: null,
   linkDetails: null,
+  selectedConnectorId: null,
+  discovery: null,
   testPrints: new Map()
 };
 
-async function runRelayCommand(api, connectorId, type, payload = {}, timeoutMs = 18000) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+export async function runRelayCommand(api, connectorId, type, payload = {}, timeoutMs = 18000) {
   const queued = await api(`/api/owner/connectors/${encodeURIComponent(connectorId)}/command`, {
     method: 'POST',
     body: { type, payload }
@@ -155,9 +158,9 @@ function resolvePrinterStatus(scanned, device, hasConflict) {
   if (device) {
     const h = device.health || {};
     if (!h.connector_online) {
-      if (!device.heartbeat) return { code: 'awaiting_heartbeat', label: 'Awaiting heartbeat', tone: 'info', blocking: true };
+      if (!device.heartbeat) return { code: 'awaiting_heartbeat', label: 'Connecting…', tone: 'info', blocking: true };
       if (scanned && scanned.windowsBlocking) return { code: scanned.windowsState || 'offline', label: scanned.windowsStateLabel || 'Windows Offline', tone: 'danger', blocking: true };
-      return { code: 'connector_offline', label: 'Connector offline', tone: 'warn', blocking: true };
+      return { code: 'connector_offline', label: 'Connector not running', tone: 'warn', blocking: true };
     }
     if (h.blocking) return { code: h.state || 'error', label: h.label || 'Needs attention', tone: 'danger', blocking: true };
     if (h.state === 'printing' || h.state === 'busy') return { code: h.state, label: h.label, tone: 'info', blocking: false };
@@ -171,7 +174,7 @@ function resolvePrinterStatus(scanned, device, hasConflict) {
   if (scanned) {
     if (hasConflict) return { code: 'conflict', label: 'Detected (other shop)', tone: 'neutral', blocking: false };
     if (scanned.windowsState === 'usb_missing') return { code: 'usb_missing', label: 'USB unplugged', tone: 'warn', blocking: true };
-    if (scanned.windowsBlocking) return { code: scanned.windowsState || 'offline', label: 'Windows offline', tone: 'warn', blocking: true };
+    if (scanned.windowsBlocking) return { code: scanned.windowsState || 'offline', label: scanned.windowsState === 'network_unreachable' ? 'Not answering on the network' : scanned.windowsState && scanned.windowsState !== 'offline' ? (scanned.windowsStateLabel || 'Needs attention') : 'Windows offline', tone: 'warn', blocking: true };
     if (scanned.windowsState === 'ready') return { code: 'detected_ready', label: 'Detected · Ready', tone: 'info', blocking: false };
     return { code: 'detected', label: 'Installed in Windows', tone: 'neutral', blocking: false };
   }
@@ -293,7 +296,7 @@ function renderOverview(items, pc, connEval, escape) {
   const totalDetected = items.filter(i => i.scanned).length;
   const connected = items.filter(i => i.device?.active);
   const readyCount = connected.filter(i => resolvePrinterStatus(i.scanned, i.device, connEval.hasConflict).code === 'ready').length;
-  const offlineCount = items.filter(i => ['offline', 'usb_missing', 'connector_offline'].includes(resolvePrinterStatus(i.scanned, i.device, connEval.hasConflict).code)).length;
+  const offlineCount = items.filter(i => ['offline', 'usb_missing', 'connector_offline', 'network_unreachable', 'driver_missing'].includes(resolvePrinterStatus(i.scanned, i.device, connEval.hasConflict).code)).length;
   const attentionCount = connected.filter(i => {
     const st = resolvePrinterStatus(i.scanned, i.device, connEval.hasConflict);
     return (st.blocking && st.code !== 'disconnected' && st.code !== 'awaiting_heartbeat') || i.device?.abilities?.has_mismatch;
@@ -313,7 +316,7 @@ function renderOverview(items, pc, connEval, escape) {
           <strong>${escape(connEval.statusLabel)}</strong>
         </div>
         <small class="muted pc-truncate" title="${escape(pc?.machineName || '')}">
-          ${pc ? `${escape(pc.machineName || 'Windows PC')} · v${escape(pc.connectorVersion || '3.1.1')}` : 'Run start-connector.bat'}
+          ${pc ? `${escape(pc.displayName || pc.machineName || 'Windows PC')}${pc.connectorVersion ? ` · v${escape(pc.connectorVersion)}` : ''}` : 'Run start-connector.bat'}
           · ${connEval.latestBeat ? `Heartbeat ${fmtTime(connEval.latestBeat)}` : 'No authenticated heartbeat yet'}
         </small>
       </div>
@@ -376,7 +379,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
   }
   const latestHash = connectorsData?.connectorBundleHash || null;
   const latestVer = connectorsData?.latestConnectorVersion || null;
-  const outdated = Boolean((latestHash && pc.bundleHash !== latestHash) || (latestVer && pc.connectorVersion && pc.connectorVersion !== latestVer));
+  const outdated = Boolean((latestHash && pc.bundleHash && pc.bundleHash !== latestHash) || (latestVer && pc.connectorVersion && pc.connectorVersion !== latestVer));
   if (outdated) {
     return `
       <div class="pc-banner" style="display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap;margin-bottom:16px;padding:12px 16px;border:1px solid var(--line,#e2e8f0);border-radius:10px;background:#f8fafc;">
@@ -434,14 +437,14 @@ function renderDiscoveryBar(pc, items, connEval, escape) {
 
 function renderShopConnectors(pc, connEval, devices, escape) {
   const list = connEval.activeShopConnectors || [];
-  if (!list.length || (!connEval.otherShopConnectors?.length && list.length <= 1)) return '';
+  if (!list.length) return '';
   const offlineOthers = list.filter(c => !(pc?.connectorId && c.id === pc.connectorId) && !c.online);
   return `
     <section class="panel" style="margin-bottom:18px;padding:14px 18px;" aria-label="Connected shop computers">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
-          <strong style="font-size:14px;">Connected Shop Systems (${list.length})</strong>
-          <p class="small muted" style="margin:2px 0 0;">Each Windows PC runs independently so your shop can scale across counters. Remove an offline or replaced PC if you switched hardware.</p>
+          <strong style="font-size:14px;">Shop computers (${list.length})</strong>
+          <p class="small muted" style="margin:2px 0 0;">Each computer prints on its own. Remove one you no longer use: its access stops at once.</p>
         </div>
         ${offlineOthers.length ? `<button type="button" class="danger small" id="pc-retire-offline-pcs">Remove All Offline PCs (${offlineOthers.length})</button>` : ''}
       </div>
@@ -453,13 +456,17 @@ function renderShopConnectors(pc, connEval, devices, escape) {
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line,#e2e8f0);border-radius:10px;background:#f8fafc;">
               <div style="min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  <strong style="font-size:13px;" class="pc-truncate">${escape(c.machine_name || 'Windows PC')}</strong>
-                  ${isThisPc ? '<span class="pc-badge pc-badge-info">This PC</span>' : ''}
+                  <strong style="font-size:13px;" class="pc-truncate" title="${escape(c.machine_name || '')}">${escape(c.display_name || c.machine_name || 'Windows PC')}</strong>
+                  ${isThisPc ? `<span class="pc-badge pc-badge-info">${pc.isCloudRelay ? 'Managing' : 'This PC'}</span>` : ''}
                   <span class="pc-badge ${c.online ? 'pc-badge-connected' : 'pc-badge-neutral'}">${c.online ? 'Online' : 'Offline'}</span>
                 </div>
                 <small class="muted">${count} ${count === 1 ? 'printer' : 'printers'} · ${c.last_heartbeat ? `Seen ${escape(fmtTime(c.last_heartbeat))}` : 'No heartbeat yet'}</small>
               </div>
-              ${!isThisPc ? `<button type="button" class="danger small" data-pc-release-conn="${escape(c.id)}" data-machine-name="${escape(c.machine_name || 'Windows PC')}">${c.online ? 'Remove PC' : 'Remove Dead PC'}</button>` : ''}
+              <div class="pc-computer-actions">
+                ${!isThisPc && c.online ? `<button type="button" class="secondary small" data-pc-manage="${escape(c.id)}">Manage</button>` : ''}
+                <button type="button" class="secondary small" data-pc-rename-conn="${escape(c.id)}" data-current="${escape(c.display_name || c.machine_name || 'Windows PC')}">Rename</button>
+                <button type="button" class="danger small" data-pc-release-conn="${escape(c.id)}" data-machine-name="${escape(c.display_name || c.machine_name || 'Windows PC')}">Remove</button>
+              </div>
             </div>
           `;
         }).join('')}
@@ -472,7 +479,8 @@ function renderPrinterCard(item, pc, connEval, escape) {
   const { key, name, scanned, device, otherPcDevice, link, isRemotePc } = item;
   const st = resolvePrinterStatus(scanned, device, connEval.hasConflict);
   const connected = Boolean(device?.active);
-  const isDefault = Boolean(device?.is_default || scanned?.isDefault);
+  const isDefault = Boolean(connected && Number(device?.is_default));
+  const windowsDefault = scanned ? Boolean(scanned.isDefault) : Boolean(Number(device?.os_default));
   const driver = scanned?.driverName || device?.driver_name || 'Windows driver';
   const port = scanned?.portName || device?.port_name || 'Unknown';
   const maker = scanned?.manufacturer || device?.manufacturer || 'Other';
@@ -488,11 +496,13 @@ function renderPrinterCard(item, pc, connEval, escape) {
       <div class="pc-card-head">
         <div class="pc-card-icon">${icon('printer')}</div>
         <div class="pc-card-title-wrap">
-          <h3 class="pc-card-title" title="${escape(name)}">${escape(name)}</h3>
+          <h3 class="pc-card-title" title="${escape(name)}">${escape(device?.display_name || name)}</h3>
+          ${device?.display_name ? `<small class="muted pc-truncate">${escape(name)}</small>` : ''}
           <div class="pc-card-badges">
-            ${isDefault ? '<span class="pc-badge pc-badge-default">Default</span>' : ''}
+            ${isDefault ? '<span class="pc-badge pc-badge-default">Shop default</span>' : ''}
+            ${windowsDefault ? '<span class="pc-badge pc-badge-neutral">Windows default</span>' : ''}
             <span class="pc-badge pc-badge-${connected ? 'connected' : 'neutral'}">${connected ? 'Connected' : 'Not connected'}</span>
-            ${showPcTag ? `<span class="pc-badge pc-badge-info">${isRemotePc ? escape(device.machine_name || 'Other PC') : 'This PC'}</span>` : ''}
+            ${showPcTag ? `<span class="pc-badge pc-badge-info">${isRemotePc ? escape(device.machine_name || 'Other PC') : pc?.isCloudRelay ? escape(pc.displayName || pc.machineName || 'Shop PC') : 'This PC'}</span>` : ''}
           </div>
         </div>
         <span class="pc-status-pill pc-status-${st.tone}">${escape(st.label)}</span>
@@ -548,7 +558,8 @@ function renderConfigModal(allItems, escape) {
   const currentDuplex = device ? Number(device.duplex) === 1 : Boolean(scanned?.duplex);
   const papers = (scanned?.paperSizes?.length ? scanned.paperSizes : device?.paper_sizes) || [];
   const dpi = scanned?.resolutionDpi || device?.resolution_dpi;
-  const isDefault = Boolean(device?.is_default || scanned?.isDefault);
+  const isDefault = Boolean(Number(device?.is_default));
+  const windowsDefault = scanned ? Boolean(scanned.isDefault) : Boolean(Number(device?.os_default));
 
   return `
     <div class="pc-modal-backdrop" id="pc-config-backdrop">
@@ -571,6 +582,7 @@ function renderConfigModal(allItems, escape) {
           </div>
           <hr class="pc-divider">
           <form id="pc-config-form">
+            ${device?.active ? `<label class="field">Name in PrintFlow<input name="displayName" maxlength="60" value="${escape(device.display_name || '')}" placeholder="${escape(name)}"></label>` : ''}
             <div class="pc-form-row">
               <label class="field">Colour Capability
                 <select name="color" ${!device?.active ? 'disabled' : ''}>
@@ -590,7 +602,8 @@ function renderConfigModal(allItems, escape) {
                 <label class="pc-checkbox"><input type="checkbox" name="paused" ${device.is_paused ? 'checked' : ''}> Pause this printer in PrintFlow shop queue</label>
               </div>
               <div class="pc-modal-actions">
-                ${!isDefault ? `<button type="button" class="secondary small" id="pc-cfg-default" data-id="${device.id}" data-name="${escape(name)}">Set as Default</button>` : ''}
+                ${!isDefault ? `<button type="button" class="secondary small" id="pc-cfg-default" data-id="${device.id}" data-name="${escape(name)}">Set as shop default</button>` : ''}
+                ${!windowsDefault && item.isLocal ? `<button type="button" class="secondary small" id="pc-cfg-os-default" data-name="${escape(name)}">Set as Windows default</button>` : ''}
                 ${device.abilities?.source === 'owner' ? `<button type="button" class="secondary small" id="pc-cfg-sync">Reset to Driver</button>` : ''}
                 <button type="submit" class="primary small">Save Configuration</button>
               </div>
@@ -600,6 +613,12 @@ function renderConfigModal(allItems, escape) {
       </div>
     </div>
   `;
+}
+
+function renderDiscovery(found, escape) {
+  if (!found) return '';
+  if (!found.printers.length) return `<p class="muted small">${found.checked ? `No printer answered (${found.checked} addresses checked on ${escape(found.networks.join(', '))}). Check that the printer is on and on the same network.` : 'This computer is not on a private shop network.'}</p>`;
+  return `<ul>${found.printers.map(p => `<li><button type="button" class="link-btn" data-found-ip="${escape(p.ip)}" data-found-model="${escape(p.model || '')}">${escape(p.ip)}</button> <span class="muted small">${escape(p.model || 'Model not given')} · ${escape(p.ports.join(', '))}</span></li>`).join('')}</ul>`;
 }
 
 function renderNetworkModal(pc, escape) {
@@ -617,7 +636,9 @@ function renderNetworkModal(pc, escape) {
           <button type="button" class="icon-button" id="pc-close-net" aria-label="Close">${icon('cross')}</button>
         </div>
         <form id="add-network-printer" class="pc-modal-body" autocomplete="off" novalidate>
-          <p class="muted small">Enter the printer's local IP address (e.g. <code>192.168.1.50</code>) and choose its installed Windows driver.</p>
+          <p class="muted small">Find printers on the network of <strong>${escape(pc.displayName || pc.machineName || 'the shop PC')}</strong>, or type the address from the printer's network menu. Its driver must already be installed in Windows.</p>
+          <button type="button" class="secondary small" id="pc-discover">${icon('search')} Find printers</button>
+          <div id="pc-discover-result" class="pc-discover-result" role="status" aria-live="polite">${renderDiscovery(uiState.discovery, escape)}</div>
           <label class="field">Printer IP Address<input name="ip" required placeholder="192.168.1.50" inputmode="decimal" maxlength="15"></label>
           <label class="field">Installed Windows Driver
             <select name="driver" required ${drivers.length ? '' : 'disabled'}>
@@ -651,8 +672,12 @@ function renderDiagnosticsModal(diag, escape) {
         </div>
         <div class="pc-modal-body">
           <div class="pc-detail-grid">
-            <div><span>Health State</span><strong>${escape(diag.health?.label || 'Unknown')}</strong></div>
-            <div><span>Spooler Flags</span><strong>${escape(diag.health?.detail || 'None')}</strong></div>
+            <div><span>Overall</span><strong>${escape(diag.health?.label || 'Unknown')}</strong></div>
+            <div><span>1. Connector on the PC</span><strong>${diag.health?.connector_online ? 'Running' : 'Not running'}</strong></div>
+            <div><span>2. Printer in Windows</span><strong>${!diag.health?.checked_at ? 'Not reported yet' : diag.health.state === 'driver_missing' ? 'Not installed' : 'Installed'}</strong></div>
+            <div><span>3. Network connection</span><strong>${diag.health?.state === 'network_unreachable' ? 'Not answering' : /network|wi-?fi|tcp|ethernet/i.test(diag.connection_type || '') ? 'No fault reported' : 'Not a network printer'}</strong></div>
+            <div><span>4. Paper output</span><strong>Confirmed by you for each job</strong></div>
+            <div><span>Windows details</span><strong>${escape(diag.health?.detail || 'None')}</strong></div>
             <div><span>Connector ID</span><strong>${escape(diag.connector_id || '—')}</strong></div>
             <div><span>Machine / Version</span><strong>${escape(diag.machine_name || '—')} (${escape(diag.connector_version || '—')})</strong></div>
             <div><span>Last Heartbeat</span><strong>${escape(fmtTime(diag.heartbeat))}</strong></div>
@@ -710,7 +735,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
   };
   try {
     const bundleUrl = freshScan ? '/api/owner/printers/bundle?fresh=1' : '/api/owner/printers/bundle';
-    const pcPromise = connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', {
+    // Managing another computer goes through the cloud, even when this PC runs a connector of its own.
+    const pcPromise = uiState.selectedConnectorId ? Promise.resolve(null) : connectorCall(freshScan ? '/status?fresh=1&drivers=1' : '/status?drivers=1', {
       timeout: freshScan ? 45000 : 500,
       signal,
       skipCooldown: freshScan
@@ -745,7 +771,9 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     connectorsData = bundle?.connectorsData || null;
     station = bundle?.station || null;
     if (nav?.isStale?.()) return;
-    const relayConn = (connectorsData?.connectors || []).find(c => c.status === 'active' && c.online) || null;
+    const onlineConns = (connectorsData?.connectors || []).filter(c => c.status === 'active' && c.online);
+    const relayConn = onlineConns.find(c => c.id === uiState.selectedConnectorId) || onlineConns[0] || null;
+    if (uiState.selectedConnectorId && relayConn?.id !== uiState.selectedConnectorId) uiState.selectedConnectorId = null;
     if (!pc && relayConn) {
       if (freshScan) {
         const scanOut = await runRelayCommand(api, relayConn.id, 'scan', { fresh: true, autoConnect: autoConnectOnThisScan && uiState.autoConnect }).catch(() => ({}));
@@ -764,6 +792,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
         connectorVersion: relayConn.version,
         machineId: relayConn.machine_id,
         machineName: relayConn.machine_name,
+        displayName: relayConn.display_name,
         shopId: connectorsData?.shop?.id || null,
         shopName: connectorsData?.shop?.name || null,
         lastHeartbeatAt: relayConn.last_heartbeat,
@@ -773,7 +802,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
         needsRelink: false,
         linkedHere: true,
         server: location.origin,
-        printers: (reported || []).filter(p => !p.connectorId || p.connectorId === relayConn.id),
+        // Unattributed entries are only a fallback: they may belong to another computer.
+        printers: (own => own.length ? own : (reported || []).filter(p => !p.connectorId))((reported || []).filter(p => p.connectorId === relayConn.id)),
         drivers: relayConn.drivers || [],
         linkedPrinters: devices.filter(d => d.active && d.connector_id === relayConn.id).map(d => ({ name: d.name, authFailed: false }))
       };
@@ -1243,10 +1273,28 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     await rerender({ refresh: true });
   };
 
+  document.querySelectorAll('[data-pc-manage]').forEach(btn => btn.onclick = () => {
+    btn.disabled = true;
+    btn.textContent = 'Opening…';
+    uiState.selectedConnectorId = btn.dataset.pcManage;
+    uiState.discovery = null;
+    return rerender({ refresh: true });
+  });
+  document.querySelectorAll('[data-pc-rename-conn]').forEach(btn => btn.onclick = async () => {
+    const next = prompt('Name for this computer (for example: Front counter). Leave empty to use its Windows name.', btn.dataset.current || '');
+    if (next === null) return;
+    btn.disabled = true;
+    try {
+      await api(`/api/owner/connectors/${encodeURIComponent(btn.dataset.pcRenameConn)}`, { method: 'PATCH', body: { displayName: next } });
+      notify('Computer renamed.');
+    } catch (err) { notify(err.message); }
+    await rerender({ refresh: true });
+  });
+
   document.querySelectorAll('[data-pc-release-conn]').forEach(btn => btn.onclick = async () => {
     const connId = btn.dataset.pcReleaseConn;
     const machine = btn.dataset.machineName || 'that PC';
-    if (!confirm(`Disconnect "${machine}" and its printers from ${connEval.shop?.name || 'this shop'}?`)) return;
+    if (!confirm(`Remove "${machine}" and its printers from ${connEval.shop?.name || 'this shop'}? It stops printing at once and must be linked again to come back.`)) return;
     btn.disabled = true; btn.textContent = 'Removing…';
     uiState.busy = true;
     try {
@@ -1351,9 +1399,16 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
       const { id, name } = e.currentTarget.dataset;
       try {
         await api(`/api/owner/devices/${id}/default`, { method: 'POST' });
-        if (pc?.isCloudRelay) await runRelayCommand(api, pc.connectorId, 'set-default', { printer: name }).catch(() => { });
-        else if (pc) await connectorCall('/set-default', { method: 'POST', body: { printer: name } }).catch(() => { });
-        notify(`${name} set as default printer.`);
+        notify(`${name} is now the shop default. It takes jobs first when it is ready.`);
+        uiState.configPrinter = null; rerender({ refresh: true });
+      } catch (err) { notify(err.message); }
+    });
+    document.querySelector('#pc-cfg-os-default')?.addEventListener('click', async e => {
+      const { name } = e.currentTarget.dataset;
+      try {
+        if (pc?.isCloudRelay) await runRelayCommand(api, pc.connectorId, 'set-default', { printer: name });
+        else await connectorCall('/set-default', { method: 'POST', body: { printer: name } });
+        notify(`${name} is now the Windows default on this computer.`);
         uiState.configPrinter = null; rerender({ refresh: true });
       } catch (err) { notify(err.message); }
     });
@@ -1373,6 +1428,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
           method: 'PATCH',
           body: { color: fd.get('color') === 'true', duplex: fd.get('duplex') === 'true' }
         });
+        const label = String(fd.get('displayName') ?? '').trim();
+        if (label !== (dev.display_name || '')) await api(`/api/owner/devices/${dev.id}`, { method: 'PATCH', body: { displayName: label } });
         const wantPaused = fd.get('paused') === 'on';
         if (wantPaused !== Boolean(dev.is_paused)) {
           await api(`/api/owner/devices/${dev.id}/pause`, { method: 'POST' });
@@ -1398,8 +1455,36 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     const showNet = (msg, ok = false) => {
       resBox.innerHTML = `<p class="${ok ? 'network-ok' : 'network-error'}">${escape(msg)}</p>`;
     };
+    const foundBox = netForm.querySelector('#pc-discover-result');
+    const bindFound = () => foundBox.querySelectorAll('[data-found-ip]').forEach(b => b.onclick = () => {
+      netForm.elements.ip.value = b.dataset.foundIp;
+      // Suggest the installed driver that names this model; the owner still confirms it.
+      const model = b.dataset.foundModel.toLowerCase().split(/[^a-z0-9]+/).filter(t => /\d/.test(t));
+      const driver = model.length ? [...netForm.elements.driver.options].find(o => o.value && model.every(t => o.value.toLowerCase().includes(t))) : null;
+      if (driver) netForm.elements.driver.value = driver.value;
+      netForm.elements.driver.focus();
+    });
+    bindFound();
+    netForm.querySelector('#pc-discover').onclick = async e => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      foundBox.innerHTML = '<p class="muted small">Searching the shop network. This takes up to 30 seconds…</p>';
+      uiState.busy = true;
+      try {
+        const out = pc.isCloudRelay ? (await runRelayCommand(api, pc.connectorId, 'scan', { discover: true }, 60000)).discovered : await connectorCall('/discover', { method: 'POST', timeout: 60000 });
+        if (!out?.printers) throw new Error('Update the connector on this computer to search the network.');
+        uiState.discovery = out;
+        foundBox.innerHTML = renderDiscovery(out, escape);
+        bindFound();
+      } catch (err) {
+        foundBox.innerHTML = `<p class="network-error">${escape(err.status === 404 ? 'Update the connector on this computer to search the network.' : err.message)}</p>`;
+      } finally {
+        uiState.busy = false;
+        btn.disabled = false;
+      }
+    };
     netForm.querySelector('#probe-printer').onclick = async () => {
-      if (pc?.isCloudRelay) { showNet('IP probe requires running this page on the shop PC, or enter the printer IP and submit directly.', true); return; }
+      if (pc?.isCloudRelay) { showNet('This test only works on the shop PC itself. Use Find printers, or add the printer directly.'); return; }
       const ip = new FormData(netForm).get('ip');
       showNet('Testing connection…', true);
       try {
