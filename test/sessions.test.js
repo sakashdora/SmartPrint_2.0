@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { boot, PASSWORD } from './helpers/edu.js';
 
 const login = (ctx, email, agent = 'TestBrowser/1') => ctx.call('/api/auth/login', { method: 'POST', body: { email, password: PASSWORD }, headers: { 'User-Agent': agent } });
-const ageSession = (ctx, cookie, minutes) => ctx.db.query('UPDATE sessions SET last_seen=$1', [new Date(Date.now() - minutes * 60000).toISOString()]).then(() => cookie);
+// On PostgreSQL the server remembers a sign-in for 4.5 seconds. Real idle time always outlasts that; this shortcut
+// writes straight to the database, so it has to wait until the remembered copy is gone.
+const ageSession = async (ctx, cookie, minutes) => {
+  if (ctx.db.kind?.includes('PostgreSQL')) await new Promise(resolve => setTimeout(resolve, 4700));
+  await ctx.db.query('UPDATE sessions SET last_seen=$1', [new Date(Date.now() - minutes * 60000).toISOString()]);
+  return cookie;
+};
 
 test('a signed-in person can list their sessions and sign out their other devices', async t => {
   const ctx = await boot(t);
