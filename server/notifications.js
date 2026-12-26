@@ -36,7 +36,30 @@ export function removeOrderClient(orderId, res) {
   }
 }
 
-export function notifyOrderUpdate(orderId, payload = {}) {
+// Tells the shop's open pages that something changed, so they reload now instead of at the next poll.
+const shopChangeListeners = new Set();
+export const onShopChange = listener => { shopChangeListeners.add(listener); return () => shopChangeListeners.delete(listener); };
+export function notifyShopChange(shopId, payload = {}) {
+  // Cached answers are dropped first, so the page that reloads because of this message gets the new state.
+  if (shopId) for (const listener of shopChangeListeners) listener(shopId);
+  const clients = shopId && shopClients.get(shopId);
+  if (!clients) return;
+  for (const client of clients) {
+    try { client.write(`event: change\ndata: ${JSON.stringify(payload)}\n\n`); } catch { clients.delete(client); }
+  }
+}
+
+// A printer went down or came back: customers waiting at that shop see it at once. They are told only that
+// something changed, never which printer or why.
+export function notifyPrinterChange(shopId) {
+  notifyShopChange(shopId, { printers: true });
+  for (const [orderId, clients] of orderClients) {
+    if ([...clients].some(c => c.shopId === shopId)) notifyOrderUpdate(orderId, {});
+  }
+}
+
+export function notifyOrderUpdate(orderId, payload = {}, shopId = null) {
+  if (shopId) notifyShopChange(shopId, { orderId, status: payload.status });
   if (!orderId || !orderClients.has(orderId)) return;
   const clients = orderClients.get(orderId);
   const sseMessage = `event: order\ndata: ${JSON.stringify({ id: orderId, ...payload })}\n\n`;
@@ -107,7 +130,7 @@ export function notificationRoutes(app, { db, ownerShop, requireRole, onStationP
 
   app.get('/api/orders/:id/stream', async (req, res) => {
     const rawToken = req.headers.authorization?.replace(/^Bearer /, '') ?? '';
-    const [order] = await db.query('SELECT id, status, payment, deleted_at FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(rawToken)]);
+    const [order] = await db.query('SELECT id, shop_id, status, payment, deleted_at FROM orders WHERE id=$1 AND token=$2', [req.params.id, digest(rawToken)]);
     if (!order) throw fail(404, 'Order not found. Use your private receipt.');
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -116,6 +139,7 @@ export function notificationRoutes(app, { db, ownerShop, requireRole, onStationP
       'X-Accel-Buffering': 'no'
     });
     res.flushHeaders?.();
+    res.shopId = order.shop_id;
     addOrderClient(order.id, res);
     res.write(`event: connected\ndata: ${JSON.stringify({ id: order.id, status: order.status, payment: order.payment })}\n\n`);
     const interval = setInterval(() => {

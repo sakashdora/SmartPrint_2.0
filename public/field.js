@@ -470,7 +470,7 @@ export async function fieldPage({ view, shopId, api, workspace, workspacePending
         key: orderData.key,
         amount: orderData.amount,
         currency: orderData.currency || 'INR',
-        name: `SmartPrint · ${shop.name}`,
+        name: shop.name,
         description: 'Field Setup ₹1 Verification',
         order_id: orderData.order_id,
         handler: async response => {

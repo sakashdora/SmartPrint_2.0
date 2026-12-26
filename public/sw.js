@@ -1,5 +1,5 @@
 // PrintFlow by ASSETMAGNETS Mobile Web App Service Worker
-const CACHE_NAME = 'printflow-pwa-v10';
+const CACHE_NAME = 'printflow-pwa-v11';
 const CODE_ASSET_RE = /\.(?:m?js|css)(\?.*)?$/i;
 const STATIC_ASSET_RE = /\.(?:png|jpg|jpeg|svg|webp|ico|woff2?|wasm)(\?.*)?$/i;
 
@@ -100,9 +100,9 @@ self.addEventListener('push', event => {
   if (!event.data) return;
   try {
     const data = event.data.json();
-    const title = data.title || 'SmartPrint Update';
+    const title = data.title || 'Print order update';
     const options = {
-      body: data.body || 'You have an update on SmartPrint.',
+      body: data.body || 'Your print order has an update.',
       icon: '/logo.png',
       badge: '/logo.png',
       vibrate: [200, 100, 200],

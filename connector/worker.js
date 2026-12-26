@@ -1,6 +1,28 @@
 import { writeFile, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+
+// Asks Windows not to go to sleep by itself while printers are linked, so paid jobs print with every browser tab
+// closed. The screen may still turn off, and closing a laptop lid or choosing Sleep still works. Windows drops the
+// request when the helper ends, and the helper ends with the connector.
+// (It lives in this file because installed connectors refuse an update that contains a file they do not know.)
+export const KEEP_AWAKE_SCRIPT = "$k = Add-Type -PassThru -Name Power -Namespace Connector -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint flags);'; while (Get-Process -Id $env:CONNECTOR_PID -ErrorAction SilentlyContinue) { [void]$k::SetThreadExecutionState([uint32]2147483649); Start-Sleep -Seconds 20 }";
+export function createKeepAwake({ spawnImpl = spawn, windows = process.platform === 'win32' && process.env.PRINTFLOW_ALLOW_SLEEP !== '1', log = () => {} } = {}) {
+  let child = null;
+  return {
+    // Call it as often as you like: it starts the helper once, and again if the helper died.
+    set(on) {
+      if (!windows || Boolean(child) === Boolean(on)) return;
+      if (!on) { const old = child; child = null; old.kill(); return; }
+      const started = child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', KEEP_AWAKE_SCRIPT], { windowsHide: true, stdio: 'ignore', env: { ...process.env, CONNECTOR_PID: String(process.pid) } });
+      const gone = () => { if (child === started) child = null; };
+      started.on('error', error => { log(`[Power] Could not keep this PC awake: ${error.message}`); gone(); });
+      started.on('exit', gone);
+      started.unref?.();
+    }
+  };
+}
 
 // One worker serves ONE printer: its own device key, heartbeat and claim loop. A PC with several printers runs several
 // workers side by side, so jobs for different printers print at the same time and one printer's fault or offline state
@@ -11,7 +33,7 @@ import { createHash } from 'node:crypto';
 //     getHealth() -> { blocking, label, at } | null              what Windows last said about this printer
 //     refreshToken() -> string | null                            the current key for this printer from settings.json
 export function createWorker({ name, token, getBase, root, print, getHealth = () => null, refreshToken = () => null, onHeartbeat = () => {}, log = () => {}, fetchImpl = fetch, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
-  const worker = { name, token, authFailed: false, running: false, lastJobAt: 0, lastHeartbeatAt: 0 };
+  const worker = { name, token, authFailed: false, running: false, stopping: false, lastJobAt: 0, lastHeartbeatAt: 0 };
 
   async function request(path, { method = 'GET', body, lease, binary, range } = {}) {
     const response = await fetchImpl(new URL(path, getBase()), {
@@ -34,15 +56,28 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
         } else if (!worker.authFailed) {
           // Logged once, not on every poll.
           worker.authFailed = true;
-          log(`[${name}] The server rejected this printer's device key (401): it was disconnected or linked again elsewhere. Open SmartPrint > Printers on this PC and click Connect to link it again.`);
+          log(`[${name}] The server rejected this printer's device key (401): it was disconnected or linked again elsewhere. Open the Printers page on this PC and click Connect to link it again.`);
         }
       }
-      const error = new Error(`SmartPrint request failed (${response.status} on ${path}).`);
+      const error = new Error(`Server request failed (${response.status} on ${path}).`);
       error.status = response.status;
       throw error;
     }
     if (worker.authFailed) { worker.authFailed = false; log(`[${name}] Device key accepted again.`); }
     return binary ? { bytes: Buffer.from(await response.arrayBuffer()), range: response.headers.get('Content-Range') } : response.json();
+  }
+
+  // Repeats a call over a dropped connection or a restarting server. A real refusal (4xx) is final at once.
+  async function persist(call, { tries = 4, maxMs = Infinity } = {}) {
+    const started = Date.now();
+    for (let attempt = 1; ; attempt++) {
+      try { return await call(); }
+      catch (error) {
+        const temporary = !error.status || error.status >= 500 || error.status === 408 || error.status === 429;
+        if (!temporary || attempt >= tries || worker.stopping || Date.now() - started >= maxMs) throw error;
+        await sleep(Math.min(15000, 500 * 2 ** attempt));
+      }
+    }
   }
 
   async function printJob(job) {
@@ -66,7 +101,8 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
       const chunks = [];
       let start = 0, total;
       do {
-        const result = await request(`/api/device/jobs/${job.id}/document`, { binary: true, lease: job.token, range: `bytes=${start}-${start + 1048575}` });
+        const range = `bytes=${start}-${start + 1048575}`;
+        const result = await persist(() => request(`/api/device/jobs/${job.id}/document`, { binary: true, lease: job.token, range }));
         chunks.push(result.bytes);
         total = Number(result.range?.split('/')[1] || result.bytes.length);
         start += result.bytes.length;
@@ -77,17 +113,23 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
       await writeFile(path, bytes, { mode: 0o600 });
       // Durable record before the printer is touched: a crash after this point can never reprint the job.
       await writeFile(journal, JSON.stringify({ id: job.id, attempt: job.attempt || 1, printer: name, sha256: createHash('sha256').update(bytes).digest('hex'), submitted: new Date().toISOString() }), { flag: 'w', mode: 0o600 });
-      await request(`/api/device/jobs/${job.id}/events`, { method: 'POST', lease: job.token, body: { event: 'submitted' } });
+      await persist(() => request(`/api/device/jobs/${job.id}/events`, { method: 'POST', lease: job.token, body: { event: 'submitted' } }));
       log(`    [${name}] Sending to the printer...`);
       const result = await print({ pdfPath: path, printerName: name, options: job.options });
-      await request(`/api/device/jobs/${job.id}/events`, { method: 'POST', lease: job.token, body: { event: 'awaiting_confirmation' } });
-      log(`✓ [${name}] Job #${short} sent to the printer (${result?.method ?? 'spooler'}). Confirm the physical output in SmartPrint.`);
       worker.lastJobAt = Date.now();
+      // The printer has the job. Whatever happens to the network now, this must never be reported as a failed print:
+      // the owner would print it a second time. If the server stays away, its own time limit asks the owner to check.
+      try {
+        await persist(() => request(`/api/device/jobs/${job.id}/events`, { method: 'POST', lease: job.token, body: { event: 'awaiting_confirmation' } }), { tries: Infinity, maxMs: 8 * 60000 });
+        log(`✓ [${name}] Job #${short} sent to the printer (${result?.method ?? 'spooler'}). Confirm the physical output on the Orders page.`);
+      } catch (error) {
+        log(`! [${name}] Job #${short} went to the printer, but the server could not be told (${error.message}). Check the output before printing it again.`);
+      }
       return 'printed';
     } catch (error) {
       log(`! [${name}] Failed to submit job #${short}: ${error.message}`);
       await unlink(journal).catch(() => {});
-      await request(`/api/device/jobs/${job.id}/events`, { method: 'POST', lease: job.token, body: { event: 'failed', error: error.message } }).catch(() => {});
+      await persist(() => request(`/api/device/jobs/${job.id}/events`, { method: 'POST', lease: job.token, body: { event: 'failed', error: error.message } })).catch(() => {});
       return 'failed';
     } finally {
       await unlink(path).catch(() => {});
@@ -137,13 +179,13 @@ export function createWorker({ name, token, getBase, root, print, getHealth = ()
     },
     start() {
       if (worker.running) return worker.done;
-      worker.running = true;
+      worker.running = true; worker.stopping = false;
       beat = setInterval(() => { worker.heartbeat().catch(error => { if (error.status !== 401) log(`[${name}] Heartbeat warning: ${error.message}`); }); }, 25000);
       beat.unref?.();
       worker.done = loop();
       return worker.done;
     },
-    async stop() { worker.running = false; clearInterval(beat); await worker.done?.catch(() => {}); }
+    async stop() { worker.running = false; worker.stopping = true; clearInterval(beat); await worker.done?.catch(() => {}); }
   });
   return worker;
 }

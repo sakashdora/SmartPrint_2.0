@@ -151,7 +151,7 @@ export async function downloadQrPoster(shop, qr) {
   }
 
   // Footer brand
-  text('Powered by SmartPrint  •  Scan. Set. Print.', 2060, 26, '#94a3b8', 600);
+  text('Scan. Set. Print.', 2060, 26, '#94a3b8', 600);
 
   const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
   if (!blob) throw new Error('Could not create the QR poster. Please try again.');

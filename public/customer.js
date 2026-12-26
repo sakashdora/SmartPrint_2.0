@@ -981,14 +981,16 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
       capabilitiesApplied = true;
       setNote('[name=color][value=color]', '.option-color-group', 'can', has && shop.colorAvailable === false ? 'This shop prints in black &amp; white only.' : '', { disable: has && shop.colorAvailable === false });
       setNote('[name=duplex][value=true]', '.option-sides-group', 'can', has && shop.duplexAvailable === false ? 'This shop prints one-sided only.' : '', { disable: has && shop.duplexAvailable === false });
-      setNote('[name=color][value=color]', '.option-color-group', 'ready', has && shop.colorAvailable !== false && shop.colorReady === false ? 'The shop\'s colour printer is not ready right now. Colour orders wait until it is back; pay at the counter if you order now.' : '');
-      setNote('[name=duplex][value=true]', '.option-sides-group', 'ready', has && shop.duplexAvailable !== false && shop.duplexReady === false ? 'The shop\'s two-sided printer is not ready right now.' : '');
+      setNote('[name=color][value=color]', '.option-color-group', 'ready', has && shop.colorAvailable !== false && shop.colorReady === false ? 'The shop\'s colour printer is not ready right now. Your order is kept and prints when it is back.' : '');
+      setNote('[name=duplex][value=true]', '.option-sides-group', 'ready', has && shop.duplexAvailable !== false && shop.duplexReady === false ? 'The shop\'s two-sided printer is not ready right now. Your order is kept and prints when it is back.' : '');
     }
     let banner = document.querySelector('#shop-ready-note');
     const message = has && shop.printersReady === 0
-      ? 'The shop’s printer is unavailable. You can prepare your order and pay cash at the counter. Online checkout resumes when the printer is ready.'
+      ? (onlineAllowed
+        ? 'The shop’s printer needs a moment. You can still order and pay: your file is kept and prints as soon as the printer is ready.'
+        : 'The shop cannot print right now. You can prepare your order and pay cash at the counter.')
       : (!has && health?.payments && !onlineAllowed
-        ? 'Online payment appears automatically once the shop’s Auto-Print Station or printer is online. You can still prepare your order and pay cash at the counter.'
+        ? 'Online payment is not available at this shop right now. You can still prepare your order and pay cash at the counter.'
         : '');
     if (message && !banner) { form.insertAdjacentHTML('afterbegin', '<p class="notice-inline" id="shop-ready-note" role="status"></p>'); banner = document.querySelector('#shop-ready-note'); }
     if (banner) { banner.textContent = message; banner.hidden = !message; }
@@ -2151,11 +2153,11 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
     document.querySelector('#payment-note').textContent = method === 'online'
       ? health.paymentMode === 'test'
         ? 'Use Razorpay test UPI or card details. No real money is charged; the job queues automatically.'
-        : 'Pay instantly via UPI (GPay, PhonePe, Paytm), card or netbanking. Your document starts printing automatically as soon as payment completes.'
+        : 'Pay instantly via UPI (GPay, PhonePe, Paytm), card or netbanking. ' + (shop.printerCount > 0 && shop.printersReady === 0 ? 'Your file is kept and prints as soon as the shop’s printer is ready.' : 'Your document starts printing automatically as soon as payment completes.')
       : !onlineAllowed
         ? (!health?.payments
-          ? 'Online payments are disabled on this server (enable RAZORPAY_LIVE_ENABLED=true or test keys). Pay cash at the shop counter.'
-          : 'Online payment requires an active printer or Browser Auto-Print Station at the shop. Pay cash at the counter right now.')
+          ? 'Pay cash at the shop counter.'
+          : 'Online payment is not available at this shop right now. Pay cash at the counter.')
         : 'Pay cash at the shop counter. Printing starts as soon as the shop confirms payment.';
     updateOrderButton();
   }

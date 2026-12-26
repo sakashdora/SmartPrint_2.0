@@ -101,7 +101,7 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
         await audit(tx, req.user.id, 'upi.manually_verified', order.id);
       });
       onOrderQueued(order.shop_id);
-      notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' });
+      notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' }, order.shop_id);
       import('./notifications.js').then(({ createNotification }) => {
         createNotification(db, {
           shopId: order.shop_id,
@@ -147,7 +147,7 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
       await audit(tx, req.user.id, 'refund.manually_confirmed', order.id);
     });
     deleteExternalObjectKeys(deletedKeys).catch(() => {});
-    notifyOrderUpdate(order.id, { payment: 'refunded' });
+    notifyOrderUpdate(order.id, { payment: 'refunded' }, order.shop_id);
     const result = { ok: true };
     if (idempKey) await saveIdempotentResult(db, idempKey, req.user.id, 'order.refund', order.id, 200, result);
     res.json(result);
