@@ -1,6 +1,7 @@
 // PrintFlow by ASSETMAGNETS Mobile Web App Service Worker
-const CACHE_NAME = 'printflow-pwa-v6';
-const STATIC_ASSET_RE = /\.(?:m?js|css|png|jpg|jpeg|svg|webp|ico|woff2?|wasm)(\?.*)?$/i;
+const CACHE_NAME = 'printflow-pwa-v7';
+const CODE_ASSET_RE = /\.(?:m?js|css)(\?.*)?$/i;
+const STATIC_ASSET_RE = /\.(?:png|jpg|jpeg|svg|webp|ico|woff2?|wasm)(\?.*)?$/i;
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -39,7 +40,23 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Static assets (JS/CSS/images/wasm): Stale-While-Revalidate for instant loads.
+  // JS/CSS code assets: Network-First so deploys and fixes take effect immediately.
+  if (CODE_ASSET_RE.test(url.pathname)) {
+    event.respondWith(
+      fetch(request)
+        .then(response => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(request, copy)).catch(() => {});
+          }
+          return response;
+        })
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // Media/font/wasm assets: Stale-While-Revalidate for instant loads.
   if (STATIC_ASSET_RE.test(url.pathname)) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async cache => {

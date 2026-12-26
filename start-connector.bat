@@ -1,9 +1,9 @@
 @echo off
 setlocal
 cd /d "%~dp0" || exit /b 1
-title SmartPrint Windows Print Connector
+title PrintFlow Windows Print Connector
 echo ============================================================
-echo        SmartPrint Windows Shop Print Connector Launcher      
+echo        PrintFlow Windows Shop Print Connector Launcher
 echo ============================================================
 echo.
 
@@ -19,14 +19,14 @@ if not defined NODE_EXE (
     exit /b 1
 )
 
-if not exist "%LOCALAPPDATA%\SmartPrintConnector" (
-    mkdir "%LOCALAPPDATA%\SmartPrintConnector"
+if not exist "%LOCALAPPDATA%\PrintFlowConnector" (
+    mkdir "%LOCALAPPDATA%\PrintFlowConnector"
 )
 
 echo Configuring background auto-start and keep-alive service...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install-connector-task.ps1" >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    set "STARTUP_VBS=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\SmartPrintConnector.vbs"
+    set "STARTUP_VBS=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\PrintFlowConnector.vbs"
     (
       echo Set WshShell = CreateObject^("WScript.Shell"^)
       echo WshShell.CurrentDirectory = "%~dp0"
@@ -34,19 +34,19 @@ if %ERRORLEVEL% NEQ 0 (
     ) > "%STARTUP_VBS%" 2>nul
 )
 
-echo Starting SmartPrint Connector in the background...
+echo Starting PrintFlow Connector in the background...
 wscript.exe "%~dp0connector\silent-launcher.vbs"
 
-powershell.exe -NoProfile -Command "$ok=$false; for($i=0;$i -lt 16;$i++){ try{ $r=Invoke-WebRequest -Uri 'http://127.0.0.1:17631/status?printers=0' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop; if($r.StatusCode -eq 200){ $ok=$true; break } } catch {}; Start-Sleep -Milliseconds 500 }; if(-not $ok){ exit 1 }" >nul 2>&1
+powershell.exe -NoProfile -Command "$ok=$false; for($i=0;$i -lt 16;$i++){ foreach($p in 17650,17651,17652){ try{ $r=Invoke-RestMethod -Uri ('http://127.0.0.1:'+$p+'/status?printers=0') -Headers @{Origin='http://127.0.0.1'} -TimeoutSec 2 -ErrorAction Stop; if($r.app -eq 'printflow-connector'){ $ok=$true; break } } catch {} }; if($ok){ break }; Start-Sleep -Milliseconds 500 }; if(-not $ok){ exit 1 }" >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
     echo.
     echo ============================================================
-    echo   SmartPrint Connector is RUNNING IN THE BACKGROUND!
+    echo   PrintFlow Connector is RUNNING IN THE BACKGROUND!
     echo ============================================================
     echo   - You can safely close this window now.
     echo   - Your printers stay connected even if you close this
     echo     window or restart Windows.
-    echo   - Log: %LOCALAPPDATA%\SmartPrintConnector\connector.log
+    echo   - Log: %LOCALAPPDATA%\PrintFlowConnector\connector.log
     echo ============================================================
     echo.
     timeout /t 4 >nul 2>&1

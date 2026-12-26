@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 // A tiny HTTP endpoint on 127.0.0.1 that lets the PrintFlow Printers page, opened on the shop PC,
 // read this PC's real printers and link this connector with one click: the device key goes straight
 // from the dashboard to the connector, so the owner never copies a key or a command.
-export const BRIDGE_PORT = Number(process.env.PRINTFLOW_BRIDGE_PORT || process.env.SMARTPRINT_BRIDGE_PORT) || 17632;
+export const BRIDGE_PORT = Number(process.env.PRINTFLOW_BRIDGE_PORT || process.env.SMARTPRINT_BRIDGE_PORT) || 17650;
 export const DEFAULT_TRUSTED_ORIGINS = [
   'https://printflow.onrender.com',
   'https://printflow-2-0.onrender.com'

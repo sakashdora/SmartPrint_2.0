@@ -1,4 +1,4 @@
-' SmartPrint Silent Background Connector Launcher
+' PrintFlow Silent Background Connector Launcher
 ' Runs the Node.js connector completely hidden in the background so closing CMD never stops printing
 Set WshShell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")

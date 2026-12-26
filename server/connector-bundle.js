@@ -141,7 +141,7 @@ export function buildConnectorZip({ origin, pairingToken = null }) {
   const safeOrigin = String(origin || '').replace(/[\r\n]/g, '').replace(/\/+$/, '');
   const safeToken = pairingToken ? String(pairingToken).replace(/[^A-Za-z0-9_-]/g, '') : '';
   const pkgJson = JSON.stringify({
-    name: 'smartprint-connector',
+    name: 'printflow-connector',
     version: CONNECTOR_VERSION,
     private: true,
     type: 'module',
@@ -149,12 +149,18 @@ export function buildConnectorZip({ origin, pairingToken = null }) {
   }, null, 2) + '\n';
 
   const envLines = [
-    '# Pre-configured by SmartPrint for your shop PC',
+    '# Pre-configured by PrintFlow for your shop PC',
+    'PRINTFLOW_BRIDGE_PORT=17650',
     ...(safeOrigin ? [
+      `PRINTFLOW_URL=${safeOrigin}`,
+      `PRINTFLOW_TRUSTED_ORIGINS=${safeOrigin}`,
       `SMARTPRINT_URL=${safeOrigin}`,
       `SMARTPRINT_TRUSTED_ORIGINS=${safeOrigin}`
     ] : []),
-    ...(safeToken ? [`SMARTPRINT_PAIRING_TOKEN=${safeToken}`] : []),
+    ...(safeToken ? [
+      `PRINTFLOW_PAIRING_TOKEN=${safeToken}`,
+      `SMARTPRINT_PAIRING_TOKEN=${safeToken}`
+    ] : []),
     ''
   ].join('\r\n');
 
