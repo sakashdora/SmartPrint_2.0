@@ -2,7 +2,11 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad, invalidatePrefix } from './cache.js';
 
-const CONNECTOR_ORIGINS = ['http://127.0.0.1:17650', 'http://localhost:17650', 'http://127.0.0.1:17651', 'http://localhost:17651'];
+const CONNECTOR_ORIGINS = [
+  'http://127.0.0.1:17650', 'http://localhost:17650',
+  'http://127.0.0.1:17651', 'http://localhost:17651',
+  'http://127.0.0.1:17652', 'http://localhost:17652'
+];
 let preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
 let lastFetchRef = null;
 const BRANDS = ['HP', 'Brother', 'Epson', 'Canon'];
@@ -109,7 +113,14 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
         signal: combineSignals(timeout, signal)
       });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
+      if (!response.ok) {
+        const err = Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
+        if (path.startsWith('/status') && [403, 404, 502, 503].includes(response.status)) {
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      }
       if (path.startsWith('/status')) {
         if (data.app !== 'printflow-connector') {
           lastErr = Object.assign(new Error('Ignoring non-PrintFlow connector.'), { status: 404 });
@@ -129,7 +140,8 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
       return data;
     } catch (err) {
       if (err?.name === 'AbortError' && signal?.aborted) throw err;
-      if (err?.status || err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
+      if (err?.status && !(path.startsWith('/status') && [403, 404, 502, 503].includes(err.status))) throw err;
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw err;
       lastErr = err;
     }
   }

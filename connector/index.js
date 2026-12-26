@@ -12,7 +12,7 @@ import { startBridge, BRIDGE_PORT } from './local-bridge.js';
 import { classifyPrinterHealth } from '../server/printer-health.js';
 import { normalizeConfig, upsertPrinter, removePrinter, renamePrinter } from './config.js';
 import { createWorker } from './worker.js';
-import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress } from './network-printer.js';
+import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress, tcpOpen } from './network-printer.js';
 import { createAutoUpdater } from './updater.js';
 
 const run = promisify(execFile);
@@ -159,6 +159,7 @@ function makeWorker(name, token) {
 // another printer.
 async function resolveConfiguredPrinters() {
   const entries = config.Printers.slice();
+  if (!entries.length) return;
   const installed = process.platform === 'win32' ? await getWindowsPrinters() : [];
   const multiple = entries.length > 1;
   for (const entry of entries) {
@@ -183,76 +184,103 @@ async function resolveConfiguredPrinters() {
 // ---- this PC's printers, for the Printers page ---------------------------------------------------------------------
 // Real printers with driver-verified capabilities. Software printers (PDF, OneNote, PaperPort ...) are left out.
 // Cached briefly because the page polls it.
-let lastScan = { at: 0, list: [], error: null };
+let lastScan = { at: 0, list: [], raw: [], error: null };
+let scanInFlight = null;
 async function collectLocalPrinters({ maxAge = 15000, includeVirtual = false } = {}) {
   if (process.platform !== 'win32') return [];
   if (Date.now() - lastScan.at < maxAge && !includeVirtual) return lastScan.list;
-  let rawWindows = [];
-  let scanErr = null;
-  try {
-    rawWindows = await getWindowsPrinters({ throwOnError: true });
-    lastScan.error = null;
-  } catch (err) {
-    scanErr = err.message || 'Windows printer scan failed.';
-    lastScan.error = scanErr;
-  }
-  const printers = [];
-  const driverCounts = new Map();
-  for (const p of rawWindows) {
-    if (!p || !p.Name) continue;
-    const port = String(p.PortName || '').trim(), name = String(p.Name).trim(), driver = String(p.DriverName || name).trim();
-    const { kind: connectionKind, connectionType: connType, isWifi, isWired } = classifyConnection({ name, port, driver, shared: Boolean(p.Shared) });
-    const isVirtual = connectionKind === 'virtual';
-    if (isVirtual && !includeVirtual) continue;
-    if (!isVirtual) driverCounts.set(driver.toLowerCase(), (driverCounts.get(driver.toLowerCase()) || 0) + 1);
-    const health = classifyPrinterHealth(p.PrinterStatus ?? null, { usbPresent: typeof p.UsbPresent === 'boolean' ? p.UsbPresent : null, workOffline: p.WorkOffline === true });
-    printers.push({
-      name,
-      portName: port,
-      portMonitor: String(p.PortMonitor || '').trim() || null,
-      printerHostAddress: String(p.PrinterHostAddress || '').trim() || null,
-      driverName: driver,
-      manufacturer: detectManufacturer(name, driver),
-      connectionKind,
-      connectionType: connType,
-      isWifi,
-      isWired,
-      isVirtual,
-      shared: Boolean(p.Shared),
-      shareName: String(p.ShareName || '').trim() || null,
-      jobCount: Number(p.JobCount) || 0,
-      isDefault: Boolean(p.Default),
-      status: health.blocking ? 'Offline' : checkPrinterStatus(p.PrinterStatus).status,
-      windowsState: health.state,
-      windowsStateLabel: health.label,
-      windowsBlocking: health.blocking,
-      usbPresent: typeof p.UsbPresent === 'boolean' ? p.UsbPresent : null,
-      ...guessCapabilities(name, driver),
-      paperSizes: [],
-      resolutionDpi: null,
-      verified: false
-    });
-  }
-  if (!printers.length) {
+  if (!includeVirtual && scanInFlight) return scanInFlight;
+  const runScan = async () => {
+    let rawWindows = [];
+    let scanErr = null;
     try {
-      const regList = await registryPrinters();
-      if (regList.length) {
-        printers.push(...regList);
-        lastScan.error = null;
-      } else if (scanErr) {
-        return lastScan.list;
-      }
-    } catch {
-      if (scanErr) return lastScan.list;
+      rawWindows = await getWindowsPrinters({ throwOnError: true });
+      lastScan.error = null;
+    } catch (err) {
+      scanErr = err.message || 'Windows printer scan failed.';
+      lastScan.error = scanErr;
     }
-  }
-  for (const p of printers) {
-    p.duplicateDriverCount = p.isVirtual ? 1 : (driverCounts.get(p.driverName.toLowerCase()) || 1);
-  }
-  const capabilities = await probePrinterCapabilities(printers.filter(p => !p.isVirtual).map(p => p.name));
-  for (const p of printers) if (capabilities.has(p.name)) Object.assign(p, capabilities.get(p.name), { verified: true });
-  if (!includeVirtual) lastScan = { at: Date.now(), list: printers, error: null };
-  return printers;
+    const printers = [];
+    const driverCounts = new Map();
+    for (const p of rawWindows) {
+      if (!p || !p.Name) continue;
+      const port = String(p.PortName || '').trim(), name = String(p.Name).trim(), driver = String(p.DriverName || name).trim();
+      const { kind: connectionKind, connectionType: connType, isWifi, isWired } = classifyConnection({ name, port, driver, shared: Boolean(p.Shared) });
+      const isVirtual = connectionKind === 'virtual';
+      if (isVirtual && !includeVirtual) continue;
+      if (!isVirtual) driverCounts.set(driver.toLowerCase(), (driverCounts.get(driver.toLowerCase()) || 0) + 1);
+      const usbPresent = typeof p.UsbPresent === 'boolean' ? p.UsbPresent : null;
+      const workOffline = p.WorkOffline === true;
+      const health = classifyPrinterHealth(p.PrinterStatus ?? null, { usbPresent, workOffline });
+      printers.push({
+        name,
+        portName: port,
+        portMonitor: String(p.PortMonitor || '').trim() || null,
+        printerHostAddress: String(p.PrinterHostAddress || '').trim() || null,
+        driverName: driver,
+        manufacturer: detectManufacturer(name, driver),
+        connectionKind,
+        connectionType: connType,
+        isWifi,
+        isWired,
+        isVirtual,
+        shared: Boolean(p.Shared),
+        shareName: String(p.ShareName || '').trim() || null,
+        jobCount: Number(p.JobCount) || 0,
+        isDefault: Boolean(p.Default),
+        printerStatusCode: p.PrinterStatus ?? null,
+        status: health.blocking ? 'Offline' : checkPrinterStatus(p.PrinterStatus).status,
+        windowsState: health.state,
+        windowsStateLabel: health.label,
+        windowsBlocking: health.blocking,
+        usbPresent,
+        workOffline,
+        ...guessCapabilities(name, driver),
+        paperSizes: [],
+        resolutionDpi: null,
+        verified: false
+      });
+    }
+    if (!printers.length) {
+      try {
+        const regList = await registryPrinters();
+        if (regList.length) {
+          printers.push(...regList);
+          lastScan.error = null;
+        } else if (scanErr) {
+          return lastScan.list;
+        }
+      } catch {
+        if (scanErr) return lastScan.list;
+      }
+    }
+    for (const p of printers) {
+      p.duplicateDriverCount = p.isVirtual ? 1 : (driverCounts.get(p.driverName.toLowerCase()) || 1);
+    }
+    const fastTcpOpen = (host, portNum) => tcpOpen(host, portNum, 700);
+    const lanProbes = Promise.all(printers.map(async p => {
+      if (p.isVirtual || p.windowsBlocking) return;
+      const hostMatch = p.printerHostAddress || p.portName?.match(/^(?:IP_|TCP_)?(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/i)?.[1] || null;
+      if (!hostMatch) return;
+      const res = await probePrinterAddress(hostMatch, { open: fastTcpOpen }).catch(() => null);
+      if (res && res.reachable === false) {
+        p.status = 'Offline';
+        p.windowsState = 'offline';
+        p.windowsStateLabel = 'Network printer unreachable';
+        p.windowsBlocking = true;
+      }
+    }));
+    const [capabilities] = await Promise.all([
+      probePrinterCapabilities(printers.filter(p => !p.isVirtual).map(p => p.name)),
+      lanProbes
+    ]);
+    for (const p of printers) if (capabilities.has(p.name)) Object.assign(p, capabilities.get(p.name), { verified: true });
+    if (!includeVirtual) lastScan = { at: Date.now(), list: printers, raw: rawWindows, error: null };
+    return printers;
+  };
+  if (includeVirtual) return runScan();
+  scanInFlight = runScan().finally(() => { scanInFlight = null; });
+  return scanInFlight;
 }
 
 // Used only when Get-Printer returns nothing: read the printer list from the registry.
@@ -287,38 +315,30 @@ async function registryPrinters() {
 
 // Every minute: tell the server what each linked printer is doing. Windows's status and the driver's capabilities for a
 // printer are sent with THAT printer's own key; only the first worker also shares the PC's printer list.
-async function scanAndReportLocalPrinters() {
+async function scanAndReportLocalPrinters({ maxAge = 20000 } = {}) {
   if (process.platform !== 'win32' || !workers.size) return;
   try {
-    const rawWindows = await getWindowsPrinters();
-    const printers = [];
-    for (const p of rawWindows) {
-      if (!p || !p.Name || /OneNote|Fax|Microsoft XPS/i.test(p.Name)) continue;
-      const port = String(p.PortName || '').trim(), name = String(p.Name || '').trim(), driver = String(p.DriverName || name).trim();
-      const { connectionType: connType, isWifi, isWired } = classifyConnection({ name, port, driver });
-      printers.push({ name, portName: port, driverName: driver, manufacturer: detectManufacturer(name, driver), connectionType: connType, isWifi, isWired, isDefault: Boolean(p.Default), status: checkPrinterStatus(p.PrinterStatus).status, ...guessCapabilities(name, driver) });
-    }
-    if (!printers.length) printers.push(...await registryPrinters());
+    const printers = await collectLocalPrinters({ maxAge });
     const linked = [...workers.values()];
-    const capabilities = await probePrinterCapabilities([...linked.map(w => w.name), ...printers.map(p => p.name)]);
-    for (const p of printers) Object.assign(p, capabilities.get(p.name) || {});
     let first = true;
     for (const worker of linked) {
       if (!worker.running || worker.authFailed || workers.get(keyOf(worker.name)) !== worker) continue;
-      const own = rawWindows.find(p => p?.Name && keyOf(p.Name) === keyOf(worker.name));
-      const code = own ? (own.PrinterStatus ?? null) : null; // null = Windows could not tell us
-      const usbPresent = typeof own?.UsbPresent === 'boolean' ? own.UsbPresent : null, workOffline = own?.WorkOffline === true;
-      const verdict = classifyPrinterHealth(code, { usbPresent, workOffline });
+      const own = printers.find(p => p?.name && keyOf(p.name) === keyOf(worker.name));
+      const code = own ? (own.printerStatusCode ?? own.status ?? null) : null;
+      const usbPresent = typeof own?.usbPresent === 'boolean' ? own.usbPresent : null;
+      const workOffline = own?.workOffline === true;
+      const verdict = own?.windowsState === 'offline' && own?.windowsBlocking
+        ? { blocking: true, label: own.windowsStateLabel || 'Offline', state: 'offline' }
+        : classifyPrinterHealth(code, { usbPresent, workOffline });
       worker.health = { blocking: verdict.blocking, label: verdict.label, state: verdict.state, at: Date.now() };
-      const caps = capabilities.get(worker.name);
+      const caps = own?.verified ? { color: own.color, duplex: own.duplex, paperSizes: own.paperSizes, resolutionDpi: own.resolutionDpi } : null;
       const printerInfo = own ? {
-        portName: String(own.PortName || '').trim(),
-        driverName: String(own.DriverName || '').trim(),
-        connectionType: classifyConnection({ name: own.Name, port: own.PortName, driver: own.DriverName, shared: Boolean(own.Shared) }).connectionType,
-        isDefault: Boolean(own.Default),
-        jobCount: Number(own.JobCount) || 0
+        portName: own.portName || '',
+        driverName: own.driverName || '',
+        connectionType: own.connectionType || 'Local Spooler',
+        isDefault: Boolean(own.isDefault),
+        jobCount: Number(own.jobCount) || 0
       } : null;
-      // Always report: "Windows could not tell us" is itself the honest answer.
       await worker.request('/api/device/printers/scanned', {
         method: 'POST',
         body: {
@@ -701,8 +721,18 @@ const bridgeTarget = {
     lastScan.at = 0; driverCache.at = 0;
     log(`[Connector] Added network printer "${added.name}" (${added.ip}) using the installed driver "${added.driver}".`);
     return added;
+  },
+  shutdown: async () => {
+    log('[Connector] Replacing running instance for updated PrintFlow package...');
+    running = false;
+    cleanupPid();
+    await Promise.all([...workers.values()].map(w => w.stop().catch(() => { })));
+    if (bridgeServer) await new Promise(resolve => bridgeServer.close(resolve));
+    setTimeout(() => process.exit(0), 100);
   }
 };
+const envPairTok = (process.env.PRINTFLOW_PAIRING_TOKEN || process.env.SMARTPRINT_PAIRING_TOKEN || '').trim();
+const hasFreshPairingEnv = Boolean(envPairTok && config.UsedPairingToken !== envPairTok);
 const extraOrigins = String(process.env.PRINTFLOW_TRUSTED_ORIGINS || process.env.SMARTPRINT_TRUSTED_ORIGINS || '').split(',').filter(Boolean);
 const preferredBridgePort = Number(process.env.PRINTFLOW_BRIDGE_PORT || process.env.SMARTPRINT_BRIDGE_PORT) || BRIDGE_PORT;
 for (const candidatePort of [preferredBridgePort, preferredBridgePort + 1, preferredBridgePort + 2]) {
@@ -720,6 +750,24 @@ for (const candidatePort of [preferredBridgePort, preferredBridgePort + 1, prefe
         const info = await res.json().catch(() => ({}));
         sameApp = info?.app === 'printflow-connector';
       } catch { }
+      if (sameApp && hasFreshPairingEnv) {
+        log(`[Connector] Handing over local bridge port ${candidatePort} from older PrintFlow connector for new pairing...`);
+        await fetch(`http://127.0.0.1:${candidatePort}/shutdown`, {
+          method: 'POST',
+          headers: { Origin: 'http://127.0.0.1', 'X-PrintFlow-Takeover': '1' },
+          signal: AbortSignal.timeout(1500)
+        }).catch(() => { });
+        for (let w = 0; w < 8; w++) {
+          await new Promise(resolve => setTimeout(resolve, 300));
+          try {
+            bridgeServer = await startBridge(bridgeTarget, { port: candidatePort, extraOrigins, log });
+            break;
+          } catch (retryErr) {
+            if (retryErr.code !== 'EADDRINUSE') break;
+          }
+        }
+        if (bridgeServer) break;
+      }
       if (sameApp) {
         log(`[Connector] Another PrintFlow connector is already running on this PC (port ${candidatePort}). Exiting.`);
         cleanupPid();
@@ -792,11 +840,11 @@ if (!sumatra) {
   }).catch(() => { });
 }
 
-// Old SmartPrint jobs still waiting in a Windows queue would all print when a cable is plugged back in.
+// Clean up old print jobs asynchronously after startup so initial pairing/scan stays fast.
 const clearStale = () => clearStaleConnectorJobs(root, { log }).catch(() => 0);
-await clearStale();
+setTimeout(clearStale, 3000).unref?.();
 const staleCleaner = setInterval(clearStale, 10 * 60000);
-await scanAndReportLocalPrinters();
+if (workers.size) scanAndReportLocalPrinters().catch(() => { });
 const printerScanner = setInterval(() => scanAndReportLocalPrinters(), 60000);
 
 // Conversion can take minutes, so it has its own loop, outside the paid-print workers. Any linked printer's key may
@@ -827,8 +875,7 @@ for (const worker of workers.values()) worker.start();
 
 // Auto-register via baked PRINTFLOW_PAIRING_TOKEN / SMARTPRINT_PAIRING_TOKEN (from downloaded ZIP .env)
 // or auto-connect newly detected ready printers for an already-paired connector.
-const envPairTok = (process.env.PRINTFLOW_PAIRING_TOKEN || process.env.SMARTPRINT_PAIRING_TOKEN || '').trim();
-if (envPairTok && config.UsedPairingToken !== envPairTok) {
+if (hasFreshPairingEnv) {
   await registerCloudRelay({ url: base, pairingToken: envPairTok }).catch(err => {
     log(`[Connector] Auto-pairing notice: ${err.message}`);
   });

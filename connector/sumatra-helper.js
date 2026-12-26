@@ -32,10 +32,22 @@ export async function ensureSumatraPDF() {
     }
   }
 
-  // Auto-download portable SumatraPDF to %LOCALAPPDATA%\PrintFlowConnector\SumatraPDF.exe
+  // Auto-download or copy portable SumatraPDF to %LOCALAPPDATA%\PrintFlowConnector\SumatraPDF.exe
   const targetDir = resolve(localApp, 'PrintFlowConnector');
   await mkdir(targetDir, { recursive: true });
   const targetExe = join(targetDir, 'SumatraPDF.exe');
+  const legacyCached = join(localApp, 'SmartPrintConnector', 'SumatraPDF.exe');
+  if (existsSync(legacyCached)) {
+    try {
+      const info = await stat(legacyCached);
+      if (info.isFile() && info.size > 100000) {
+        const { copyFileSync } = await import('node:fs');
+        copyFileSync(legacyCached, targetExe);
+        console.log(`[SumatraPDF] Reused local verified binary into ${targetExe}`);
+        return targetExe;
+      }
+    } catch {}
+  }
   const tempZip = join(targetDir, 'sumatra_portable.zip');
 
   const downloadUrls = [

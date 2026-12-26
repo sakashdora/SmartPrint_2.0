@@ -10,7 +10,7 @@ const { openDatabase } = await import('../server/db.js');
 const { createApp } = await import('../server/index.js');
 const { classifyConnection, normalizePaperSizes, probePrinterCapabilities } = await import('../server/printer-capabilities.js');
 const { getWindowsPrinters } = await import('../connector/sumatra-helper.js');
-const { createBridgeHandler } = await import('../connector/local-bridge.js');
+const { createBridgeHandler, isTrustedOrigin } = await import('../connector/local-bridge.js');
 
 test('classifyConnection distinguishes USB, Wi-Fi, Ethernet/LAN, TCP/IP, Shared, and Virtual printers', () => {
   assert.equal(classifyConnection({ name: 'HP LaserJet 1020', port: 'USB003' }).kind, 'usb');
@@ -23,6 +23,36 @@ test('classifyConnection distinguishes USB, Wi-Fi, Ethernet/LAN, TCP/IP, Shared,
 
 test('normalizePaperSizes maps Windows PageMediaSize names cleanly', () => {
   assert.deepEqual(normalizePaperSizes(['ISOA4', 'NorthAmericaLetter', 'NorthAmericaLegal', 'ISOA4']), ['A4', 'Letter', 'Legal']);
+  assert.deepEqual(normalizePaperSizes(['NorthAmerica4x6', 'JapanLPhoto', 'OtherMetricFolio', 'NorthAmericaTabloid']), ['4x6 Photo', 'L Photo', 'Folio', 'Tabloid']);
+});
+
+test('local bridge trusts PrintFlow and smartprint-2-0 origins, blocks untrusted origins, and guards /shutdown', async () => {
+  assert.equal(isTrustedOrigin('https://smartprint-2-0.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://printflow-2-0.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://evil.example'), false);
+
+  let shutdownCalled = false;
+  const handler = createBridgeHandler({
+    state: () => ({ base: 'http://localhost:3000', linked: false, needsRelink: false, printer: '', linkedPrinters: [] }),
+    printers: async () => [],
+    pair: async () => ({ printer: 'P1' }),
+    shutdown: async () => { shutdownCalled = true; }
+  });
+  const srv = (await import('node:http')).createServer(handler);
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  try {
+    const port = srv.address().port;
+    const forbidden = await fetch(`http://127.0.0.1:${port}/shutdown`, { method: 'POST', headers: { Origin: 'https://smartprint-2-0.onrender.com' } });
+    assert.equal(forbidden.status, 403);
+    const missingHeader = await fetch(`http://127.0.0.1:${port}/shutdown`, { method: 'POST', headers: { Origin: 'http://127.0.0.1' } });
+    assert.equal(missingHeader.status, 403);
+    const allowed = await fetch(`http://127.0.0.1:${port}/shutdown`, { method: 'POST', headers: { Origin: 'http://127.0.0.1', 'X-PrintFlow-Takeover': '1' } });
+    assert.equal(allowed.status, 200);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(shutdownCalled, true);
+  } finally {
+    await new Promise(r => srv.close(r));
+  }
 });
 
 async function startServer(t) {
@@ -1001,6 +1031,28 @@ test('browser Scan Printers auto-connects ready physical printers and displays p
   assert.equal(devs.filter(d => d.active).length, 1);
   assert.equal(devs.find(d => d.active).name, 'Brother Auto Ready');
   assert.ok(notices.some(n => n.includes('Auto-connected 1 ready printer: Brother Auto Ready')));
+
+  // Verify probing continues past 403 on port 17650 to port 17652
+  const prevPortFetch = globalThis.fetch;
+  globalThis.fetch = (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith('http://127.0.0.1:17650') || target.startsWith('http://localhost:17650')) {
+      return Promise.resolve(new Response(JSON.stringify({ error: 'Origin not allowed.' }), { status: 403, headers: { 'Content-Type': 'application/json' } }));
+    }
+    if (target.startsWith('http://127.0.0.1:17651') || target.startsWith('http://localhost:17651')) {
+      return Promise.reject(new Error('ECONNREFUSED'));
+    }
+    if (target.startsWith('http://127.0.0.1:17652')) {
+      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17652'.length), {
+        ...init,
+        headers: { ...(init.headers || {}), Origin: serverBase }
+      });
+    }
+    return origFetch(url, init);
+  };
+  await renderPrinterConnectPage({ api, workspace, escape, notify: msg => notices.push(msg) });
+  assert.match(currentHtml, /Brother Auto Ready/, 'Fallback probing reaches port 17652 past a 403 on 17650');
+  globalThis.fetch = prevPortFetch;
 });
 
 test('Windows integration: real getWindowsPrinters and probePrinterCapabilities on win32', { skip: process.platform !== 'win32' }, async () => {

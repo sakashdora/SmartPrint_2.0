@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { classifyConnection, guessCapabilities } from './printer-capabilities.js';
+import { classifyPrinterHealth } from './printer-health.js';
 
 const runExec = promisify(execFile);
 
@@ -70,19 +71,27 @@ export function formatPrinterList(rawList) {
       const port = String(p.PortName || '').trim();
       const driver = String(p.DriverName || '').trim();
       const name = String(p.Name || '').trim();
-      const { connectionType, isWifi, isWired } = classifyConnection({ name, port, driver });
+      const { kind: connectionKind, connectionType, isWifi, isWired } = classifyConnection({ name, port, driver, shared: Boolean(p.Shared) });
       const guess = guessCapabilities(name, driver);
-      const code = Number(p.PrinterStatus);
-      const isOffline = p.PrinterStatus === 'Offline' || p.status === 'Offline' || (Number.isInteger(code) && (code & 0x80) !== 0);
+      const usbPresent = typeof p.UsbPresent === 'boolean' ? p.UsbPresent : null;
+      const workOffline = p.WorkOffline === true;
+      const health = classifyPrinterHealth(p.PrinterStatus ?? p.status ?? null, { usbPresent, workOffline });
       return {
         name,
         portName: port,
         driverName: driver,
+        connectionKind,
         connectionType,
         isWifi,
         isWired,
+        isVirtual: connectionKind === 'virtual',
         isDefault: Boolean(p.Default || p.IsDefault),
-        status: isOffline ? 'Offline' : 'Ready',
+        status: health.blocking ? 'Offline' : 'Ready',
+        windowsState: health.state,
+        windowsStateLabel: health.label,
+        windowsBlocking: health.blocking,
+        usbPresent,
+        workOffline,
         color: typeof p.color === 'boolean' ? p.color : guess.color,
         duplex: typeof p.duplex === 'boolean' ? p.duplex : guess.duplex
       };
@@ -96,41 +105,60 @@ export async function scanWindowsPrinters({ fresh = false } = {}) {
   if (!fresh && winPrintersCache.promise) return winPrintersCache.promise;
   const run = (async () => {
     try {
-      const readValue = async (path, value, timeout) => {
-        try {
-          const { stdout } = await runExec('reg.exe', ['query', path, '/v', value], { timeout, windowsHide: true });
-          return stdout.match(new RegExp(`${value}\\s+REG_SZ\\s+(.*)`, 'i'))?.[1].trim() || '';
-        } catch { return ''; }
-      };
-      const [defDevice, { stdout }] = await Promise.all([
-        readValue('HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', 'Device', 3000),
-        runExec('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'], { timeout: 3000, windowsHide: true })
-      ]);
-      const defPrinter = defDevice.split(',')[0].trim();
-      if (!stdout || !stdout.trim()) return [];
+      const ps = [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        '$def = (Get-CimInstance -ClassName Win32_Printer -Filter "Default=TRUE" | Select-Object -First 1).Name',
+        '$offline = @{}; foreach ($c in @(Get-CimInstance -ClassName Win32_Printer)) { $offline[$c.Name] = [bool]$c.WorkOffline }',
+        '$nodes = $null; try { $nodes = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like "USBPRINT*" } | ForEach-Object { $_.InstanceId }) } catch { $nodes = $null }',
+        '$queues = @(Get-Printer -ErrorAction Stop)',
+        '$list = @(foreach ($p in $queues) { $usb = $null; if (($null -ne $nodes) -and ($p.PortName -match "^USB[0-9]+$")) { $usb = [bool](@($nodes | Where-Object { $_ -like ("*&" + $p.PortName) }).Count) }; [pscustomobject]@{ Name = $p.Name; PrinterStatus = $p.PrinterStatus; PortName = $p.PortName; DriverName = $p.DriverName; Default = ($p.Name -eq $def); Shared = [bool]$p.Shared; WorkOffline = [bool]$offline[$p.Name]; UsbPresent = $usb } })',
+        'ConvertTo-Json -Compress -InputObject $list'
+      ].join('; ');
+      let rawList = null;
+      try {
+        const { stdout } = await runExec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 10000, windowsHide: true });
+        const parsed = JSON.parse(String(stdout || '').trim() || '[]');
+        const arr = (Array.isArray(parsed) ? parsed : [parsed]).filter(p => p && p.Name);
+        if (arr.length) rawList = arr;
+      } catch {}
 
-      const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('HKEY_'));
-      const entries = [];
-      for (const line of lines) {
-        const parts = line.split(/\s{2,}REG_SZ\s{2,}/);
-        if (!parts || !parts[0]) continue;
-        const name = parts[0].trim();
-        if (!name || /OneNote|Fax|Microsoft XPS/i.test(name)) continue;
-        entries.push({ name, parts });
-      }
-
-      const rawList = await Promise.all(entries.map(async ({ name, parts }) => {
-        const key = `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`;
-        let [port, driver] = await Promise.all([readValue(key, 'Port', 1500), readValue(key, 'Printer Driver', 1500)]);
-        if (!port && parts[1]) port = (parts[1].split(',')[1] || '').trim();
-        return {
-          Name: name,
-          PortName: port,
-          DriverName: driver || name,
-          PrinterStatus: 'Ready',
-          IsDefault: Boolean(defPrinter && (name.toLowerCase() === defPrinter.toLowerCase()))
+      if (!rawList) {
+        const readValue = async (path, value, timeout) => {
+          try {
+            const { stdout } = await runExec('reg.exe', ['query', path, '/v', value], { timeout, windowsHide: true });
+            return stdout.match(new RegExp(`${value}\\s+REG_SZ\\s+(.*)`, 'i'))?.[1].trim() || '';
+          } catch { return ''; }
         };
-      }));
+        const [defDevice, { stdout }] = await Promise.all([
+          readValue('HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows', 'Device', 3000),
+          runExec('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Devices'], { timeout: 3000, windowsHide: true })
+        ]);
+        const defPrinter = defDevice.split(',')[0].trim();
+        if (!stdout || !stdout.trim()) return [];
+
+        const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('HKEY_'));
+        const entries = [];
+        for (const line of lines) {
+          const parts = line.split(/\s{2,}REG_SZ\s{2,}/);
+          if (!parts || !parts[0]) continue;
+          const name = parts[0].trim();
+          if (!name || /OneNote|Fax|Microsoft XPS/i.test(name)) continue;
+          entries.push({ name, parts });
+        }
+
+        rawList = await Promise.all(entries.map(async ({ name, parts }) => {
+          const key = `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\${name}`;
+          let [port, driver] = await Promise.all([readValue(key, 'Port', 1500), readValue(key, 'Printer Driver', 1500)]);
+          if (!port && parts[1]) port = (parts[1].split(',')[1] || '').trim();
+          return {
+            Name: name,
+            PortName: port,
+            DriverName: driver || name,
+            PrinterStatus: 'Ready',
+            IsDefault: Boolean(defPrinter && (name.toLowerCase() === defPrinter.toLowerCase()))
+          };
+        }));
+      }
 
       const list = formatPrinterList(rawList);
       winPrintersCache = { at: Date.now(), promise: null, value: list };
