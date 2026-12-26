@@ -1,24 +1,23 @@
 import { createServer } from 'node:http';
 
-// A tiny HTTP endpoint on 127.0.0.1 that lets the SmartPrint Printers page, opened on the shop PC,
+// A tiny HTTP endpoint on 127.0.0.1 that lets the PrintFlow Printers page, opened on the shop PC,
 // read this PC's real printers and link this connector with one click: the device key goes straight
 // from the dashboard to the connector, so the owner never copies a key or a command.
-export const BRIDGE_PORT = Number(process.env.SMARTPRINT_BRIDGE_PORT) || 17631;
+export const BRIDGE_PORT = Number(process.env.PRINTFLOW_BRIDGE_PORT || process.env.SMARTPRINT_BRIDGE_PORT) || 17632;
 export const DEFAULT_TRUSTED_ORIGINS = [
-  'https://smartprint.onrender.com',
-  'https://smartprint-2-0.onrender.com',
-  'https://smartprint-ieks.onrender.com'
+  'https://printflow.onrender.com',
+  'https://printflow-2-0.onrender.com'
 ];
 
 const originOf = value => { try { return new URL(value).origin; } catch { return ''; } };
 
-// Pages allowed to talk to the connector: the SmartPrint server it is linked to, the hosted SmartPrint
-// app, extra origins from SMARTPRINT_TRUSTED_ORIGINS, and a dashboard served from this PC itself.
+// Pages allowed to talk to the connector: the PrintFlow server it is linked to, the hosted PrintFlow
+// app, extra origins from PRINTFLOW_TRUSTED_ORIGINS, and a dashboard served from this PC itself.
 // Any other website gets no CORS grant, so the browser blocks it from reading or pairing.
 export function isTrustedOrigin(origin, { base = '', extra = [] } = {}) {
   if (!origin || origin === 'null') return false;
   if (/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin)) return true;
-  if (/^https:\/\/smartprint[a-z0-9-]*\.onrender\.com$/i.test(origin)) return true;
+  if (/^https:\/\/printflow[a-z0-9-]*\.onrender\.com$/i.test(origin)) return true;
   if (originOf(base) === origin) return true;
   return [...DEFAULT_TRUSTED_ORIGINS, ...extra].map(originOf).includes(origin);
 }
@@ -70,7 +69,7 @@ export function createBridgeHandler(connector, { extraOrigins = [] } = {}) {
         ]);
         const s = connector.state();
         return send(200, {
-          app: 'smartprint-connector',
+          app: 'printflow-connector',
           version: 3,
           connectorId: s.connectorId || null,
           connectorVersion: s.connectorVersion || '3.1.2',

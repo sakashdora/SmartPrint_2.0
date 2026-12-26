@@ -297,9 +297,9 @@ test('Live Razorpay UPI auto-print, platform fee deduction, shop payout request,
 });
 
 test('Connector bridge trusts deployed Render origins, allows localhost fallback, and CSP permits both', async t => {
-  assert.equal(isTrustedOrigin('https://smartprint.onrender.com'), true);
-  assert.equal(isTrustedOrigin('https://smartprint-v2.onrender.com'), true);
-  assert.equal(isTrustedOrigin('https://smartprint-ieks.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://printflow.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://printflow-v2.onrender.com'), true);
+  assert.equal(isTrustedOrigin('https://smartprint.onrender.com'), false);
   assert.equal(isTrustedOrigin('http://localhost:3000'), true);
   assert.equal(isTrustedOrigin('https://evil.example.com'), false);
 
@@ -314,28 +314,28 @@ test('Connector bridge trusts deployed Render origins, allows localhost fallback
   });
   const res = await fetch(`${srv}/api/health`);
   const csp = res.headers.get('content-security-policy') || '';
-  assert.match(csp, /http:\/\/127\.0\.0\.1:17631/);
-  assert.match(csp, /http:\/\/localhost:17631/);
+  assert.match(csp, /http:\/\/127\.0\.0\.1:17632/);
+  assert.match(csp, /http:\/\/localhost:17632/);
 
-  // Simulate fallback when 127.0.0.1 is blocked or targetAddressSpace rejects and http://localhost:17631 succeeds
+  // Simulate fallback when 127.0.0.1 is blocked or targetAddressSpace rejects and http://localhost:17632 succeeds
   const { renderPrinterConnectPage } = await import('../public/printer-connect.js');
   const { stopUpdates } = await import('../public/live.js');
   const prev = { fetch: globalThis.fetch, document: globalThis.document, location: globalThis.location };
   t.after(() => { stopUpdates(); Object.assign(globalThis, prev); });
 
   const calls = [];
-  globalThis.location = { origin: 'https://smartprint.onrender.com' };
+  globalThis.location = { origin: 'https://printflow.onrender.com' };
   globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, hidden: false, activeElement: null };
   globalThis.fetch = async (url, init = {}) => {
     calls.push({ url: String(url), addr: init.targetAddressSpace ?? null });
-    if (String(url).startsWith('http://127.0.0.1:17631')) throw new TypeError('Failed to fetch');
-    return Response.json({ app: 'smartprint-connector', connectorId: 'fallback-c1', linked: false, printers: [{ name: 'USB Printer', isWired: true }] });
+    if (String(url).startsWith('http://127.0.0.1:17632')) throw new TypeError('Failed to fetch');
+    return Response.json({ app: 'printflow-connector', connectorId: 'fallback-c1', linked: false, printers: [{ name: 'USB Printer', isWired: true }] });
   };
 
   let html = '';
   const api = async path => path === '/api/owner/devices' ? [] : path === '/api/owner/printers/scan' ? [] : { shop: { id: 's1', name: 'Shop' }, connectors: [] };
   await renderPrinterConnectPage({ api, workspace: h => { html = h; }, escape: v => String(v ?? ''), notify: () => {} });
-  assert.ok(calls.some(c => c.url.startsWith('http://localhost:17631')), 'connectorCall falls back to http://localhost:17631');
+  assert.ok(calls.some(c => c.url.startsWith('http://localhost:17632')), 'connectorCall falls back to http://localhost:17632');
   assert.match(html, /USB Printer/);
 });
 
@@ -364,7 +364,7 @@ test('1-click Connector ZIP download pre-configures origin, and auto-updater ver
   });
   assert.equal(dl.status, 200);
   assert.equal(dl.headers.get('content-type'), 'application/zip');
-  assert.match(dl.headers.get('content-disposition') || '', /SmartPrint-Connector\.zip/);
+  assert.match(dl.headers.get('content-disposition') || '', /PrintFlow-Connector\.zip/);
   const zipBuf = Buffer.from(await dl.arrayBuffer());
   assert.equal(zipBuf.readUInt32LE(0), 0x04034b50, 'Valid ZIP local file header signature');
 
@@ -523,7 +523,7 @@ test('Cloud-Relay zero-loopback auto-pairing, 6-digit link code, remote commands
   globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, hidden: false, activeElement: null };
   globalThis.fetch = (url, init = {}) => {
     const s = String(url);
-    if (s.includes(':17631')) return Promise.reject(new TypeError('Loopback blocked'));
+    if (s.includes(':17632')) return Promise.reject(new TypeError('Loopback blocked'));
     return origFetch(url, init);
   };
   let html = '';
@@ -541,7 +541,7 @@ test('Cloud-Relay zero-loopback auto-pairing, 6-digit link code, remote commands
   assert.doesNotMatch(html, /WINDOWS CONNECTOR REQUIRED/, 'No blocking setup error when Cloud Relay is online');
 });
 
-test('Installer staging script & smartprint:// URI pairing helper validation', async () => {
+test('Installer staging script & printflow:// URI pairing helper validation', async () => {
   const { mkdtempSync, existsSync, readFileSync: rf, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -559,20 +559,20 @@ test('Installer staging script & smartprint:// URI pairing helper validation', a
 
     // Invalid URI rejected cleanly
     assert.throws(() => {
-      execFileSync(process.execPath, ['connector/link-uri.mjs', 'smartprint://pair?url=http://evil.com&token=bad'], {
+      execFileSync(process.execPath, ['connector/link-uri.mjs', 'printflow://pair?url=http://evil.com&token=bad'], {
         env: { ...process.env, LOCALAPPDATA: tmpAppData }, stdio: 'pipe'
       });
     });
 
     // Valid HTTPS URI writes pair-request.json cleanly
     const goodTok = 'AbCdEfGhIjKlMnOpQrStUvWxYz123456';
-    execFileSync(process.execPath, ['connector/link-uri.mjs', `smartprint://pair?url=https://smartprint-2-0.onrender.com&token=${goodTok}`], {
+    execFileSync(process.execPath, ['connector/link-uri.mjs', `printflow://pair?url=https://printflow-2-0.onrender.com&token=${goodTok}`], {
       env: { ...process.env, LOCALAPPDATA: tmpAppData }, stdio: 'pipe'
     });
-    const reqFile = join(tmpAppData, 'SmartPrintConnector', 'pair-request.json');
+    const reqFile = join(tmpAppData, 'PrintFlowConnector', 'pair-request.json');
     assert.ok(existsSync(reqFile));
     const parsed = JSON.parse(rf(reqFile, 'utf8'));
-    assert.equal(parsed.url, 'https://smartprint-2-0.onrender.com');
+    assert.equal(parsed.url, 'https://printflow-2-0.onrender.com');
     assert.equal(parsed.pairingToken, goodTok);
   } finally {
     rmSync(tmpStage, { recursive: true, force: true });

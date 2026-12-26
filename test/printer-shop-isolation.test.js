@@ -48,7 +48,7 @@ test('connecting a printer issues a fresh key and never shows it online before i
   assert.equal(added.status, 200);
   assert.match(added.body.token, /^[a-f0-9]{64}$/);
   assert.equal('setup' in added.body, false, 'no copy-paste command is offered any more');
-  assert.ok(!existsSync(join(sandbox, 'SmartPrintConnector')), 'the server never writes connector settings or starts a connector');
+  assert.ok(!existsSync(join(sandbox, 'PrintFlowConnector')), 'the server never writes connector settings or starts a connector');
 
   let [device] = (await request('/api/owner/devices', { cookie: owner })).body;
   assert.equal(device.heartbeat, null);

@@ -350,7 +350,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     const zip = buildConnectorZip({ origin, pairingToken });
     res.set({
       'Content-Type': 'application/zip',
-      'Content-Disposition': 'attachment; filename="SmartPrint-Connector.zip"',
+      'Content-Disposition': 'attachment; filename="PrintFlow-Connector.zip"',
       'Cache-Control': 'no-store'
     });
     res.send(zip);

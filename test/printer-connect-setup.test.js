@@ -173,7 +173,7 @@ test('local-bridge /set-default and /refresh endpoints work with trusted origin'
 });
 
 test('the live dashboard can scan and rescan a new unpaired Windows connector', async t => {
-  const production = 'https://smartprint-2-0.onrender.com';
+  const production = 'https://printflow-2-0.onrender.com';
   const scannedAt = '2026-12-02T10:00:00.000Z';
   const rescannedAt = '2026-12-02T10:01:00.000Z';
   const printer = { name: 'Shop USB Printer', portName: 'USB001' };
@@ -581,8 +581,8 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   globalThis.confirm = () => confirmAnswer;
   globalThis.fetch = (url, init = {}) => {
     const target = String(url);
-    if (target.startsWith('http://127.0.0.1:17631')) {
-      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17631'.length), {
+    if (target.startsWith('http://127.0.0.1:17632')) {
+      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17632'.length), {
         ...init,
         headers: { ...(init.headers || {}), Origin: serverBase }
       });
@@ -740,6 +740,25 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   assert.equal(cfg.ShopId, null);
   assert.equal(cfg.Printers.length, 0);
   assert.equal((await api('/api/owner/connectors')).connectors[0].status, 'revoked');
+
+  // 3. Foreign software / different-origin connector (e.g. AkyTeq on localhost:3001) is completely ignored
+  globalThis.fetch = (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith('http://127.0.0.1:17632/status') || target.startsWith('http://localhost:17632/status')) {
+      return Promise.resolve(Response.json({
+        app: 'smartprint-connector',
+        linked: true,
+        server: 'http://localhost:3001',
+        shopId: 'akyteq-shop',
+        shopName: 'AkyTeq'
+      }));
+    }
+    return origFetch(url, init);
+  };
+  await renderPrinterConnectPage({ api, workspace, escape, notify });
+  assert.doesNotMatch(currentHtml, /AkyTeq/);
+  assert.doesNotMatch(currentHtml, /localhost:3001/);
+  assert.doesNotMatch(currentHtml, /Connector ownership conflict/);
 });
 
 test('Windows integration: real getWindowsPrinters and probePrinterCapabilities on win32', { skip: process.platform !== 'win32' }, async () => {

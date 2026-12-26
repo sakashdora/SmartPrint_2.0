@@ -159,11 +159,11 @@ export function buildConnectorZip({ origin, pairingToken = null }) {
   ].join('\r\n');
 
   const readmeTxt = [
-    `SmartPrint Windows Shop Connector v${CONNECTOR_VERSION}`,
+    `PrintFlow Windows Shop Connector v${CONNECTOR_VERSION}`,
     '====================================================',
     '',
     'Quick Setup:',
-    '1. Extract this entire ZIP folder to your PC (for example C:\\SmartPrintConnector).',
+    '1. Extract this entire ZIP folder to your PC (for example C:\\PrintFlowConnector).',
     '2. Double-click start-connector.bat.',
     '   (Runs in the background & auto-starts with Windows; safe to close the setup window!)',
     '   (Pre-linked to your shop: no browser localhost permissions required!)',
