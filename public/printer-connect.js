@@ -2,7 +2,7 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad, invalidatePrefix } from './cache.js';
 
-const CONNECTOR_ORIGINS = ['http://127.0.0.1:17632', 'http://localhost:17632'];
+const CONNECTOR_ORIGINS = ['http://127.0.0.1:17650', 'http://localhost:17650', 'http://127.0.0.1:17651', 'http://localhost:17651'];
 let preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
 let lastFetchRef = null;
 const BRANDS = ['HP', 'Brother', 'Epson', 'Canon'];
@@ -81,10 +81,10 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
   }
   const candidates = [
     preferredConnector,
-    { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true },
-    { origin: CONNECTOR_ORIGINS[0], useAddressSpace: false },
-    { origin: CONNECTOR_ORIGINS[1], useAddressSpace: true },
-    { origin: CONNECTOR_ORIGINS[1], useAddressSpace: false }
+    ...CONNECTOR_ORIGINS.flatMap(origin => [
+      { origin, useAddressSpace: true },
+      { origin, useAddressSpace: false }
+    ])
   ].filter((c, idx, arr) => arr.findIndex(x => x.origin === c.origin && x.useAddressSpace === c.useAddressSpace) === idx);
 
   let lastErr;
@@ -98,22 +98,24 @@ async function connectorCall(path, { method = 'GET', body, timeout = method === 
         ...(body ? { body: JSON.stringify(body) } : {}),
         signal: combineSignals(timeout, signal)
       });
-      preferredConnector = candidate;
-      connectorDeadUntil = 0;
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
       if (path.startsWith('/status')) {
         if (data.app !== 'printflow-connector') {
-          throw Object.assign(new Error('Ignoring non-PrintFlow connector.'), { status: 404 });
+          lastErr = Object.assign(new Error('Ignoring non-PrintFlow connector.'), { status: 404 });
+          continue;
         }
         if (data.linked && data.server) {
           let remoteOrigin = '';
           try { remoteOrigin = new URL(data.server).origin; } catch {}
           if (remoteOrigin && remoteOrigin !== location.origin) {
-            throw Object.assign(new Error('Connector is registered to a different platform.'), { status: 404 });
+            lastErr = Object.assign(new Error('Connector is registered to a different platform.'), { status: 404 });
+            continue;
           }
         }
       }
+      preferredConnector = candidate;
+      connectorDeadUntil = 0;
       return data;
     } catch (err) {
       if (err?.name === 'AbortError' && signal?.aborted) throw err;

@@ -314,10 +314,10 @@ test('Connector bridge trusts deployed Render origins, allows localhost fallback
   });
   const res = await fetch(`${srv}/api/health`);
   const csp = res.headers.get('content-security-policy') || '';
-  assert.match(csp, /http:\/\/127\.0\.0\.1:17632/);
-  assert.match(csp, /http:\/\/localhost:17632/);
+  assert.match(csp, /http:\/\/127\.0\.0\.1:17650/);
+  assert.match(csp, /http:\/\/localhost:17650/);
 
-  // Simulate fallback when 127.0.0.1 is blocked or targetAddressSpace rejects and http://localhost:17632 succeeds
+  // Simulate fallback when 127.0.0.1 is blocked or targetAddressSpace rejects and http://localhost:17650 succeeds
   const { renderPrinterConnectPage } = await import('../public/printer-connect.js');
   const { stopUpdates } = await import('../public/live.js');
   const prev = { fetch: globalThis.fetch, document: globalThis.document, location: globalThis.location };
@@ -328,14 +328,14 @@ test('Connector bridge trusts deployed Render origins, allows localhost fallback
   globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, hidden: false, activeElement: null };
   globalThis.fetch = async (url, init = {}) => {
     calls.push({ url: String(url), addr: init.targetAddressSpace ?? null });
-    if (String(url).startsWith('http://127.0.0.1:17632')) throw new TypeError('Failed to fetch');
+    if (String(url).startsWith('http://127.0.0.1:17650')) throw new TypeError('Failed to fetch');
     return Response.json({ app: 'printflow-connector', connectorId: 'fallback-c1', linked: false, printers: [{ name: 'USB Printer', isWired: true }] });
   };
 
   let html = '';
   const api = async path => path === '/api/owner/devices' ? [] : path === '/api/owner/printers/scan' ? [] : { shop: { id: 's1', name: 'Shop' }, connectors: [] };
   await renderPrinterConnectPage({ api, workspace: h => { html = h; }, escape: v => String(v ?? ''), notify: () => {} });
-  assert.ok(calls.some(c => c.url.startsWith('http://localhost:17632')), 'connectorCall falls back to http://localhost:17632');
+  assert.ok(calls.some(c => c.url.startsWith('http://localhost:17650')), 'connectorCall falls back to http://localhost:17650');
   assert.match(html, /USB Printer/);
 });
 
@@ -381,9 +381,12 @@ test('1-click Connector ZIP download pre-configures origin, and auto-updater ver
     off += 30 + nameLen + extraLen + compSize;
   }
   assert.ok(extracted.has('package.json'));
+  assert.equal(JSON.parse(extracted.get('package.json')).name, 'printflow-connector');
   assert.equal(JSON.parse(extracted.get('package.json')).type, 'module');
-  assert.match(extracted.get('.env') || '', /SMARTPRINT_URL=https:\/\/custom-shop\.onrender\.com/);
-  assert.match(extracted.get('.env') || '', /SMARTPRINT_TRUSTED_ORIGINS=https:\/\/custom-shop\.onrender\.com/);
+  assert.match(extracted.get('.env') || '', /PRINTFLOW_BRIDGE_PORT=17650/);
+  assert.match(extracted.get('.env') || '', /PRINTFLOW_URL=https:\/\/custom-shop\.onrender\.com/);
+  assert.match(extracted.get('.env') || '', /PRINTFLOW_TRUSTED_ORIGINS=https:\/\/custom-shop\.onrender\.com/);
+  assert.match(extracted.get('.env') || '', /PRINTFLOW_PAIRING_TOKEN=/);
   for (const rel of CONNECTOR_FILES) assert.ok(extracted.has(rel), `ZIP contains ${rel}`);
 
   // Device heartbeat exposes bundleHash & bundle endpoint returns verifiable bundle
@@ -523,7 +526,7 @@ test('Cloud-Relay zero-loopback auto-pairing, 6-digit link code, remote commands
   globalThis.document = { querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, hidden: false, activeElement: null };
   globalThis.fetch = (url, init = {}) => {
     const s = String(url);
-    if (s.includes(':17632')) return Promise.reject(new TypeError('Loopback blocked'));
+    if (s.includes(':17650') || s.includes(':17651')) return Promise.reject(new TypeError('Loopback blocked'));
     return origFetch(url, init);
   };
   let html = '';

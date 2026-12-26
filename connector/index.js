@@ -75,14 +75,16 @@ const connectorId = config.ConnectorId;
 let connectorToken = config.ConnectorToken || null;
 let shopId = config.ShopId || null;
 let shopName = config.ShopName || null;
-let base = (process.env.SMARTPRINT_URL || config.Url || 'http://localhost:3000').replace(/\/+$/, '');
+let base = (process.env.PRINTFLOW_URL || process.env.SMARTPRINT_URL || config.Url || 'http://localhost:3000').replace(/\/+$/, '');
 const processorSecret = process.env.PROCESSOR_SECRET || config.ProcessorSecret;
 
 // A PC set up from the dashboard's one-time key starts with environment variables only. Save them on first run so a
 // restart or the Windows startup task reconnects without the key. Existing printers are never overwritten here.
-if (process.env.SMARTPRINT_DEVICE_TOKEN && !config.Printers.length) {
+const envDeviceTok = process.env.PRINTFLOW_DEVICE_TOKEN || process.env.SMARTPRINT_DEVICE_TOKEN;
+const envPrinterName = process.env.PRINTFLOW_PRINTER || process.env.SMARTPRINT_PRINTER || '';
+if (envDeviceTok && !config.Printers.length) {
   try {
-    config = normalizeConfig({ ...config, Url: base, Token: process.env.SMARTPRINT_DEVICE_TOKEN, Printer: process.env.SMARTPRINT_PRINTER || '', LastUpdated: new Date().toISOString() });
+    config = normalizeConfig({ ...config, Url: base, Token: envDeviceTok, Printer: envPrinterName, LastUpdated: new Date().toISOString() });
     await saveConfig({ ...config, Token: config.Printers[0].Token, Printer: config.Printers[0].Name });
     log(`[Connector] Saved connection settings to ${settingsPath}.`);
   } catch (err) { log(`[Connector] Could not save settings: ${err.message}`); }
@@ -576,68 +578,90 @@ async function cloudRelayTick() {
 }
 
 log('============================================================');
-log(`       SmartPrint Windows Shop Connector · v${CONNECTOR_VERSION}          `);
+log(`       PrintFlow Windows Shop Connector · v${CONNECTOR_VERSION}          `);
 log('============================================================');
 log(`  Server URL  : ${base}`);
 log(`  Printers    : ${config.Printers.length ? config.Printers.map(p => p.Name).join(', ') : '(none linked yet)'}`);
 log(`  Print Engine: ${sumatra ? 'SumatraPDF Portable (' + sumatra + ')' : 'Native Windows Print Spooler (SumatraPDF checking in background)'}`);
-try {
-  bridgeServer = await startBridge({
-    state: () => {
-      const list = [...workers.values()];
-      const latestBeat = list.reduce((max, w) => Math.max(max, w.lastHeartbeatAt || 0), 0);
-      return {
-        base,
-        connectorId,
-        connectorVersion: CONNECTOR_VERSION,
-        bundleHash: updater.getLocalHash(),
-        machineId,
-        machineName,
-        shopId,
-        shopName,
-        lastHeartbeatAt: latestBeat ? new Date(latestBeat).toISOString() : null,
-        lastScanAt: lastScan.at ? new Date(lastScan.at).toISOString() : null,
-        lastScanError: lastScan.error,
-        linked: list.some(w => !w.authFailed),
-        needsRelink: list.length > 0 && list.every(w => w.authFailed),
-        printer: list[0]?.name ?? '',
-        linkedPrinters: list.map(w => ({ name: w.name, authFailed: w.authFailed }))
-      };
-    },
-    printers: ({ fresh, includeVirtual } = {}) => collectLocalPrinters({ maxAge: fresh ? 0 : 15000, includeVirtual }),
-    pair, unpair, release,
-    setDefault: async ({ printer }) => {
-      await setDefaultWindowsPrinter(printer);
-      lastScan.at = 0;
-      await scanAndReportLocalPrinters().catch(() => { });
-    },
-    refresh: async () => {
-      lastScan.at = 0;
-      const list = await collectLocalPrinters({ maxAge: 0 });
-      await scanAndReportLocalPrinters().catch(() => { });
-      return { printers: list, lastScanAt: lastScan.at ? new Date(lastScan.at).toISOString() : null };
-    },
-    // Installed drivers with their maker, cached for a minute (listing them takes a second or two).
-    drivers: async () => {
-      if (Date.now() - driverCache.at > 60000) driverCache = { at: Date.now(), list: await listInstalledDrivers() };
-      return driverCache.list.map(name => ({ name, manufacturer: detectManufacturer('', name) }));
-    },
-    probe: ({ ip }) => probePrinterAddress(ip),
-    addNetworkPrinter: async input => {
-      const added = await addNetworkPrinter(input, { existingNames: (await getWindowsPrinters()).map(p => p.Name) });
-      lastScan.at = 0; driverCache.at = 0;
-      log(`[Connector] Added network printer "${added.name}" (${added.ip}) using the installed driver "${added.driver}".`);
-      return added;
-    }
-  }, { extraOrigins: String(process.env.PRINTFLOW_TRUSTED_ORIGINS || process.env.SMARTPRINT_TRUSTED_ORIGINS || '').split(',').filter(Boolean), log });
-} catch (err) {
-  if (err.code === 'EADDRINUSE') {
-    // One connector per PC: a second copy would compete for the same jobs.
-    log(`[Connector] Another PrintFlow connector is already running on this PC (port ${BRIDGE_PORT}). Exiting.`);
-    cleanupPid();
-    process.exit(0);
+const bridgeTarget = {
+  state: () => {
+    const list = [...workers.values()];
+    const latestBeat = list.reduce((max, w) => Math.max(max, w.lastHeartbeatAt || 0), 0);
+    return {
+      base,
+      connectorId,
+      connectorVersion: CONNECTOR_VERSION,
+      bundleHash: updater.getLocalHash(),
+      machineId,
+      machineName,
+      shopId,
+      shopName,
+      lastHeartbeatAt: latestBeat ? new Date(latestBeat).toISOString() : null,
+      lastScanAt: lastScan.at ? new Date(lastScan.at).toISOString() : null,
+      lastScanError: lastScan.error,
+      linked: list.some(w => !w.authFailed),
+      needsRelink: list.length > 0 && list.every(w => w.authFailed),
+      printer: list[0]?.name ?? '',
+      linkedPrinters: list.map(w => ({ name: w.name, authFailed: w.authFailed }))
+    };
+  },
+  printers: ({ fresh, includeVirtual } = {}) => collectLocalPrinters({ maxAge: fresh ? 0 : 15000, includeVirtual }),
+  pair, unpair, release,
+  setDefault: async ({ printer }) => {
+    await setDefaultWindowsPrinter(printer);
+    lastScan.at = 0;
+    await scanAndReportLocalPrinters().catch(() => { });
+  },
+  refresh: async () => {
+    lastScan.at = 0;
+    const list = await collectLocalPrinters({ maxAge: 0 });
+    await scanAndReportLocalPrinters().catch(() => { });
+    return { printers: list, lastScanAt: lastScan.at ? new Date(lastScan.at).toISOString() : null };
+  },
+  // Installed drivers with their maker, cached for a minute (listing them takes a second or two).
+  drivers: async () => {
+    if (Date.now() - driverCache.at > 60000) driverCache = { at: Date.now(), list: await listInstalledDrivers() };
+    return driverCache.list.map(name => ({ name, manufacturer: detectManufacturer('', name) }));
+  },
+  probe: ({ ip }) => probePrinterAddress(ip),
+  addNetworkPrinter: async input => {
+    const added = await addNetworkPrinter(input, { existingNames: (await getWindowsPrinters()).map(p => p.Name) });
+    lastScan.at = 0; driverCache.at = 0;
+    log(`[Connector] Added network printer "${added.name}" (${added.ip}) using the installed driver "${added.driver}".`);
+    return added;
   }
-  log(`[Connector] Dashboard link unavailable: ${err.message}`);
+};
+const extraOrigins = String(process.env.PRINTFLOW_TRUSTED_ORIGINS || process.env.SMARTPRINT_TRUSTED_ORIGINS || '').split(',').filter(Boolean);
+const preferredBridgePort = Number(process.env.PRINTFLOW_BRIDGE_PORT || process.env.SMARTPRINT_BRIDGE_PORT) || BRIDGE_PORT;
+for (const candidatePort of [preferredBridgePort, preferredBridgePort + 1, preferredBridgePort + 2]) {
+  try {
+    bridgeServer = await startBridge(bridgeTarget, { port: candidatePort, extraOrigins, log });
+    break;
+  } catch (err) {
+    if (err.code === 'EADDRINUSE') {
+      let sameApp = false;
+      try {
+        const res = await fetch(`http://127.0.0.1:${candidatePort}/status?printers=0`, {
+          headers: { Origin: 'http://127.0.0.1' },
+          signal: AbortSignal.timeout(1200)
+        });
+        const info = await res.json().catch(() => ({}));
+        sameApp = info?.app === 'printflow-connector';
+      } catch { }
+      if (sameApp) {
+        log(`[Connector] Another PrintFlow connector is already running on this PC (port ${candidatePort}). Exiting.`);
+        cleanupPid();
+        process.exit(0);
+      }
+      log(`[Connector] Port ${candidatePort} is occupied by another app; trying next port...`);
+      continue;
+    }
+    log(`[Connector] Dashboard link unavailable: ${err.message}`);
+    break;
+  }
+}
+if (!bridgeServer) {
+  log('[Connector] Local bridge port unavailable; continuing in Cloud-Relay mode.');
 }
 log('============================================================');
 
@@ -729,8 +753,8 @@ async function preparationLoop() {
 const preparing = preparationLoop();
 for (const worker of workers.values()) worker.start();
 
-// Auto-register via baked SMARTPRINT_PAIRING_TOKEN (from downloaded ZIP .env) if not yet registered
-const envPairTok = (process.env.SMARTPRINT_PAIRING_TOKEN || '').trim();
+// Auto-register via baked PRINTFLOW_PAIRING_TOKEN / SMARTPRINT_PAIRING_TOKEN (from downloaded ZIP .env)
+const envPairTok = (process.env.PRINTFLOW_PAIRING_TOKEN || process.env.SMARTPRINT_PAIRING_TOKEN || '').trim();
 if (envPairTok && !connectorToken && config.UsedPairingToken !== envPairTok) {
   registerCloudRelay({ url: base, pairingToken: envPairTok }).catch(err => {
     log(`[Connector] Auto-pairing notice: ${err.message}`);

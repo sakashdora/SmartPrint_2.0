@@ -191,7 +191,7 @@ async function busy(button, action) {
   try { await action(); } catch (error) { notify(error.message); } finally { if (button) button.disabled = false; }
 }
 async function customer() {
-  const { renderCustomer } = await import('./customer.js');
+  const { renderCustomer } = await import('./customer.js?v=2.6.0');
   return renderCustomer({ api, mount, money, escape, health, notify, onOrder: (result, method) => {
     receipt = { id: result.id, token: result.token };
     checkoutOrderId = method === 'online' ? result.id : undefined;
@@ -202,7 +202,7 @@ async function customer() {
   } });
 }
 async function tracking() {
-  const { trackingPage } = await import('./workspaces.js');
+  const { trackingPage } = await import('./workspaces.js?v=2.6.0');
   const openCheckout = Boolean(receipt && checkoutOrderId === receipt.id);
   const initialOrder = pendingCheckoutOrder?.id === receipt?.id ? pendingCheckoutOrder : null;
   const initialPaymentData = openCheckout ? pendingPaymentData : null;
@@ -632,7 +632,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
   startNotificationStream();
   if (view === 'shop-finance') {
     workspacePending('shop-finance', false);
-    const { financePage } = await import('./shop-finance.js');
+    const { financePage } = await import('./shop-finance.js?v=2.6.0');
     if (nav.isStale()) return;
     return financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin: false, nav });
   }
@@ -640,7 +640,7 @@ async function owner(view, nav = activeNavContext(), opts = {}) {
   if (view === 'payments') { location.hash = 'shop-finance'; return; }
   if (view === 'printers') {
     workspacePending('printers', false);
-    const { printersPage } = await import('./workspaces.js');
+    const { printersPage } = await import('./workspaces.js?v=2.6.0');
     if (nav.isStale()) return;
     return printersPage({ api, workspace, workspacePending, setNavProgress, escape, notify, nav, userId: me?.id || '' });
   }
@@ -1040,7 +1040,7 @@ async function admin(view, nav = activeNavContext(), opts = {}) {
   if (view === 'admin-printers') { setHashQuiet('admin'); view = 'admin'; }
   if (view === 'admin-finance') {
     workspacePending('admin-finance', true);
-    const { financePage } = await import('./shop-finance.js');
+    const { financePage } = await import('./shop-finance.js?v=2.6.0');
     if (nav.isStale()) return;
     return financePage({ api, workspace, workspacePending, setNavProgress, money, time, escape, notify, busy, admin: true, nav });
   }
@@ -1421,7 +1421,7 @@ function prefetchView(rawTarget) {
   } else if (target === 'admin-finance') {
     import('./shop-finance.js').then(m => m.prefetchFinance(api, { admin: true })).catch(() => {});
   } else if (target === 'printers') {
-    import('./printer-connect.js').then(m => m.prefetchPrinters(api, null, me?.id || '')).catch(() => {});
+    import('./printer-connect.js?v=2.6.0').then(m => m.prefetchPrinters(api, null, me?.id || '')).catch(() => {});
   } else if (target === 'account') {
     import('./workspaces.js').catch(() => {});
     swrLoad('account:mfa-status', () => api('/api/auth/mfa/status'), { maxAgeMs: 25000 }).catch(() => {});
@@ -1458,7 +1458,7 @@ function scheduleIdlePreload() {
       import('./shop-finance.js').catch(() => {});
     } else if (me.role === 'field_worker') {
       import('./field.js').catch(() => {});
-      import('./printer-connect.js').catch(() => {});
+      import('./printer-connect.js?v=2.6.0').catch(() => {});
     }
   };
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });

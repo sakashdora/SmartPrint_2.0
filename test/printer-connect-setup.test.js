@@ -581,8 +581,8 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   globalThis.confirm = () => confirmAnswer;
   globalThis.fetch = (url, init = {}) => {
     const target = String(url);
-    if (target.startsWith('http://127.0.0.1:17632')) {
-      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17632'.length), {
+    if (target.startsWith('http://127.0.0.1:17650')) {
+      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17650'.length), {
         ...init,
         headers: { ...(init.headers || {}), Origin: serverBase }
       });
@@ -744,7 +744,8 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   // 3. Foreign software / different-origin connector (e.g. AkyTeq on localhost:3001) is completely ignored
   globalThis.fetch = (url, init = {}) => {
     const target = String(url);
-    if (target.startsWith('http://127.0.0.1:17632/status') || target.startsWith('http://localhost:17632/status')) {
+    if (target.startsWith('http://127.0.0.1:17650/status') || target.startsWith('http://localhost:17650/status') ||
+        target.startsWith('http://127.0.0.1:17651/status') || target.startsWith('http://localhost:17651/status')) {
       return Promise.resolve(Response.json({
         app: 'smartprint-connector',
         linked: true,
