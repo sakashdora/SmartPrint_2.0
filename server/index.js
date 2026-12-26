@@ -133,6 +133,16 @@ export async function createApp({ database, seed = true } = {}) {
     readCache.invalidateShop(order.shop_id);
     readCache.invalidateAdmin();
     notifyOrderUpdate(order.id, { status: targetStatus, payment: 'paid' });
+    if (targetStatus === 'payment_review') {
+      createNotification(db, {
+        shopId: order.shop_id,
+        orderId: order.id,
+        eventType: 'payment.review_required',
+        title: 'Online payment requires review',
+        body: `Order #${order.id.slice(0, 8).toUpperCase()} (₹${(order.amount / 100).toFixed(2)}) was flagged for payment review (Ref: ${reference}).`,
+        data: { orderId: order.id, reference, amount: order.amount }
+      }).catch(() => {});
+    }
     return targetStatus === 'queued';
   };
   const dispatchPaidOrder = async order => {
@@ -156,8 +166,8 @@ export async function createApp({ database, seed = true } = {}) {
           const pdfBytes = await readShopDocumentBytes(doc, key);
           const mailed = await sendPrintEmail(db, {
             to: station.printerEmail,
-            subject: `SmartPrint Order #${order.id.slice(0, 8).toUpperCase()} - ${fileName}`,
-            text: `Paid SmartPrint order #${order.id.slice(0, 8).toUpperCase()} (${order.pages} pages, ${parsed.copies || 1} copy/copies).`,
+            subject: `PrintFlow Order #${order.id.slice(0, 8).toUpperCase()} - ${fileName}`,
+            text: `Paid PrintFlow order #${order.id.slice(0, 8).toUpperCase()} (${order.pages} pages, ${parsed.copies || 1} copy/copies).`,
             filename: fileName,
             bytes: pdfBytes
           });
@@ -403,50 +413,96 @@ export async function createApp({ database, seed = true } = {}) {
     const [doc] = await db.query('SELECT * FROM documents WHERE id=$1', [quote.document_id]);
     if (!doc) throw fail(404, 'File has expired.'); sendPdf(req, res, await readShopDocumentBytes(doc, key));
   });
+  const releaseCreatingMarker = async (orderId, marker) => {
+    await db.query(
+      "UPDATE orders SET provider_order=NULL WHERE id=$1 AND provider_order=$2 AND payment='pending'",
+      [orderId, marker]
+    ).catch(err => console.warn('[Razorpay] Could not release creating marker:', err.message));
+  };
+
   const prepareRazorpayOrder = async (order, { skipPrinterCheck = false } = {}) => {
     const keyId = process.env.RAZORPAY_KEY_ID, secret = process.env.RAZORPAY_KEY_SECRET;
     if (!config.payments || !keyId || !secret) throw fail(503, 'Online payments are unavailable.');
     if (order.method !== 'online') throw fail(409, 'This order uses counter payment. To pay online, choose Razorpay on your next order.');
-    if (!order.provider_order) {
+    let activeOrder = order;
+    if (activeOrder.provider_order?.startsWith('creating:')) {
+      // Recover automatically from an interrupted Razorpay order-creation attempt.
+      let recoveredId = null;
+      try {
+        const lookup = await razorpayBreaker.exec(async () => {
+          const response = await fetch(`https://api.razorpay.com/v1/orders?receipt=${encodeURIComponent(activeOrder.id)}`, {
+            headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}` },
+            signal: AbortSignal.timeout(10000)
+          });
+          if (!response.ok) throw Object.assign(new Error(`Razorpay ${response.status}`), { upstreamStatus: response.status });
+          return response.json();
+        }, { isFailure: err => !err.upstreamStatus || err.upstreamStatus >= 500 || err.upstreamStatus === 429 });
+        const match = Array.isArray(lookup?.items)
+          ? lookup.items.find(item => typeof item?.id === 'string' && /^order_[a-zA-Z0-9_]+$/.test(item.id) &&
+              item.amount === activeOrder.amount && item.currency === 'INR' && item.receipt === activeOrder.id)
+          : null;
+        if (match) recoveredId = match.id;
+      } catch {
+        throw fail(409, 'Payment setup needs reconciliation. Contact the shop.');
+      }
+      if (recoveredId) {
+        await db.transaction(async tx => {
+          await tx.query('UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order=$3', [recoveredId, activeOrder.id, activeOrder.provider_order]);
+          await tx.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2', [new Date(Date.now() + 60_000).toISOString(), activeOrder.id]);
+        });
+        return { key: keyId, order_id: recoveredId, amount: activeOrder.amount, currency: 'INR' };
+      }
+      await releaseCreatingMarker(activeOrder.id, activeOrder.provider_order);
+      activeOrder = { ...activeOrder, provider_order: null };
+    }
+    if (!activeOrder.provider_order) {
       const [docRows, availability] = await Promise.all([
-        db.query('SELECT id FROM documents WHERE id=$1 AND expires>$2', [order.document_id, now()]),
-        skipPrinterCheck ? Promise.resolve({ available: true, manual: false }) : shopPrinterAvailability(db, order.shop_id, JSON.parse(order.options))
+        db.query('SELECT id FROM documents WHERE id=$1 AND expires>$2', [activeOrder.document_id, now()]),
+        skipPrinterCheck ? Promise.resolve({ available: true, manual: false }) : shopPrinterAvailability(db, activeOrder.shop_id, JSON.parse(activeOrder.options))
       ]);
       if (!docRows.length) throw fail(409, 'The print file expired. Upload it again before paying.');
       if (!availability.available || (requireAutomaticPrinter && availability.manual)) {
         throw fail(409, (availability.reason ?? 'This shop needs a connected printer for online checkout.') + ' You have not been charged.');
       }
       const marker = `creating:${randomUUID()}`;
-      const transfers = await finance.claimCheckout(order, marker);
-      const provider = await razorpayBreaker.exec(async () => {
-        const response = await fetch('https://api.razorpay.com/v1/orders', {
-          method: 'POST',
-          headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ amount: order.amount, currency: 'INR', receipt: order.id, ...(transfers ? { transfers } : {}) }),
-          signal: AbortSignal.timeout(15000)
-        });
-        if (!response.ok) throw Object.assign(fail(503, 'Payment setup needs reconciliation. Contact the shop; do not pay twice.'), { upstreamStatus: response.status });
-        return response.json();
-      }, { isFailure: err => !err.upstreamStatus || err.upstreamStatus >= 500 || err.upstreamStatus === 429 });
+      const transfers = await finance.claimCheckout(activeOrder, marker);
+      let provider;
+      try {
+        provider = await razorpayBreaker.exec(async () => {
+          const response = await fetch('https://api.razorpay.com/v1/orders', {
+            method: 'POST',
+            headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ amount: activeOrder.amount, currency: 'INR', receipt: activeOrder.id, ...(transfers ? { transfers } : {}) }),
+            signal: AbortSignal.timeout(15000)
+          });
+          if (!response.ok) throw Object.assign(fail(503, 'Payment setup needs reconciliation. Contact the shop; do not pay twice.'), { upstreamStatus: response.status });
+          return response.json();
+        }, { isFailure: err => !err.upstreamStatus || err.upstreamStatus >= 500 || err.upstreamStatus === 429 });
+      } catch (err) {
+        if (err.upstreamStatus && err.upstreamStatus < 500) {
+          await releaseCreatingMarker(activeOrder.id, marker);
+        }
+        throw err;
+      }
       if (typeof provider.id !== 'string' || !/^order_[a-zA-Z0-9_]+$/.test(provider.id) ||
-          provider.amount !== order.amount || provider.currency !== 'INR' || provider.receipt !== order.id) {
+          provider.amount !== activeOrder.amount || provider.currency !== 'INR' || provider.receipt !== activeOrder.id) {
+        await releaseCreatingMarker(activeOrder.id, marker);
         throw fail(503, 'Payment setup could not be verified.');
       }
       await db.transaction(async tx => {
-        const saved = await tx.query('UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order=$3 RETURNING id', [provider.id, order.id, marker]);
+        const saved = await tx.query('UPDATE orders SET provider_order=$1 WHERE id=$2 AND provider_order=$3 RETURNING id', [provider.id, activeOrder.id, marker]);
         if (!saved.length) throw fail(409, 'Payment setup changed. Refresh the receipt before paying.');
-        await tx.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2', [new Date(Date.now() + 60_000).toISOString(), order.id]);
+        await tx.query('UPDATE order_gateway_finance SET next_check=$1 WHERE order_id=$2', [new Date(Date.now() + 60_000).toISOString(), activeOrder.id]);
       });
-      return { key: keyId, order_id: provider.id, amount: order.amount, currency: 'INR' };
+      return { key: keyId, order_id: provider.id, amount: activeOrder.amount, currency: 'INR' };
     }
-    if (order.provider_order.startsWith('creating:')) throw fail(409, 'Payment setup needs reconciliation. Contact the shop.');
     const [docRows, gatewayRows] = await Promise.all([
-      db.query('SELECT id FROM documents WHERE id=$1 AND expires>$2', [order.document_id, now()]),
-      db.query('SELECT mode FROM order_gateway_finance WHERE order_id=$1', [order.id])
+      db.query('SELECT id FROM documents WHERE id=$1 AND expires>$2', [activeOrder.document_id, now()]),
+      db.query('SELECT mode FROM order_gateway_finance WHERE order_id=$1', [activeOrder.id])
     ]);
     if (!docRows.length) throw fail(409, 'The print file expired. Upload it again before paying.');
     if (gatewayRows[0] && gatewayRows[0].mode !== config.paymentMode) throw fail(409, 'This checkout was opened in a different Razorpay mode. Contact the shop.');
-    return { key: keyId, order_id: order.provider_order, amount: order.amount, currency: 'INR' };
+    return { key: keyId, order_id: activeOrder.provider_order, amount: activeOrder.amount, currency: 'INR' };
   };
 
   app.post('/api/orders', async (req, res) => {

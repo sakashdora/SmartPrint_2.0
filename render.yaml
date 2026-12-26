@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: smartprint
+    name: printflow
     runtime: node
     region: singapore
     plan: free
@@ -15,9 +15,21 @@ services:
         value: 3000
       - key: PG_POOL_MAX
         value: 10
+      - key: PAYMENT_SETTLEMENT_MODE
+        value: single_merchant
+      - key: PUBLIC_BASE_URL
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: FILE_ENCRYPTION_KEY
         sync: false
       - key: CRON_SECRET
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: RAZORPAY_LIVE_ENABLED
         sync: false

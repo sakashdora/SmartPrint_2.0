@@ -316,7 +316,7 @@ export async function financePage({ api, workspace, workspacePending, setNavProg
         notify(action === 'approve' ? 'Refund status updated from Razorpay.' : 'Refund request declined.');
       } else if (action === 'reconcile') {
         const pending = order.provider_order?.startsWith('creating:');
-        const providerOrderId = pending ? prompt('Enter the Razorpay order ID for this SmartPrint receipt.')?.trim() : undefined;
+        const providerOrderId = pending ? prompt('Enter the Razorpay order ID for this PrintFlow receipt.')?.trim() : undefined;
         if (pending && !providerOrderId) return;
         await api(`${path}/reconcile`, { method: 'POST', body: { providerOrderId } });
         notify('Reconciliation checked Razorpay for updates.');

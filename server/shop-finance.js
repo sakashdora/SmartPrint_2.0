@@ -74,10 +74,10 @@ export function shopFinance({ db, config, audit }) {
       const snapshot = await policy.fee(tx, order.shop_id, order.amount, account?.fee_bps);
       const net = snapshot.net;
       if ((account && net < 100) || net <= 0) throw fail(409, 'This order is below the minimum online transfer amount. Choose a counter payment.');
-      await tx.query('INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount) VALUES ($1,$2,$3,$4)', [
+      await tx.query('INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount) VALUES ($1,$2,$3,$4) ON CONFLICT(order_id) DO NOTHING', [
         order.id, config.paymentMode, account?.account_id ?? null, net
       ]);
-      await tx.query('INSERT INTO shop_fee_snapshots (order_id,rule_id,gross,fee,net,created) VALUES ($1,$2,$3,$4,$5,$6)',
+      await tx.query('INSERT INTO shop_fee_snapshots (order_id,rule_id,gross,fee,net,created) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(order_id) DO NOTHING',
         [order.id, snapshot.ruleId, snapshot.gross, snapshot.fee, snapshot.net, now()]);
       return account ? [{ account: account.account_id, amount: net, currency: 'INR', on_hold: true }] : null;
     });
