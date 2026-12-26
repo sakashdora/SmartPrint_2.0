@@ -114,6 +114,7 @@ if (sumatra && !existsSync(sumatra)) sumatra = null;
 
 // ---- one worker per linked printer -------------------------------------------------------------------------------
 const workers = new Map(); // lower-case printer name -> worker
+const skippedAutoConnect = new Set(); // lower-case printer names explicitly disconnected by shop owner
 let bridgeServer = null;
 const updater = createAutoUpdater({
   log,
@@ -346,7 +347,7 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
     body: JSON.stringify({ connectorId, machineName, version: CONNECTOR_VERSION }),
     signal: AbortSignal.timeout(35000)
   }).catch(err => ({ ok: false, status: err.message }));
-  if (!check.ok) throw Object.assign(new Error(`The SmartPrint server did not accept this device key (${check.status}).`), { status: 400 });
+  if (!check.ok) throw Object.assign(new Error(`The PrintFlow server did not accept this device key (${check.status}).`), { status: 400 });
   const beatData = await check.json().catch(() => ({}));
   const resolvedShopId = beatData.shopId || reqShopId || null;
   const resolvedShopName = beatData.shopName || reqShopName || null;
@@ -381,6 +382,7 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
   shopName = resolvedShopName;
   const previous = workers.get(keyOf(name));
   if (previous) await previous.stop();
+  skippedAutoConnect.delete(keyOf(name));
   const worker = makeWorker(name, token);
   worker.lastHeartbeatAt = Date.now();
   workers.set(keyOf(name), worker);
@@ -392,6 +394,7 @@ async function pair({ url, token, printer: chosen, shopId: reqShopId = null, sho
 }
 
 async function unpair({ printer: name }) {
+  skippedAutoConnect.add(keyOf(name));
   const worker = workers.get(keyOf(name));
   if (worker) { workers.delete(keyOf(name)); await worker.stop(); }
   config = removePrinter(loadConfig(), name);
@@ -407,6 +410,7 @@ async function unpair({ printer: name }) {
 async function release() {
   const prevWorkers = [...workers.values()];
   workers.clear();
+  skippedAutoConnect.clear();
   const activeWorker = prevWorkers.find(w => !w.authFailed);
   if (activeWorker) {
     await activeWorker.request('/api/device/release', { method: 'POST', body: { connectorId } }).catch(() => { });
@@ -453,6 +457,7 @@ async function registerCloudRelay({ url, pairingToken = null, linkCode = null })
   shopName = data.shopName || null;
   lastRelayScanAt = 0;
   lastRelayDriversAt = 0;
+  skippedAutoConnect.clear();
   config = normalizeConfig({
     ...loadConfig(),
     Url: base,
@@ -466,7 +471,66 @@ async function registerCloudRelay({ url, pairingToken = null, linkCode = null })
   });
   await saveConfig(config);
   log(`[Connector] Cloud-Relay connected to ${shopName || shopId} (${base}).`);
+  await syncAutoConnectPrinters({ force: true }).catch(err => {
+    log(`[Connector] Auto-connect notice: ${err.message}`);
+  });
   return data;
+}
+
+async function syncAutoConnectPrinters({ force = false, respectManualDisconnect = true } = {}) {
+  const autoFlag = String(process.env.PRINTFLOW_AUTO_CONNECT ?? process.env.SMARTPRINT_AUTO_CONNECT ?? '1').trim().toLowerCase();
+  if (['0', 'false', 'off', 'no'].includes(autoFlag)) return { connected: [], skipped: [] };
+  if (!connectorToken) return { connected: [], skipped: [] };
+  const printers = await collectLocalPrinters({ maxAge: force ? 0 : 15000 });
+  if (!printers.length) return { connected: [], skipped: [] };
+  const eligible = printers.filter(p => (
+    p && p.name &&
+    !p.isVirtual &&
+    !p.windowsBlocking &&
+    !/^(?:microsoft print to pdf|microsoft xps|onenote|fax|send to onenote)/i.test(p.name)
+  ));
+  const activeWorkerKeys = new Set([...workers.entries()].filter(([, w]) => !w.authFailed).map(([k]) => k));
+  const needLink = eligible.filter(p => {
+    const k = keyOf(p.name);
+    if (activeWorkerKeys.has(k)) return false;
+    if (respectManualDisconnect && skippedAutoConnect.has(k)) return false;
+    return true;
+  });
+  if (!needLink.length) return { connected: [], skipped: [] };
+  const res = await fetch(new URL('/api/connector/printers/autoconnect', base), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${connectorToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      printers: needLink,
+      respectManualDisconnect,
+      alreadyLinked: [...workers.values()].filter(w => !w.authFailed).map(w => w.name)
+    }),
+    signal: AbortSignal.timeout(25000)
+  });
+  if (!res.ok) return { connected: [], skipped: [] };
+  const data = await res.json().catch(() => ({}));
+  const connected = Array.isArray(data.connected) ? data.connected : [];
+  const skipped = Array.isArray(data.skipped) ? data.skipped : [];
+  for (const s of skipped) {
+    if (s?.reason === 'manually_disconnected' && s.name) skippedAutoConnect.add(keyOf(s.name));
+  }
+  if (connected.length) {
+    for (const item of connected) {
+      if (!item?.name || !item?.token) continue;
+      skippedAutoConnect.delete(keyOf(item.name));
+      config = upsertPrinter(loadConfig(), { url: base, name: item.name, token: item.token, shopId, shopName });
+      const prev = workers.get(keyOf(item.name));
+      if (prev) await prev.stop().catch(() => { });
+      const worker = makeWorker(item.name, item.token);
+      worker.lastHeartbeatAt = Date.now();
+      workers.set(keyOf(item.name), worker);
+      worker.start();
+      log(`[Connector] Auto-connected printer "${item.name}" (${item.color ? 'Colour' : 'B&W'}, ${item.duplex ? 'Duplex' : 'Simplex'}).`);
+    }
+    await saveConfig(config).catch(() => { });
+    scanAndReportLocalPrinters().catch(() => { });
+  }
+  return { connected, skipped };
 }
 
 async function processPendingPairFile() {
@@ -499,7 +563,10 @@ async function handleRelayCommand(cmd) {
       lastScan.at = 0;
       const list = await collectLocalPrinters({ maxAge: 0 });
       lastRelayScanAt = Date.now();
-      await report(true, { result: { printers: list } });
+      const auto = cmd.payload?.autoConnect === true
+        ? await syncAutoConnectPrinters({ force: false }).catch(() => ({ connected: [] }))
+        : { connected: [] };
+      await report(true, { result: { printers: list, autoConnected: auto.connected.map(c => c.name) } });
     } else if (cmd.type === 'connect-printer') {
       const p = cmd.payload || {};
       const out = await pair({ url: p.url || base, token: p.token, printer: p.printer, shopId: p.shopId || shopId, shopName: p.shopName || shopName, replace: Boolean(p.replace) });
@@ -528,10 +595,12 @@ async function cloudRelayTick() {
   if (!connectorToken) return false;
   let payload = { connectorId, machineId, machineName, version: CONNECTOR_VERSION };
   const nowMs = Date.now();
+  let didScan = false;
   if (nowMs - lastRelayScanAt >= 60_000) {
     try {
       payload.printers = await collectLocalPrinters({ maxAge: lastRelayScanAt ? 15000 : 0 });
       lastRelayScanAt = nowMs;
+      didScan = true;
     } catch { }
   }
   if (nowMs - lastRelayDriversAt >= 300_000) {
@@ -574,6 +643,9 @@ async function cloudRelayTick() {
   }
   const cmds = Array.isArray(data.commands) ? data.commands : [];
   for (const cmd of cmds) await handleRelayCommand(cmd);
+  if (didScan) {
+    await syncAutoConnectPrinters({ force: false }).catch(() => { });
+  }
   return cmds.length > 0;
 }
 
@@ -754,10 +826,15 @@ const preparing = preparationLoop();
 for (const worker of workers.values()) worker.start();
 
 // Auto-register via baked PRINTFLOW_PAIRING_TOKEN / SMARTPRINT_PAIRING_TOKEN (from downloaded ZIP .env)
+// or auto-connect newly detected ready printers for an already-paired connector.
 const envPairTok = (process.env.PRINTFLOW_PAIRING_TOKEN || process.env.SMARTPRINT_PAIRING_TOKEN || '').trim();
-if (envPairTok && !connectorToken && config.UsedPairingToken !== envPairTok) {
-  registerCloudRelay({ url: base, pairingToken: envPairTok }).catch(err => {
+if (envPairTok && config.UsedPairingToken !== envPairTok) {
+  await registerCloudRelay({ url: base, pairingToken: envPairTok }).catch(err => {
     log(`[Connector] Auto-pairing notice: ${err.message}`);
+  });
+} else if (connectorToken) {
+  await syncAutoConnectPrinters({ force: true }).catch(err => {
+    log(`[Connector] Auto-connect notice: ${err.message}`);
   });
 }
 

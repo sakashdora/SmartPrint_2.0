@@ -479,72 +479,102 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     res.json({ ok: true, connectorId });
   });
 
-  app.post('/api/owner/printers/autoconnect', owner, async (req, res) => {
-    const shop = await ownerShop(req);
-    const printerName = String(req.body.name || '').trim().slice(0, 100);
+  const autoconnectShopPrinter = async ({
+    shopId,
+    actorId,
+    name,
+    color: reqColor,
+    duplex: reqDuplex,
+    manual: reqManual = false,
+    portName: rawPort = null,
+    driverName: rawDriver = null,
+    connectionType: rawConnType = null,
+    isDefault: reqDefault = false,
+    paperSizes: rawPapers = null,
+    resolutionDpi: rawDpi = null,
+    machineName: rawMachine = null,
+    connectorId: rawConnId = null,
+    connectorVersion: rawConnVer = null,
+    replaceDeviceId: rawReplaceId = null,
+    skipIfManuallyDisconnected = false,
+    skipIfAlreadyLinked = false
+  }) => {
+    const printerName = String(name || '').trim().slice(0, 100);
     if (!printerName) throw fail(400, 'Choose a printer.');
 
-    const capability = flag => typeof req.body[flag] === 'boolean' ? (req.body[flag] ? 1 : 0) : undefined;
-    const manual = req.body.manual === true && capability('color') !== undefined && capability('duplex') !== undefined;
-    const portName = req.body.portName ? String(req.body.portName).trim().slice(0, 120) : null;
-    const driverName = req.body.driverName ? String(req.body.driverName).trim().slice(0, 150) : null;
-    const connectionType = req.body.connectionType ? String(req.body.connectionType).trim().slice(0, 60) : null;
-    const isDefault = req.body.isDefault === true ? 1 : 0;
-    const paperSizes = Array.isArray(req.body.paperSizes) ? JSON.stringify(req.body.paperSizes.slice(0, 12).map(s => String(s).slice(0, 40))) : null;
-    const resolutionDpi = Number.isInteger(Number(req.body.resolutionDpi)) && Number(req.body.resolutionDpi) > 0 ? Number(req.body.resolutionDpi) : null;
-    const machineName = req.body.machineName ? String(req.body.machineName).trim().slice(0, 100) : null;
-    const connectorId = req.body.connectorId ? String(req.body.connectorId).trim().slice(0, 100) : null;
-    const connectorVersion = req.body.connectorVersion ? String(req.body.connectorVersion).trim().slice(0, 40) : null;
-    const replaceDeviceId = req.body.replaceDeviceId ? String(req.body.replaceDeviceId).trim().slice(0, 100) : null;
+    const capability = val => typeof val === 'boolean' ? (val ? 1 : 0) : undefined;
+    const colFlag = capability(reqColor);
+    const dupFlag = capability(reqDuplex);
+    const manual = reqManual === true && colFlag !== undefined && dupFlag !== undefined;
+    const portName = rawPort ? String(rawPort).trim().slice(0, 120) : null;
+    const driverName = rawDriver ? String(rawDriver).trim().slice(0, 150) : null;
+    const connectionType = rawConnType ? String(rawConnType).trim().slice(0, 60) : null;
+    const isDefault = reqDefault === true ? 1 : 0;
+    const paperSizes = Array.isArray(rawPapers) ? JSON.stringify(rawPapers.slice(0, 12).map(s => String(s).slice(0, 40))) : null;
+    const resolutionDpi = Number.isInteger(Number(rawDpi)) && Number(rawDpi) > 0 ? Number(rawDpi) : null;
+    const machineName = rawMachine ? String(rawMachine).trim().slice(0, 100) : null;
+    const connectorId = rawConnId ? String(rawConnId).trim().slice(0, 100) : null;
+    const connectorVersion = rawConnVer ? String(rawConnVer).trim().slice(0, 40) : null;
+    const replaceDeviceId = rawReplaceId ? String(rawReplaceId).trim().slice(0, 100) : null;
 
     if (replaceDeviceId) {
       let retiredConnId = null;
       await db.transaction(async tx => {
-        const [oldDev] = await tx.query('SELECT id, connector_id FROM devices WHERE id=$1 AND shop_id=$2', [replaceDeviceId, shop.id]);
+        const [oldDev] = await tx.query('SELECT id, connector_id FROM devices WHERE id=$1 AND shop_id=$2', [replaceDeviceId, shopId]);
         if (oldDev) {
-          await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2', [oldDev.id, shop.id]);
+          await tx.query('UPDATE devices SET active=0 WHERE id=$1 AND shop_id=$2', [oldDev.id, shopId]);
           if (oldDev.connector_id && oldDev.connector_id !== connectorId) {
-            const [remaining] = await tx.query('SELECT id FROM devices WHERE shop_id=$1 AND connector_id=$2 AND active=1 LIMIT 1', [shop.id, oldDev.connector_id]);
+            const [remaining] = await tx.query('SELECT id FROM devices WHERE shop_id=$1 AND connector_id=$2 AND active=1 LIMIT 1', [shopId, oldDev.connector_id]);
             if (!remaining) {
-              await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3 AND status='active'", [now(), oldDev.connector_id, shop.id]);
+              await tx.query("UPDATE connectors SET status='revoked', revoked_at=$1 WHERE id=$2 AND shop_id=$3 AND status='active'", [now(), oldDev.connector_id, shopId]);
               retiredConnId = oldDev.connector_id;
             }
           }
-          await audit(tx, req.user.id, 'device.switched_system', oldDev.id);
+          await audit(tx, actorId, 'device.switched_system', oldDev.id);
         }
       });
-      if (retiredConnId) clearScannedPrinters(shop.id, retiredConnId);
+      if (retiredConnId) clearScannedPrinters(shopId, retiredConnId);
     }
 
     let [device] = connectorId
       ? await db.query(
           "SELECT id, name, active, color, duplex, cap_source, heartbeat, connector_id FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) AND (connector_id = $3 OR connector_id IS NULL) ORDER BY CASE WHEN connector_id = $3 THEN 0 ELSE 1 END, active DESC LIMIT 1",
-          [shop.id, printerName, connectorId]
+          [shopId, printerName, connectorId]
         )
       : await db.query(
           'SELECT id, name, active, color, duplex, cap_source, heartbeat, connector_id FROM devices WHERE shop_id=$1 AND LOWER(name) = LOWER($2) ORDER BY active DESC LIMIT 1',
-          [shop.id, printerName]
+          [shopId, printerName]
         );
+
+    if (skipIfManuallyDisconnected && device && Number(device.active) === 0) {
+      return { skipped: true, reason: 'manually_disconnected', id: device.id, name: device.name };
+    }
+
+    if (skipIfAlreadyLinked && device && Number(device.active) === 1 && (!connectorId || !device.connector_id || device.connector_id === connectorId)) {
+      await db.query(
+        'UPDATE devices SET port_name=COALESCE($1,port_name), driver_name=COALESCE($2,driver_name), connection_type=COALESCE($3,connection_type), paper_sizes=COALESCE($4,paper_sizes), resolution_dpi=COALESCE($5,resolution_dpi), machine_name=COALESCE($6,machine_name), connector_id=COALESCE($7,connector_id), connector_version=COALESCE($8,connector_version) WHERE id=$9',
+        [portName, driverName, connectionType, paperSizes, resolutionDpi, machineName, connectorId, connectorVersion, device.id]
+      );
+      return { skipped: true, reason: 'already_linked', id: device.id, name: device.name, color: Boolean(device.color), duplex: Boolean(device.duplex) };
+    }
+
     const secret = token();
     if (!device) {
       const id = randomUUID();
-      // No heartbeat: the printer shows online only once its connector checks in with this key.
       await db.query(
         'INSERT INTO devices (id,shop_id,name,token,color,duplex,active,cap_source,port_name,driver_name,connection_type,is_default,paper_sizes,resolution_dpi,machine_name,connector_id,connector_version) VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)',
         [
-          id, shop.id, printerName, digest(secret), capability('color') ?? 0, capability('duplex') ?? 0,
+          id, shopId, printerName, digest(secret), colFlag ?? 0, dupFlag ?? 0,
           manual ? 'manual' : 'driver', portName, driverName, connectionType, isDefault,
           paperSizes || '[]', resolutionDpi, machineName, connectorId, connectorVersion
         ]
       );
-      device = { id, name: printerName, active: 1, color: capability('color') ?? 0, duplex: capability('duplex') ?? 0 };
+      device = { id, name: printerName, active: 1, color: colFlag ?? 0, duplex: dupFlag ?? 0 };
     } else {
       const keep = device.cap_source === 'manual' && !manual;
-      const color = keep ? device.color : capability('color') ?? device.color, duplex = keep ? device.duplex : capability('duplex') ?? device.duplex;
+      const color = keep ? device.color : colFlag ?? device.color, duplex = keep ? device.duplex : dupFlag ?? device.duplex;
       const beatMs = device.heartbeat ? Date.parse(device.heartbeat) : NaN;
       const isOnlineSameConn = Number(device.active) === 1 && (!connectorId || device.connector_id === connectorId) && Number.isFinite(beatMs) && Date.now() - beatMs <= 180000;
-      // Rotate token immediately when reactivating, adopting an old system's dead/offline printer, or changing connectors;
-      // only defer to pendingKeys when an actively online connector on the same PC is refreshing.
       if (!isOnlineSameConn) {
         await db.query(
           'UPDATE devices SET name=$1, token=$2, active=1, heartbeat=NULL, health=NULL, health_detail=NULL, health_checked=NULL, health_source=NULL, color=$3, duplex=$4, cap_source=$5, port_name=COALESCE($6,port_name), driver_name=COALESCE($7,driver_name), connection_type=COALESCE($8,connection_type), is_default=$9, paper_sizes=COALESCE($10,paper_sizes), resolution_dpi=COALESCE($11,resolution_dpi), machine_name=COALESCE($12,machine_name), connector_id=COALESCE($13,connector_id), connector_version=COALESCE($14,connector_version) WHERE id=$15',
@@ -560,16 +590,39 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
       Object.assign(device, { name: printerName, color, duplex });
     }
     await db.query('UPDATE devices SET paused=0, paused_note=NULL WHERE id=$1', [device.id]);
-    await audit(db, req.user.id, 'device.autoconnected', device.id);
-    onProgress?.({ shopId: shop.id, actorId: req.user.id, event: 'printer_connected', deviceId: device.id, detail: device.name });
-    res.json({
+    await audit(db, actorId, 'device.autoconnected', device.id);
+    onProgress?.({ shopId, actorId, event: 'printer_connected', deviceId: device.id, detail: device.name });
+    return {
       ok: true,
       id: device.id,
       name: device.name,
       token: secret,
       color: Boolean(device.color),
       duplex: Boolean(device.duplex)
+    };
+  };
+
+  app.post('/api/owner/printers/autoconnect', owner, async (req, res) => {
+    const shop = await ownerShop(req);
+    const out = await autoconnectShopPrinter({
+      shopId: shop.id,
+      actorId: req.user.id,
+      name: req.body.name,
+      color: req.body.color,
+      duplex: req.body.duplex,
+      manual: req.body.manual === true,
+      portName: req.body.portName,
+      driverName: req.body.driverName,
+      connectionType: req.body.connectionType,
+      isDefault: req.body.isDefault === true,
+      paperSizes: req.body.paperSizes,
+      resolutionDpi: req.body.resolutionDpi,
+      machineName: req.body.machineName,
+      connectorId: req.body.connectorId,
+      connectorVersion: req.body.connectorVersion,
+      replaceDeviceId: req.body.replaceDeviceId
     });
+    res.json(out);
   });
 
   const listOwnerDevices = async shopId => {
@@ -925,7 +978,7 @@ export function deviceRoutes(app, { db, key, ownerShop, requireRole, audit, main
     }
     res.json({ pending: prep.state !== 'failed', state: prep.state, error: prep.error });
   });
-  connectorRelayRoutes(app, { db, audit, onProgress });
+  connectorRelayRoutes(app, { db, audit, onProgress, autoconnectPrinter: autoconnectShopPrinter });
   app.use('/api/device', async (req, res, next) => {
     const presented = digest(req.headers.authorization?.replace(/^Bearer /, '') || '');
     let [device] = await db.query('SELECT * FROM devices WHERE token=$1 AND active=1', [presented]);

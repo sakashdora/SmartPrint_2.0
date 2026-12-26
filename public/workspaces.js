@@ -2,7 +2,7 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad } from './cache.js';
 export async function printersPage(ctx) {
-  const { renderPrinterConnectPage } = await import('./printer-connect.js?v=2.6.0');
+  const { renderPrinterConnectPage } = await import('./printer-connect.js?v=2.6.1');
   return renderPrinterConnectPage(ctx);
 }
 

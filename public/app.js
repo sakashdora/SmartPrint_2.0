@@ -1421,7 +1421,7 @@ function prefetchView(rawTarget) {
   } else if (target === 'admin-finance') {
     import('./shop-finance.js').then(m => m.prefetchFinance(api, { admin: true })).catch(() => {});
   } else if (target === 'printers') {
-    import('./printer-connect.js?v=2.6.0').then(m => m.prefetchPrinters(api, null, me?.id || '')).catch(() => {});
+    import('./printer-connect.js?v=2.6.1').then(m => m.prefetchPrinters(api, null, me?.id || '')).catch(() => {});
   } else if (target === 'account') {
     import('./workspaces.js').catch(() => {});
     swrLoad('account:mfa-status', () => api('/api/auth/mfa/status'), { maxAgeMs: 25000 }).catch(() => {});
@@ -1458,7 +1458,7 @@ function scheduleIdlePreload() {
       import('./shop-finance.js').catch(() => {});
     } else if (me.role === 'field_worker') {
       import('./field.js').catch(() => {});
-      import('./printer-connect.js?v=2.6.0').catch(() => {});
+      import('./printer-connect.js?v=2.6.1').catch(() => {});
     }
   };
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1500 });
