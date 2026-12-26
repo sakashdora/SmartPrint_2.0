@@ -16,6 +16,24 @@
   --pf-border: #E2E8F0;
 }
 
+html, body {
+  color-scheme: light;
+  background: var(--pf-canvas);
+  color: var(--pf-slate);
+}
+
+dialog,
+.crop-dialog,
+.notifications-modal,
+.finance-dialog,
+.shop-finder-dialog {
+  background: #FFFFFF;
+  color: var(--pf-slate);
+  border: 1px solid var(--pf-border);
+  border-radius: 16px;
+  box-shadow: 0 24px 60px rgba(42, 47, 58, 0.22);
+}
+
 /* ---------- 1. Global Header & Auth Portals ---------- */
 .home-floating-header-wrapper {
   background: rgba(255, 255, 255, 0.96);
@@ -219,11 +237,48 @@ nav.tabs a.active,
   background: var(--pf-orange-hover);
 }
 
-/* ---------- 4. Mobile Topbar (Workspaces) ---------- */
+/* ---------- 4. Mobile Topbar, Bottom Nav & Drawer Adaptation ---------- */
 .mobile-topbar {
   background: #FFFFFF;
   border-bottom: 1px solid var(--pf-border);
+  color: var(--pf-slate);
 }
-.mobile-topbar .mobile-brand .brand-img {
-  height: 34px;
+.mobile-topbar .icon-button,
+.home-mobile-menu-btn {
+  color: var(--pf-slate);
+}
+.mobile-topbar .mobile-brand .brand-img,
+.nav-brand-slot .brand-img {
+  height: 36px;
+  width: auto;
+  max-width: 185px;
+}
+.home-mobile-drawer {
+  background: #FFFFFF;
+  border-bottom: 1px solid var(--pf-border);
+  color: var(--pf-slate);
+}
+.home-mobile-drawer .mobile-nav-link {
+  color: var(--pf-slate);
+}
+.home-mobile-drawer .mobile-nav-link.highlight {
+  background: var(--pf-orange);
+  color: #FFFFFF;
+}
+.mobile-bottom-nav {
+  background: #FFFFFF;
+  border-top: 1px solid var(--pf-border);
+}
+.mobile-bottom-nav .mobile-nav-item {
+  color: var(--pf-slate-muted);
+}
+.mobile-bottom-nav .mobile-nav-item.active {
+  color: var(--pf-orange);
+}
+@media (max-width: 960px) {
+  .workspace .sidebar.is-open {
+    display: flex;
+    z-index: 1200;
+    background: var(--pf-slate);
+  }
 }
