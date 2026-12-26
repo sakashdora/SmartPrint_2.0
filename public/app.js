@@ -520,32 +520,41 @@ async function openNotificationsDialog() {
   dialog.querySelector('.modal-close-btn').onclick = close;
   dialog.oncancel = close;
 
+  const isAdmin = me?.role === 'admin';
+  const markAllBtn = dialog.querySelector('#mark-all-notifs-read');
+  if (isAdmin && markAllBtn) markAllBtn.hidden = true;
+
   async function renderNotifs() {
     try {
-      const res = await api('/api/owner/notifications');
-      const items = Array.isArray(res) ? res : (res.notifications || []);
+      const res = await api(isAdmin ? '/api/admin/notifications' : '/api/owner/notifications');
+      const items = Array.isArray(res) ? res : (res.items || res.notifications || []);
       const listEl = dialog.querySelector('#notif-list');
       if (!items || !items.length) {
-        listEl.innerHTML = `<div style="text-align:center;padding:24px 0;color:#64748b;font-size:13px;">No notifications yet. New orders and print events will appear here.</div>`;
+        listEl.innerHTML = `<div style="text-align:center;padding:24px 0;color:#64748b;font-size:13px;">${isAdmin ? 'All clear — no pending payouts, payment reviews, or shop approvals.' : 'No notifications yet. New orders and print events will appear here.'}</div>`;
         return;
       }
       listEl.innerHTML = items.map(n => `
-        <div class="notif-item" data-id="${n.id}" style="padding:10px 12px;border-radius:8px;background:${n.is_read ? '#f8fafc' : '#eff6ff'};border:1px solid ${n.is_read ? '#e2e8f0' : '#bfdbfe'};cursor:pointer;">
-          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;">
-            <strong style="font-size:13px;color:#1e293b;">${escape(n.title)}</strong>
-            <span style="font-size:11px;color:#64748b;">${time(n.created)}</span>
+        <div class="notif-item" data-id="${escape(n.id)}" ${n.target ? `data-target="${escape(n.target)}"` : ''} style="padding:10px 12px;border-radius:10px;background:${n.is_read ? '#F8FAFC' : '#FFF7ED'};border:1px solid ${n.is_read ? '#E2E8F0' : '#FED7AA'};cursor:pointer;">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px;gap:8px;">
+            <strong style="font-size:13px;color:#2A2F3A;">${escape(n.title)}</strong>
+            ${n.created ? `<span style="font-size:11px;color:#64748B;white-space:nowrap;">${time(n.created)}</span>` : ''}
           </div>
-          <p style="margin:0;font-size:12px;color:#475569;">${escape(n.body)}</p>
+          <p style="margin:0;font-size:12.5px;color:#475569;">${escape(n.body)}</p>
         </div>
       `).join('');
 
       listEl.querySelectorAll('.notif-item').forEach(el => {
         el.onclick = async () => {
+          if (isAdmin && el.dataset.target) {
+            close();
+            location.hash = el.dataset.target;
+            return;
+          }
           const id = el.dataset.id;
           try {
             await api('/api/owner/notifications/' + id + '/read', { method: 'POST' });
-            el.style.background = '#f8fafc';
-            el.style.borderColor = '#e2e8f0';
+            el.style.background = '#F8FAFC';
+            el.style.borderColor = '#E2E8F0';
           } catch {}
         };
       });
