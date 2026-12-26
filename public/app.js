@@ -470,7 +470,7 @@ function startNotificationStream() {
         const evtType = data.event_type || data.eventType || '';
         const chimeType = evtType.includes('payment') ? 'payment' : evtType.includes('error') ? 'error' : 'order';
         playChime(chimeType);
-        sendRealNotification(data.title || 'SmartPrint Alert', { body: data.body || '', tag: data.id });
+        sendRealNotification(data.title || 'PrintFlow Alert', { body: data.body || '', tag: data.id });
         document.querySelectorAll('.notif-badge-dot').forEach(dot => dot.style.display = 'block');
         const autoPrint = typeof localStorage === 'undefined' || localStorage.getItem('smartprint_autoprint') !== 'false';
         if (autoPrint && evtType === 'payment.confirmed' && data.data?.autoPrint && data.data?.orderId) {
@@ -1228,7 +1228,7 @@ async function admin(view, nav = activeNavContext(), opts = {}) {
 function auth(register = false) {
   mount(`<main class="auth panel">
     ${register ? '' : `<nav class="audience-switch" aria-label="Who is signing in"><a href="#login" class="is-active" aria-current="page">Shop owner</a><a href="#college-login">College student or staff</a></nav>`}
-    <span class="eyebrow">${register ? 'JOIN SMARTPRINT' : 'WELCOME BACK'}</span>
+    <span class="eyebrow">${register ? 'JOIN PRINTFLOW' : 'WELCOME BACK'}</span>
     <h1>${register ? 'Register your shop' : 'Sign in'}</h1>
     <p class="muted">${register ? 'Register your shop. Set your prices. Start printing after admin approval.' : 'Sign in to manage your shop, printers and orders.'}</p>
     <form id="auth-form">
@@ -1244,7 +1244,7 @@ function auth(register = false) {
       ${!register ? '<div id="auth-totp-field" hidden><label class="field">6-digit Authenticator code<input name="code" inputmode="numeric" maxlength="19" placeholder="Enter 6-digit code or recovery code" autocomplete="one-time-code"></label></div>' : ''}
       ${register ? `<label class="field" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin-top:4px;">
         <input type="checkbox" name="acceptTerms" id="auth-accept-terms" required style="width:auto;margin-top:3px;flex-shrink:0;">
-        <span style="font-size:0.9rem;line-height:1.45;">I accept SmartPrint’s <a href="/terms" target="_blank" rel="noopener">Terms &amp; Conditions</a> (including T+2 settlement &amp; 5% platform payout charge) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span>
+        <span style="font-size:0.9rem;line-height:1.45;">I accept PrintFlow’s <a href="/terms" target="_blank" rel="noopener">Terms &amp; Conditions</a> (including T+2 settlement &amp; 5% platform payout charge) and <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</span>
       </label>` : ''}
       <div id="auth-error-banner" class="inline-error auth-error" style="display:none"  role="alert"></div>
       <button class="primary wide" id="auth-submit-btn">${register ? 'Register shop →' : 'Sign in →'}</button>

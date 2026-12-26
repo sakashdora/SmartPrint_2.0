@@ -5,7 +5,7 @@ const PAGES = {
     sections: [
       {
         heading: '1. Scope & Data Fiduciary',
-        body: 'SmartPrint (operated by AssetMagnets, "we", "us") respects your privacy and handles personal data in accordance with the Information Technology Act, 2000 and India’s Digital Personal Data Protection Act, 2023 (DPDP Act). This policy applies to walk-in print customers, print shop partners, and educational institution users.'
+        body: 'PrintFlow (operated by ASSETMAGNETS, "we", "us") respects your privacy and handles personal data in accordance with the Information Technology Act, 2000 and India’s Digital Personal Data Protection Act, 2023 (DPDP Act). This policy applies to walk-in print customers, print shop partners, and educational institution users.'
       },
       {
         heading: '2. Information We Collect',
@@ -47,7 +47,7 @@ const PAGES = {
       },
       {
         heading: '2. Platform Service',
-        body: 'SmartPrint (operated by AssetMagnets) provides a cloud-to-counter QR printing platform connecting customers with independent print shops and institutional print pools. Print shops are independent service providers responsible for paper, ink, printer maintenance, and physical output.'
+        body: 'PrintFlow (operated by ASSETMAGNETS) provides a cloud-to-counter QR printing platform connecting customers with independent print shops and institutional print pools. Print shops are independent service providers responsible for paper, ink, printer maintenance, and physical output.'
       },
       {
         heading: '3. Customer Ordering, Pricing & Payments',
@@ -132,7 +132,7 @@ export function renderLegalPage(key, { mount, escape }) {
       <div class="home-container" style="max-width:820px;margin:0 auto;">
         <div class="why-choose-card" style="padding:28px 28px 32px;">
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;">
-            <a href="/" style="font-weight:600;text-decoration:none;">&larr; Back to SmartPrint</a>
+            <a href="/" style="font-weight:600;text-decoration:none;">&larr; Back to PrintFlow</a>
             <span class="muted" style="font-size:0.9rem;">${escape(page.updated)}</span>
           </div>
           <h1 style="margin:0 0 20px;font-size:1.75rem;">${escape(page.title)}</h1>

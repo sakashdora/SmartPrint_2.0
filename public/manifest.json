@@ -1,13 +1,13 @@
 {
-  "name": "SmartPrint",
-  "short_name": "SmartPrint",
+  "name": "PrintFlow by ASSETMAGNETS",
+  "short_name": "PrintFlow",
   "start_url": "/?source=pwa",
   "id": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#ffffff",
-  "theme_color": "#2563eb",
-  "description": "SmartPrint Mobile Web App - Instant document printing and shop queue management",
+  "theme_color": "#F18B00",
+  "description": "PrintFlow Mobile Web App by ASSETMAGNETS - Upload, Customize, Pay Securely, and Print",
   "icons": [
     {
       "src": "/icon-192.png",

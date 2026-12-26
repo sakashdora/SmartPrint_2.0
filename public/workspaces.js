@@ -507,7 +507,7 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           key: orderData.key,
           amount: orderData.amount,
           currency: orderData.currency || 'INR',
-          name: 'SmartPrint',
+          name: 'PrintFlow',
           description: `Order #${receipt.id.slice(0, 8).toUpperCase()}`,
           order_id: orderData.order_id,
           handler: response => verifyPayment({

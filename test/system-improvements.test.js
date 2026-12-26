@@ -548,3 +548,175 @@ test('T+2 settlement hold, 5% default fee, and admin settlement policy updates w
   const afterFees = await call('/api/admin/online-payments/fee-rules', { cookie: adminCookie });
   assert.equal(afterFees.body.rules[0].percentage_bps, 600);
 });
+
+test('payout request, hold/resume/approve notifications, and admin notification feed work end-to-end', async t => {
+  const prevKey = process.env.RAZORPAY_KEY_ID;
+  const prevSec = process.env.RAZORPAY_KEY_SECRET;
+  const prevMode = process.env.PAYMENT_SETTLEMENT_MODE;
+  process.env.RAZORPAY_KEY_ID = 'rzp_test_notif';
+  process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret_notif_123';
+  process.env.PAYMENT_SETTLEMENT_MODE = 'single_merchant';
+  t.after(() => {
+    prevKey === undefined ? delete process.env.RAZORPAY_KEY_ID : (process.env.RAZORPAY_KEY_ID = prevKey);
+    prevSec === undefined ? delete process.env.RAZORPAY_KEY_SECRET : (process.env.RAZORPAY_KEY_SECRET = prevSec);
+    prevMode === undefined ? delete process.env.PAYMENT_SETTLEMENT_MODE : (process.env.PAYMENT_SETTLEMENT_MODE = prevMode);
+  });
+
+  const { db, call } = await boot(t);
+  const [adm] = await db.query("SELECT email FROM users WHERE role='admin' LIMIT 1");
+  const admin = await call('/api/auth/login', { method: 'POST', body: { email: adm.email, password: OWNER_PASSWORD } });
+  const owner = await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: OWNER_PASSWORD } });
+
+  // Owner cannot access admin notifications
+  assert.equal((await call('/api/admin/notifications', { cookie: owner.cookie })).status, 403);
+
+  // Set T+0 and save UPI destination
+  assert.equal((await call('/api/admin/online-payments/settlement-policy', { method: 'PUT', cookie: admin.cookie, body: { settlementDays: 0 } })).status, 200);
+  assert.equal((await call('/api/owner/online-payments/bank', { method: 'POST', cookie: owner.cookie, body: { method: 'upi', upiId: 'shop@okaxis' } })).status, 200);
+
+  const orderId = crypto.randomUUID();
+  const docId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  await db.query(
+    "INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,payment,status,created,deleted_at,completed_at) VALUES ($1,'shop-demo',$2,$3,'{}',5,5,5,5000,'online','paid','completed',$4,$4,$4)",
+    [orderId, docId, `tok-${orderId}`, nowIso]
+  );
+  await db.query(
+    "INSERT INTO transactions (id,order_id,shop_id,amount,method,reference,created) VALUES ($1,$2,'shop-demo',5000,'online','pay_notif_1',$3)",
+    [crypto.randomUUID(), orderId, nowIso]
+  );
+  await db.query(
+    "INSERT INTO order_gateway_finance (order_id,mode,route_account_id,transfer_amount,transfer_state,settlement_state) VALUES ($1,'test',NULL,4750,'processed','on_hold')",
+    [orderId]
+  );
+
+  // Submit payout request -> shop notification + admin notification feed updated
+  const reqId = crypto.randomUUID();
+  const reqRes = await call('/api/owner/payout-requests', {
+    method: 'POST',
+    cookie: owner.cookie,
+    body: { requestId: reqId, accountId: 'merchant:shop-demo', orderIds: [orderId], expectedGross: 5000, expectedFee: 250, expectedNet: 4750 }
+  });
+  assert.equal(reqRes.status, 201);
+
+  const adminFeed = await call('/api/admin/notifications', { cookie: admin.cookie });
+  assert.equal(adminFeed.status, 200);
+  assert.ok(adminFeed.body.pendingPayouts >= 1);
+  assert.ok(adminFeed.body.items.some(i => i.id === `payout:${reqId}` && i.kind === 'payout_requested'));
+
+  // Hold -> Resume -> Approve
+  assert.equal((await call(`/api/admin/payout-requests/${reqId}/decision`, {
+    method: 'POST', cookie: admin.cookie, body: { decision: 'hold', reason: 'Checking UTR', confirmed: true }
+  })).status, 200);
+  assert.equal((await call(`/api/admin/payout-requests/${reqId}/decision`, {
+    method: 'POST', cookie: admin.cookie, body: { decision: 'resume', confirmed: true }
+  })).status, 200);
+  assert.equal((await call(`/api/admin/payout-requests/${reqId}/decision`, {
+    method: 'POST', cookie: admin.cookie, body: { decision: 'approve', confirmed: true, expectedNet: 4750, transferReference: 'UTR99887766' }
+  })).status, 200);
+
+  const ownerFeed = await call('/api/owner/notifications', { cookie: owner.cookie });
+  assert.equal(ownerFeed.status, 200);
+  const events = ownerFeed.body.notifications.map(n => n.event_type);
+  assert.ok(events.includes('finance.payout_requested'));
+  assert.ok(events.includes('finance.payout_held'));
+  assert.ok(events.includes('finance.payout_resumed'));
+  assert.ok(events.includes('finance.payout_transferred'));
+});
+
+test('prepareRazorpayOrder recovers from stuck creating:<uuid> markers and notifies on payment_review', async t => {
+  const prevKey = process.env.RAZORPAY_KEY_ID;
+  const prevSec = process.env.RAZORPAY_KEY_SECRET;
+  const prevHook = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const prevMode = process.env.PAYMENT_SETTLEMENT_MODE;
+  const origFetch = globalThis.fetch;
+
+  process.env.RAZORPAY_KEY_ID = 'rzp_test_rec';
+  process.env.RAZORPAY_KEY_SECRET = 'rzp_test_secret_rec_123';
+  process.env.RAZORPAY_WEBHOOK_SECRET = 'whsec_test_rec_123';
+  process.env.PAYMENT_SETTLEMENT_MODE = 'single_merchant';
+
+  let nextReceiptItems = [];
+  let failPostOrder = false;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith('https://api.razorpay.com/v1/orders?receipt=')) {
+      return new Response(JSON.stringify({ items: nextReceiptItems }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u === 'https://api.razorpay.com/v1/orders' && init?.method === 'POST') {
+      if (failPostOrder) {
+        return new Response(JSON.stringify({ error: { description: 'Bad request' } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      }
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify({ id: 'order_rec_fresh_1', amount: body.amount, currency: 'INR', receipt: body.receipt }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return origFetch(url, init);
+  };
+
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    prevKey === undefined ? delete process.env.RAZORPAY_KEY_ID : (process.env.RAZORPAY_KEY_ID = prevKey);
+    prevSec === undefined ? delete process.env.RAZORPAY_KEY_SECRET : (process.env.RAZORPAY_KEY_SECRET = prevSec);
+    prevHook === undefined ? delete process.env.RAZORPAY_WEBHOOK_SECRET : (process.env.RAZORPAY_WEBHOOK_SECRET = prevHook);
+    prevMode === undefined ? delete process.env.PAYMENT_SETTLEMENT_MODE : (process.env.PAYMENT_SETTLEMENT_MODE = prevMode);
+  });
+
+  const { db, call, base } = await boot(t);
+  const owner = await call('/api/auth/login', { method: 'POST', body: { email: 'owner@smartprint.local', password: OWNER_PASSWORD } });
+  const dev = await call('/api/owner/devices', { method: 'POST', cookie: owner.cookie, body: { name: 'Recovery Printer', color: false, duplex: false } });
+  assert.equal((await call('/api/device/heartbeat', { method: 'POST', bearer: dev.body.token })).status, 200);
+
+  const createOnlineOrder = async () => {
+    const pdfBytes = await pdf(1);
+    const up = await call('/api/uploads', { method: 'POST', body: { slug: 'campus-print', name: 'rec.pdf', size: pdfBytes.length } });
+    await origFetch(`${base}/api/uploads/${up.body.id}/chunks/0`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${up.body.token}` },
+      body: pdfBytes
+    });
+    const q = await call('/api/quotes', {
+      method: 'POST',
+      body: { slug: 'campus-print', files: [{ uploadId: up.body.id, token: up.body.token }], options: { color: 'bw', duplex: false, layout: 'single', copies: 1 } }
+    });
+    const ord = await call('/api/orders', { method: 'POST', bearer: q.body.token, body: { quoteId: q.body.id, method: 'online', fileName: 'rec.pdf' } });
+    assert.equal(ord.status, 201);
+    return ord.body;
+  };
+
+  // Case A: 400 on POST /v1/orders clears creating:<uuid> so retry succeeds cleanly
+  const ordA = await createOnlineOrder();
+  failPostOrder = true;
+  assert.equal((await call(`/api/orders/${ordA.id}/payment`, { method: 'POST', bearer: ordA.token })).status, 503);
+  const [rowA] = await db.query('SELECT provider_order FROM orders WHERE id=$1', [ordA.id]);
+  assert.equal(rowA.provider_order, null, '4xx failure rolls back creating marker');
+  failPostOrder = false;
+  const retryA = await call(`/api/orders/${ordA.id}/payment`, { method: 'POST', bearer: ordA.token });
+  assert.equal(retryA.status, 200);
+  assert.equal(retryA.body.order_id, 'order_rec_fresh_1');
+
+  // Case B: Stuck creating:<uuid> recovers existing Razorpay order via receipt lookup
+  const ordB = await createOnlineOrder();
+  await db.query("UPDATE orders SET provider_order='creating:stuck-1' WHERE id=$1", [ordB.id]);
+  nextReceiptItems = [{ id: 'order_rec_existing_2', amount: 200, currency: 'INR', receipt: ordB.id }];
+  const retryB = await call(`/api/orders/${ordB.id}/payment`, { method: 'POST', bearer: ordB.token });
+  assert.equal(retryB.status, 200);
+  assert.equal(retryB.body.order_id, 'order_rec_existing_2');
+
+  // Case C: Webhook capture with amount_refunded > 0 flags payment_review AND notifies shop
+  const { createHmac } = await import('node:crypto');
+  const evtBody = JSON.stringify({
+    event: 'payment.captured',
+    payload: { payment: { entity: { id: 'pay_ref_review_1', order_id: 'order_rec_existing_2', amount: 200, currency: 'INR', status: 'captured', amount_refunded: 50 } } }
+  });
+  const sig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(evtBody).digest('hex');
+  const wh = await origFetch(`${base}/api/payments/webhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': sig, 'x-razorpay-event-id': 'evt_review_1' },
+    body: evtBody
+  });
+  assert.equal(wh.status, 200);
+  const [ordBStatus] = await db.query('SELECT status FROM orders WHERE id=$1', [ordB.id]);
+  assert.equal(ordBStatus.status, 'payment_review');
+  const ownerNotifs = await call('/api/owner/notifications', { cookie: owner.cookie });
+  assert.ok(ownerNotifs.body.notifications.some(n => n.event_type === 'payment.review_required' && n.order_id === ordB.id));
+});

@@ -1,0 +1,229 @@
+/* ==========================================================================
+   PrintFlow by ASSETMAGNETS — Unified Design System (All Portals)
+   Palette: #F18B00 (Primary) · #2A2F3A (Charcoal) · #FFFFFF (Surface)
+   ========================================================================== */
+
+:root {
+  --pf-orange: #F18B00;
+  --pf-orange-hover: #D97A00;
+  --pf-orange-soft: #FFF7ED;
+  --pf-orange-border: #FED7AA;
+  --pf-slate: #2A2F3A;
+  --pf-slate-dark: #1F242D;
+  --pf-slate-muted: #64748B;
+  --pf-surface: #FFFFFF;
+  --pf-canvas: #F8FAFC;
+  --pf-border: #E2E8F0;
+}
+
+/* ---------- 1. Global Header & Auth Portals ---------- */
+.home-floating-header-wrapper {
+  background: rgba(255, 255, 255, 0.96);
+  border-bottom: 1px solid var(--pf-border);
+  box-shadow: 0 1px 8px rgba(42, 47, 58, 0.04);
+}
+.nav-center-link { color: var(--pf-slate); font-weight: 600; }
+.nav-center-link:hover { color: var(--pf-orange); text-decoration: none; }
+.nav-workspace-btn {
+  background: var(--pf-slate) !important;
+  color: #FFFFFF !important;
+  border-radius: 10px !important;
+  box-shadow: 0 2px 8px rgba(42, 47, 58, 0.18) !important;
+}
+.nav-workspace-btn:hover {
+  background: var(--pf-orange) !important;
+  box-shadow: 0 4px 14px rgba(241, 139, 0, 0.3) !important;
+}
+
+main.auth.panel {
+  border-top: 4px solid var(--pf-orange);
+  border-radius: 18px;
+  box-shadow: 0 16px 40px rgba(42, 47, 58, 0.08);
+  padding: 32px 28px;
+}
+main.auth .eyebrow {
+  color: var(--pf-orange);
+  font-weight: 800;
+  letter-spacing: 0.1em;
+}
+main.auth h1 { color: var(--pf-slate); }
+.audience-switch {
+  background: #F1F5F9;
+  border: 1px solid var(--pf-border);
+}
+.audience-switch a.is-active {
+  background: var(--pf-slate);
+  color: #FFFFFF;
+}
+
+/* ---------- 2. Shop Owner, Admin & Field Workspaces ---------- */
+.workspace {
+  background: var(--pf-canvas);
+}
+.workspace .sidebar {
+  background: var(--pf-slate);
+  color: #E2E8F0;
+  border-right: 1px solid var(--pf-slate-dark);
+}
+.workspace .sidebar .sidebar-brand {
+  background: #FFFFFF;
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+}
+.workspace .sidebar .nav-caption {
+  color: #94A3B8;
+  letter-spacing: 0.1em;
+}
+.workspace .sidebar .nav-link {
+  color: #E2E8F0;
+  border-radius: 10px;
+  transition: background-color .15s ease, color .15s ease;
+}
+.workspace .sidebar .nav-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFFFFF;
+  text-decoration: none;
+}
+.workspace .sidebar .nav-link.active,
+.workspace .sidebar .nav-link[aria-current="page"] {
+  background: var(--pf-orange);
+  color: #FFFFFF;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(241, 139, 0, 0.35);
+}
+.workspace .sidebar .nav-link .icon {
+  color: currentColor;
+}
+.workspace .sidebar .sidebar-account {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  color: #FFFFFF;
+}
+.workspace .sidebar .sidebar-account .avatar {
+  background: var(--pf-orange);
+  color: #FFFFFF;
+  font-weight: 800;
+}
+.workspace .sidebar .sidebar-account .muted {
+  color: #CBD5E1 !important;
+}
+.workspace .sidebar .sidebar-account .icon-button {
+  color: #FFFFFF;
+}
+.workspace .sidebar .sidebar-account .icon-button:hover {
+  background: rgba(241, 139, 0, 0.2);
+  color: #FED7AA;
+}
+
+.workspace-progress-bar.is-loading {
+  background: linear-gradient(90deg, var(--pf-orange), #FFB84D, var(--pf-orange));
+}
+
+.admin-topbar-wrapper {
+  background: #FFFFFF;
+  border: 1px solid var(--pf-border);
+  border-radius: 14px;
+  box-shadow: 0 2px 8px rgba(42, 47, 58, 0.03);
+}
+.admin-avatar-sm {
+  background: var(--pf-orange);
+  color: #FFFFFF;
+}
+.notif-badge-dot {
+  background: var(--pf-orange);
+}
+
+.workmain .panel,
+.workmain .metric-card {
+  background: #FFFFFF;
+  border: 1px solid var(--pf-border);
+  border-radius: 16px;
+  box-shadow: 0 2px 10px rgba(42, 47, 58, 0.03);
+}
+.overview-metrics-grid .metric-card {
+  border-top: 3px solid var(--pf-orange);
+}
+.overview-metrics-grid .metric-card-icon-wrap {
+  background: var(--pf-orange-soft);
+  color: var(--pf-orange);
+}
+.workhead h1 {
+  color: var(--pf-slate);
+}
+nav.tabs a.active,
+.finance-tabs button[aria-current="page"] {
+  color: var(--pf-orange-hover);
+  border-bottom-color: var(--pf-orange);
+  font-weight: 700;
+}
+.finance-balance {
+  border-inline-start: 4px solid var(--pf-orange);
+}
+.table-wrap tbody tr:hover {
+  background: #FFFBF5;
+}
+
+/* ---------- 3. Customer Order & Tracking Portals ---------- */
+.customer-shell {
+  background: var(--pf-canvas);
+}
+.customer-shop-banner,
+.customer-order-card,
+.customer-order-summary-card,
+.preview-empty-card {
+  border: 1px solid var(--pf-border);
+  border-radius: 16px;
+  box-shadow: 0 4px 16px rgba(42, 47, 58, 0.04);
+}
+.customer-stepper .step-item.is-active .step-num,
+.customer-stepper .step-item.is-done .step-num {
+  background: var(--pf-orange);
+  color: #FFFFFF;
+  border-color: var(--pf-orange);
+}
+.customer-stepper .step-item.is-active .step-name {
+  color: var(--pf-slate);
+  font-weight: 700;
+}
+.upload-dropzone {
+  border: 2px dashed #CBD5E1;
+  border-radius: 14px;
+  background: #FFFFFF;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.upload-dropzone:hover,
+.upload-dropzone.is-dragover {
+  border-color: var(--pf-orange);
+  background: var(--pf-orange-soft);
+}
+.option-card:has(input:checked),
+.segment-btn:has(input:checked) {
+  border-color: var(--pf-orange) !important;
+  background: var(--pf-orange-soft) !important;
+  color: var(--pf-slate) !important;
+  box-shadow: 0 0 0 2px rgba(241, 139, 0, 0.2);
+}
+.customer-order-summary-card {
+  border-top: 4px solid var(--pf-slate);
+}
+.btn-place-order,
+.mobile-checkout-bar .primary {
+  background: var(--pf-orange);
+  color: #FFFFFF;
+  border-radius: 12px;
+  font-weight: 700;
+}
+.btn-place-order:hover:not(:disabled) {
+  background: var(--pf-orange-hover);
+}
+
+/* ---------- 4. Mobile Topbar (Workspaces) ---------- */
+.mobile-topbar {
+  background: #FFFFFF;
+  border-bottom: 1px solid var(--pf-border);
+}
+.mobile-topbar .mobile-brand .brand-img {
+  height: 34px;
+}

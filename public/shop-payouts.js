@@ -66,7 +66,10 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
     <option value="pending" ${pending ? 'selected' : ''}>Awaiting approval</option></select></label>
     <button type="submit" class="secondary">Apply filters</button>
   </form>` : '';
-  const overview = admin && data.mode !== 'disabled' ? `<dl class="finance-breakdown finance-summary" aria-label="Payout counts">
+  const overview = admin && data.mode !== 'disabled' ? `${(result.counts?.requested || result.counts?.review) ? `<div class="admin-alert-bar" role="status">
+    <div><strong>Action needed:</strong> ${result.counts?.requested ? `${result.counts.requested} payout ${result.counts.requested === 1 ? 'request' : 'requests'} awaiting approval` : ''}${result.counts?.requested && result.counts?.review ? ' · ' : ''}${result.counts?.review ? `${result.counts.review} ${result.counts.review === 1 ? 'payout needs' : 'payouts need'} review` : ''}</div>
+    ${!pending && result.counts?.requested ? '<button type="button" class="secondary small" id="payout-filter-pending">Show awaiting approval</button>' : ''}
+  </div>` : ''}<dl class="finance-breakdown finance-summary" aria-label="Payout counts">
     ${[['Awaiting approval','requested'], ['On hold','held'], ['Approved and pending','processing'],
       ['Settled','settled'], ['Needs review','review']].map(([label,key]) => `<div><dt>${label}</dt><dd>${result.counts[key] ?? 0}</dd></div>`).join('')}
     </dl>` : '';
@@ -113,6 +116,8 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
         error.hidden = false;
       }
     });
+    const pendingBtn = document.querySelector('#payout-filter-pending');
+    if (pendingBtn) pendingBtn.onclick = () => busy(pendingBtn, () => reload({ pending: true, payoutPage: 1 }));
     const form = document.querySelector('#payout-filters');
     if (form) form.onsubmit = event => {
       event.preventDefault();
@@ -177,9 +182,26 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
           : admin && isRoute && canProcess && payout.orders.some(order => order.state === 'review')
           ? '<button class="secondary" id="payout-retry">Reconcile and retry releases</button>'
           : !admin && payout.decision === 'requested' ? '<button class="secondary" id="payout-cancel">Cancel request</button>' : '';
+        const step1 = 'is-done';
+        const step2 = payout.decision === 'approved' ? 'is-done'
+          : (payout.decision === 'declined' || payout.status === 'cancelled') ? 'is-error'
+          : 'is-active';
+        const step3 = payout.status === 'settled' || payout.status === 'bank_pending' || payout.status === 'partly_settled' ? 'is-done'
+          : payout.status === 'review' || payout.status === 'reversed' ? 'is-error'
+          : payout.decision === 'approved' ? 'is-active' : '';
+        const step4 = payout.status === 'settled' ? 'is-done'
+          : payout.status === 'bank_pending' || payout.status === 'partly_settled' ? 'is-active'
+          : payout.status === 'review' || payout.status === 'reversed' ? 'is-error' : '';
+        const stepper = `<div class="payout-stepper" aria-label="Payout approval steps">
+          <div class="payout-step ${step1}"><span class="payout-step-num">Step 1</span><span class="payout-step-label">Requested</span></div>
+          <div class="payout-step ${step2}"><span class="payout-step-num">Step 2</span><span class="payout-step-label">${payout.hold_reason ? 'On hold' : payout.decision === 'declined' ? 'Declined' : payout.status === 'cancelled' ? 'Cancelled' : 'Admin review'}</span></div>
+          <div class="payout-step ${step3}"><span class="payout-step-num">Step 3</span><span class="payout-step-label">${isRoute ? 'Razorpay release' : 'UTR transfer'}</span></div>
+          <div class="payout-step ${step4}"><span class="payout-step-num">Step 4</span><span class="payout-step-label">Settled</span></div>
+        </div>`;
         present(admin ? payout.shop_name : `Payout #${payout.id.slice(0, 8).toUpperCase()}`, `
           <p class="muted">${escape(time(payout.created))} · ${payout.mode === 'live' ? 'Live Mode' : 'Test Mode'} · ${isRoute ? `Account ending ${escape(payout.account_id.slice(-6))}` : 'Platform merchant transfer'}</p>
           ${status(statuses[payout.status], payout.status)}
+          ${stepper}
           ${moneySummary(payout.gross, payout.fee, payout.net)}
           ${destBlock}
           ${payout.transfer_reference ? `<p class="muted"><strong>Transfer reference / UTR:</strong> <code>${escape(payout.transfer_reference)}</code></p>` : ''}
@@ -227,8 +249,16 @@ export async function payoutPanel({ api, admin, data, money, time, escape, reloa
         };
         const hold = document.querySelector('#payout-hold');
         if (hold) hold.onclick = () => {
-          const reason = prompt('Why are you placing this payout on hold?');
-          if (reason?.trim()) dialogAction(hold, () => decide('hold', reason));
+          hold.parentElement.innerHTML = `<form id="payout-hold-form">
+            <label class="field">Reason for hold (shown to shop)<input name="reason" required minlength="5" maxlength="300" placeholder="e.g. Verifying bank UTR or order dispute"></label>
+            <button class="secondary" type="submit">Confirm hold</button>
+          </form>`;
+          const holdForm = document.querySelector('#payout-hold-form');
+          holdForm.onsubmit = event => {
+            event.preventDefault();
+            dialogAction(event.submitter, () => decide('hold', new FormData(holdForm).get('reason')));
+          };
+          holdForm.elements.reason.focus();
         };
         const resume = document.querySelector('#payout-resume');
         if (resume) resume.onclick = () => dialogAction(resume, () => decide('resume'));

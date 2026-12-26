@@ -11,6 +11,7 @@
   "GET /api/admin/devices",
   "GET /api/admin/field-workers",
   "GET /api/admin/field-workers/:id",
+  "GET /api/admin/notifications",
   "GET /api/admin/online-payments",
   "GET /api/admin/online-payments/fee-rules",
   "GET /api/admin/online-payments/ledger",

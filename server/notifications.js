@@ -102,6 +102,7 @@ export async function createNotification(db, {
 
 export function notificationRoutes(app, { db, ownerShop, requireRole, onStationPing = null }) {
   const owner = requireRole('owner');
+  const admin = requireRole('admin');
   const fail = (status, message) => Object.assign(new Error(message), { status });
 
   app.get('/api/orders/:id/stream', async (req, res) => {
@@ -184,5 +185,64 @@ export function notificationRoutes(app, { db, ownerShop, requireRole, onStationP
     const shop = await ownerShop(req);
     await db.query('UPDATE notifications SET is_read=1 WHERE shop_id=$1', [shop.id]);
     res.json({ ok: true });
+  });
+
+  app.get('/api/admin/notifications', admin, async (req, res) => {
+    const [pendingPayoutRows, paymentReviewRows, pendingShopRows] = await Promise.all([
+      db.query(
+        `SELECT p.id, p.shop_id, s.name AS shop_name, p.net, p.created, h.reason AS hold_reason
+         FROM shop_payout_requests p
+         JOIN shops s ON s.id=p.shop_id
+         LEFT JOIN shop_payout_holds h ON h.payout_id=p.id
+         WHERE p.decision='requested'
+         ORDER BY p.created DESC LIMIT 20`
+      ),
+      db.query(
+        `SELECT o.id, o.shop_id, s.name AS shop_name, o.amount, o.created
+         FROM orders o JOIN shops s ON s.id=o.shop_id
+         WHERE o.status='payment_review'
+         ORDER BY o.created DESC LIMIT 20`
+      ),
+      db.query(
+        `SELECT id, name, location
+         FROM shops WHERE status='pending'
+         ORDER BY name ASC LIMIT 20`
+      )
+    ]);
+
+    const items = [
+      ...pendingPayoutRows.map(p => ({
+        id: `payout:${p.id}`,
+        kind: p.hold_reason ? 'payout_held' : 'payout_requested',
+        title: p.hold_reason ? `Payout on hold · ${p.shop_name}` : `Payout request · ${p.shop_name}`,
+        body: `₹${(Number(p.net) / 100).toFixed(2)} awaiting approval`,
+        target: '#admin-finance',
+        created: p.created
+      })),
+      ...paymentReviewRows.map(o => ({
+        id: `payment:${o.id}`,
+        kind: 'payment_review',
+        title: `Payment review · ${o.shop_name}`,
+        body: `Order #${o.id.slice(0, 8).toUpperCase()} (₹${(Number(o.amount) / 100).toFixed(2)}) needs reconciliation`,
+        target: '#admin-finance',
+        created: o.created
+      })),
+      ...pendingShopRows.map(s => ({
+        id: `shop:${s.id}`,
+        kind: 'shop_pending',
+        title: `Shop approval · ${s.name}`,
+        body: s.location,
+        target: '#admin-shops',
+        created: null
+      }))
+    ];
+
+    res.json({
+      pendingPayouts: pendingPayoutRows.length,
+      paymentReviews: paymentReviewRows.length,
+      pendingShops: pendingShopRows.length,
+      totalActionable: items.length,
+      items
+    });
   });
 }

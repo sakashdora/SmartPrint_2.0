@@ -223,6 +223,7 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
     const ids = [...orderIds].sort();
     const params = [shopId, config.paymentMode, accountId, ...ids];
     const slots = ids.map((id, index) => '$' + (index + 4)).join(',');
+    let createdTotals = null;
     try {
       await db.transaction(async tx => {
         await tx.query('UPDATE shops SET id=id WHERE id=$1', [shopId]);
@@ -260,10 +261,20 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
           await syncLedger(tx, orderId);
         }
         await audit(tx, actor, 'payout.requested', requestId);
+        createdTotals = totals;
       });
     } catch (error) {
       if (error.code === '23505' || error.message.includes('UNIQUE constraint')) throw fail(409, 'An order is already reserved. Refresh the payout preview.');
       throw error;
+    }
+    if (createdTotals) {
+      createNotification(db, {
+        shopId,
+        eventType: 'finance.payout_requested',
+        title: 'Payout request submitted',
+        body: `Payout #${requestId.slice(0, 8).toUpperCase()} for ₹${(createdTotals.net / 100).toFixed(2)} (${ids.length} ${ids.length === 1 ? 'order' : 'orders'}) sent for admin approval.`,
+        data: { payoutId: requestId, net: createdTotals.net, fee: createdTotals.fee, orderCount: ids.length }
+      }).catch(() => {});
     }
     return detail(requestId, shopId);
   }
@@ -328,6 +339,7 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
           await audit(tx, actor, 'payout.approved', id);
           for (const item of items) await syncLedger(tx, item.order_id);
           kickRoute = true;
+          statusNotice = { shopId: payout.shop_id, eventType: 'finance.payout_approved', title: 'Payout approved', body: `Payout #${id.slice(0, 8).toUpperCase()} for ₹${(Number(payout.net) / 100).toFixed(2)} was approved and is releasing via Razorpay.` };
         } else {
           const ts = now();
           await tx.query("UPDATE shop_payout_items SET state='released',next_attempt=NULL WHERE payout_id=$1 AND state='reserved'", [id]);
@@ -360,6 +372,8 @@ export function shopPayouts({ db, config, audit, release, syncLedger, activeFeeR
       for (const item of items) await syncLedger(tx, item.order_id);
       if (decision === 'decline') {
         statusNotice = { shopId: payout.shop_id, eventType: 'finance.payout_declined', title: 'Payout request declined', body: `Payout #${id.slice(0, 8).toUpperCase()} was declined: ${decisionReason}` };
+      } else if (decision === 'cancel') {
+        statusNotice = { shopId: payout.shop_id, eventType: 'finance.payout_cancelled', title: 'Payout request cancelled', body: `Payout #${id.slice(0, 8).toUpperCase()} was cancelled. Eligible orders are available again.` };
       }
     });
     if (kickRoute) kick();

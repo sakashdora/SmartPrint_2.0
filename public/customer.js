@@ -62,295 +62,190 @@ export function estimatePrint(selected, { layout, duplex, copies, color }, rates
 export async function renderCustomer({ api, mount, money, escape, health, notify, onOrder }) {
   let slug = new URLSearchParams(location.search).get('shop');
   if (!slug) {
-    mount(`<main class="home-master-shell">
-      <!-- HERO SECTION -->
-      <section class="home-hero-section">
-        <div class="home-hero-inner">
-          <!-- Left Column -->
-          <div class="home-hero-left">
-            <div class="home-eyebrow-pill">
-              CONTACTLESS &bull; FAST &bull; SECURE &mdash;
-            </div>
-
-            <h1 class="home-hero-title">
-              Print your documents<br>
-              <span class="gradient-text-anytime">anytime,</span> <span class="gradient-text-anywhere">anywhere</span>
-            </h1>
-
-            <p class="home-hero-sub">
-              Scan the QR code at a SmartPrint shop, upload your document, choose print options, pay and collect. Simple, secure and reliable.
-            </p>
-
-            <!-- 3-Step Process Cards -->
-            <div class="home-three-steps-row">
-              <div class="process-step-card">
-                <div class="step-card-top">
-                  <span class="step-num-badge step-blue">01</span>
-                  <span class="step-icon-corner">${icon('qr')}</span>
-                </div>
-                <strong class="step-title">Scan at Counter</strong>
-                <p class="step-desc">Use your phone to scan your shop's QR code.</p>
-              </div>
-
-              <div class="process-step-card">
-                <div class="step-card-top">
-                  <span class="step-num-badge step-purple">02</span>
-                  <span class="step-icon-corner">${icon('file')}</span>
-                </div>
-                <strong class="step-title">Upload & Options</strong>
-                <p class="step-desc">Upload your file, choose B&W or colour, set pages and copies.</p>
-              </div>
-
-              <div class="process-step-card">
-                <div class="step-card-top">
-                  <span class="step-num-badge step-orange">03</span>
-                  <span class="step-icon-corner">${icon('printer')}</span>
-                </div>
-                <strong class="step-title">Pay & Collect</strong>
-                <p class="step-desc">Pay online with Razorpay or pay cash at the shop, then collect your print.</p>
-              </div>
-            </div>
-
-            <!-- Hero Action Buttons -->
-            <div class="home-hero-cta-box">
-              <button type="button" class="btn-hero-primary-wide" id="hero-find-shop-btn">
-                ${icon('shop')} <span>Get Started &mdash; Find a Shop &rarr;</span>
-              </button>
-              <div class="hero-shop-owner-sub">
-                <span class="pin-icon">${icon('pin')}</span> Or <a href="#register" class="sub-register-link">register your shop and start accepting print orders</a>
-              </div>
-            </div>
+    mount(`<main class="pf-home">
+      <!-- CENTERED HERO -->
+      <section class="pf-hero">
+        <div class="pf-container pf-hero-center">
+          <div class="pf-pill">CONTACTLESS &bull; ENCRYPTED &bull; ZERO-RETENTION</div>
+          <h1 class="pf-hero-title">
+            Upload, customize &amp; print<br>
+            <span>anytime,</span> <span class="pf-accent">anywhere.</span>
+          </h1>
+          <p class="pf-hero-sub">
+            Scan a partner shop&rsquo;s QR code, preview &amp; crop your document in seconds, pay securely via UPI or cash, and collect fresh prints without waiting in line.
+          </p>
+          <div class="pf-hero-actions">
+            <button type="button" class="pf-btn-primary" id="hero-find-shop-btn">
+              ${icon('shop')} <span>Find a Print Shop &rarr;</span>
+            </button>
+            <a href="#register" class="pf-btn-dark">
+              ${icon('qr')} <span>Partner Your Shop</span>
+            </a>
           </div>
 
-          <!-- Right Column / Hero Composition -->
-          <div class="home-hero-right">
-            <div class="hero-image-wrapper">
-              <img class="hero-main-photo" src="/hero-scanner.jpg" alt="SmartPrint Counter QR Scanner Stand and Customer Phone" width="1280" height="720">
+          <!-- 4-Step PrintFlow Workflow Strip -->
+          <div class="pf-workflow-strip" aria-label="How PrintFlow works">
+            <div class="pf-wf-item">
+              <div class="pf-wf-icon">${icon('qr')}</div>
+              <strong>01. QR Upload</strong>
+              <span>Scan &amp; upload PDF or photos</span>
+            </div>
+            <div class="pf-wf-item">
+              <div class="pf-wf-icon">${icon('crop')}</div>
+              <strong>02. Edit &amp; Customize</strong>
+              <span>B&amp;W, color, duplex &amp; crop</span>
+            </div>
+            <div class="pf-wf-item">
+              <div class="pf-wf-icon">${icon('shield')}</div>
+              <strong>03. Pay Securely</strong>
+              <span>UPI, card or counter cash</span>
+            </div>
+            <div class="pf-wf-item">
+              <div class="pf-wf-icon">${icon('printer')}</div>
+              <strong>04. Print &amp; Collect</strong>
+              <span>Auto-printed &amp; auto-purged</span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- AUDIENCE CATEGORY CARDS SECTION -->
-      <section class="home-audience-section">
-        <div class="home-container">
-          <div class="audience-cards-grid">
-            <!-- Card 1: For Customers -->
-            <div class="audience-card blue-theme" id="audience-card-customers" role="button" tabindex="0" style="cursor: pointer;" title="Choose a print shop">
-              <div class="audience-card-top">
-                <div class="audience-icon-circle blue">
-                  ${icon('users')}
-                </div>
-                <div class="audience-content-block">
-                  <h3 class="audience-title">For Customers</h3>
-                  <p class="audience-desc">Quick and easy document printing at your local shop.</p>
-                </div>
-                <span class="audience-arrow">&rarr;</span>
+      <!-- BENTO AUDIENCE GRID -->
+      <section class="pf-section">
+        <div class="pf-container">
+          <div class="pf-bento-grid">
+            <div class="pf-bento-card pf-bento-clickable" id="audience-card-customers" role="button" tabindex="0" title="Choose a print shop">
+              <div class="pf-bento-head">
+                <span class="pf-badge-orange">${icon('users')}</span>
+                <span class="pf-arrow">&rarr;</span>
               </div>
-              <div class="audience-benefits-strip">
-                <span class="benefit-item">${icon('check')} No account needed</span>
-                <span class="benefit-item">${icon('check')} Secure upload</span>
-                <span class="benefit-item">${icon('check')} Pay at shop</span>
-              </div>
+              <h3>For Customers</h3>
+              <p>Zero sign-up required. Upload from your phone, check exact INR pricing, and track live print status.</p>
+              <ul class="pf-checks">
+                <li>${icon('check')} No account needed</li>
+                <li>${icon('check')} Live page &amp; crop preview</li>
+                <li>${icon('check')} Instant UPI, card or cash</li>
+              </ul>
             </div>
 
-            <!-- Card 2: For Shop Owners -->
-            <a href="#register" class="audience-card green-theme">
-              <div class="audience-card-top">
-                <div class="audience-icon-circle green">
-                  ${icon('shop')}
-                </div>
-                <div class="audience-content-block">
-                  <h3 class="audience-title">For Shop Owners</h3>
-                  <p class="audience-desc">Register your shop, get your QR code and start accepting orders.</p>
-                </div>
-                <span class="audience-arrow">&rarr;</span>
+            <a href="#register" class="pf-bento-card">
+              <div class="pf-bento-head">
+                <span class="pf-badge-dark">${icon('shop')}</span>
+                <span class="pf-arrow">&rarr;</span>
               </div>
-              <div class="audience-benefits-strip">
-                <span class="benefit-item">${icon('check')} Free to register</span>
-                <span class="benefit-item">${icon('check')} Manage print queue</span>
-                <span class="benefit-item">${icon('check')} Track payments</span>
-              </div>
+              <h3>For Shop Owners</h3>
+              <p>Turn any Windows printer into a self-service QR print counter with automated queue &amp; T+2 payouts.</p>
+              <ul class="pf-checks">
+                <li>${icon('check')} Free shop registration</li>
+                <li>${icon('check')} Auto-print Windows Agent</li>
+                <li>${icon('check')} Track earnings &amp; payouts</li>
+              </ul>
             </a>
 
-            <!-- Card 3: Enterprise & Security -->
-            <a href="#how-it-works" class="audience-card purple-theme">
-              <div class="audience-card-top">
-                <div class="audience-icon-circle purple">
-                  ${icon('shield')}
-                </div>
-                <div class="audience-content-block">
-                  <h3 class="audience-title">Enterprise Security</h3>
-                  <p class="audience-desc">Bank-grade encryption, private processing, and zero retention guarantee.</p>
-                </div>
-                <span class="audience-arrow">&rarr;</span>
+            <a href="#how-it-works" class="pf-bento-card">
+              <div class="pf-bento-head">
+                <span class="pf-badge-orange">${icon('lock')}</span>
+                <span class="pf-arrow">&rarr;</span>
               </div>
-              <div class="audience-benefits-strip">
-                <span class="benefit-item">${icon('check')} End-to-end TLS</span>
-                <span class="benefit-item">${icon('check')} Auto-purge files</span>
-                <span class="benefit-item">${icon('check')} Zero data leaks</span>
-              </div>
+              <h3>Enterprise Security</h3>
+              <p>Bank-grade AES-256-GCM encryption at rest with automatic document deletion after printing completes.</p>
+              <ul class="pf-checks">
+                <li>${icon('check')} TLS 1.3 + AES-256-GCM</li>
+                <li>${icon('check')} Zero-retention auto-purge</li>
+                <li>${icon('check')} Multi-tenant shop isolation</li>
+              </ul>
             </a>
           </div>
         </div>
       </section>
 
-      <!-- WHY CHOOSE SMARTPRINT SECTION -->
-      <section class="home-why-section" id="how-it-works">
-        <div class="home-container">
-          <div class="why-choose-card">
-            <div class="why-choose-grid">
-              <!-- Left heading & intro -->
-              <div class="why-left-intro">
-                <h2 class="why-title">Why choose SmartPrint?</h2>
-                <p class="why-subtitle">
-                  A simple, secure and reliable way to print your documents at local shops. Built for students, professionals and businesses.
-                </p>
-              </div>
-
-              <!-- Right 4 benefits items -->
-              <div class="why-four-features-grid">
-                <div class="why-feature-item">
-                  <div class="feature-icon-circle green">
-                    ${icon('lightning')}
-                  </div>
-                  <div class="feature-text-block">
-                    <strong class="feature-name">Fast & Easy</strong>
-                    <p class="feature-detail">Upload and submit in minutes.</p>
-                  </div>
-                </div>
-
-                <div class="why-feature-item">
-                  <div class="feature-icon-circle blue">
-                    ${icon('shield')}
-                  </div>
-                  <div class="feature-text-block">
-                    <strong class="feature-name">Secure & Private</strong>
-                    <p class="feature-detail">Your files are automatically deleted.</p>
-                  </div>
-                </div>
-
-                <div class="why-feature-item">
-                  <div class="feature-icon-circle orange">
-                    ${icon('pin')}
-                  </div>
-                  <div class="feature-text-block">
-                    <strong class="feature-name">Wide Network</strong>
-                    <p class="feature-detail">Print at authorized local shops.</p>
-                  </div>
-                </div>
-
-                <div class="why-feature-item">
-                  <div class="feature-icon-circle purple">
-                    ${icon('creditcard')}
-                  </div>
-                  <div class="feature-text-block">
-                    <strong class="feature-name">Flexible Payment</strong>
-                    <p class="feature-detail">Pay with Razorpay or cash at the shop.</p>
-                  </div>
-                </div>
-              </div>
-            </div>
+      <!-- SERVICES & PRICING -->
+      <section class="pf-section pf-section-alt" id="services-pricing">
+        <div class="pf-container">
+          <div class="pf-section-head">
+            <span class="pf-eyebrow">TRANSPARENT PRICING</span>
+            <h2>Simple per-page INR tariffs</h2>
+            <p>Exact total is calculated before you pay. Rates depend on your selected partner shop.</p>
+          </div>
+          <div class="pf-bento-grid" id="how-it-works">
+            <article class="pf-price-card">
+              <div class="pf-price-tag">From &#8377;2<span>/page</span></div>
+              <h3>B&amp;W Document Print</h3>
+              <p>Crisp A4 single-sided or duplex monochrome printing for notes, assignments, resumes, and forms.</p>
+            </article>
+            <article class="pf-price-card pf-price-featured">
+              <div class="pf-price-tag">From &#8377;10<span>/page</span></div>
+              <h3>Color Document Print</h3>
+              <p>High-resolution color output for presentations, certificates, charts, and project reports.</p>
+            </article>
+            <article class="pf-price-card">
+              <div class="pf-price-tag">&#8377;10&ndash;&#8377;20<span>/sheet</span></div>
+              <h3>ID Card &amp; Photo Sheets</h3>
+              <p>Front-and-back ID card alignment and 2/4/6/9-up photo collage layouts with live crop preview.</p>
+            </article>
           </div>
         </div>
       </section>
 
-      <!-- FINAL CALL TO ACTION SECTION -->
-      <section class="home-bottom-cta-section" id="for-shop-owners">
-        <div class="home-container">
-          <div class="bottom-cta-inner">
-            <div class="bottom-cta-text">
-              <h2 class="bottom-cta-heading">Get started with SmartPrint today</h2>
-              <p class="bottom-cta-sub">Find a nearby shop, scan the QR code and print your documents in minutes.</p>
+      <!-- SUPPORT HIGHLIGHTS -->
+      <section class="pf-section" id="support">
+        <div class="pf-container">
+          <div class="pf-section-head">
+            <span class="pf-eyebrow">HELP &amp; SUPPORT</span>
+            <h2>Built for speed, privacy &amp; reliability</h2>
+            <p>Everything you need from upload to physical pickup.</p>
+          </div>
+          <div class="pf-bento-grid">
+            <article class="pf-bento-card">
+              <div class="pf-bento-head"><span class="pf-badge-dark">${icon('file')}</span></div>
+              <h3>PDF &amp; Image Support</h3>
+              <p>Upload multi-page PDFs or camera photos (JPG/PNG) up to 20 MB with instant page-range selection.</p>
+            </article>
+            <article class="pf-bento-card">
+              <div class="pf-bento-head"><span class="pf-badge-orange">${icon('shield')}</span></div>
+              <h3>Auto-Purge Privacy</h3>
+              <p>Your documents are encrypted in transit and at rest, and deleted automatically once printed.</p>
+            </article>
+            <article class="pf-bento-card">
+              <div class="pf-bento-head"><span class="pf-badge-dark">${icon('creditcard')}</span></div>
+              <h3>Flexible Checkout</h3>
+              <p>Pay seamlessly via UPI, cards, or netbanking in Razorpay, or pay cash directly at the shop counter.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- DARK SLATE BOTTOM CTA -->
+      <section class="pf-section" id="for-shop-owners">
+        <div class="pf-container">
+          <div class="pf-cta-banner">
+            <div>
+              <h2>Ready to print with PrintFlow?</h2>
+              <p>Find an active partner shop near you or onboard your own print shop in minutes.</p>
             </div>
-            <div class="bottom-cta-actions">
-              <button type="button" class="btn-bottom-find-shop" id="bottom-find-shop-btn">
+            <div class="pf-cta-actions">
+              <button type="button" class="pf-btn-primary" id="bottom-find-shop-btn">
                 ${icon('shop')} <span>Find a Shop &rarr;</span>
               </button>
+              <a href="#register" class="pf-btn-outline-light">Register Shop</a>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- SUPPORT & HELP SECTION -->
-      <section class="home-why-section" id="support">
-        <div class="home-container">
-          <div class="why-choose-card support-shell">
-            <div class="support-header">
-              <span class="support-eyebrow">HELP &amp; SUPPORT</span>
-              <h2 class="support-title">Need help with your print order?</h2>
-              <p class="support-sub">Fast answers for customers and print shop partners.</p>
-            </div>
-            <div class="support-grid">
-              <article class="support-card">
-                <div class="support-icon blue">${icon('file')}</div>
-                <h3 class="support-card-title">Supported Documents</h3>
-                <p class="support-card-desc">Upload PDF documents or camera images (JPG/PNG). Multi-page and ID cards supported up to 20 MB.</p>
-              </article>
-              <article class="support-card">
-                <div class="support-icon green">${icon('shield')}</div>
-                <h3 class="support-card-title">End-to-End Privacy</h3>
-                <p class="support-card-desc">All files are encrypted in flight and at rest with AES-256-GCM. Files are auto-purged after printing.</p>
-              </article>
-              <article class="support-card">
-                <div class="support-icon amber">${icon('shop')}</div>
-                <h3 class="support-card-title">Flexible Shop Payments</h3>
-                <p class="support-card-desc">Pay by UPI or card in Razorpay Checkout where available, or pay cash at the counter.</p>
-              </article>
-            </div>
-            <div class="support-footer">
-              <p class="support-footer-text">Have questions or want to partner your shop with SmartPrint?</p>
-              <a href="#register" class="support-cta-btn">Register your shop &rarr;</a>
-            </div>
+      <!-- FOOTER -->
+      <footer class="pf-footer">
+        <div class="pf-container pf-footer-inner">
+          <div>
+            <strong>PrintFlow</strong> <span class="muted">by <strong style="color:#2A2F3A;">ASSET</strong><strong style="color:#F18B00;">MAGNETS</strong> &middot; Self-Service Cloud Printing</span>
+            <div class="muted" style="font-size:0.86rem;margin-top:4px;">Support: <a href="mailto:assetmagnets@gmail.com">assetmagnets@gmail.com</a></div>
           </div>
-        </div>
-      </section>
-
-      <!-- SERVICES & PRICING SECTION -->
-      <section class="home-why-section" id="services-pricing">
-        <div class="home-container">
-          <div class="why-choose-card support-shell">
-            <div class="support-header">
-              <span class="support-eyebrow">SERVICES &amp; PRICING</span>
-              <h2 class="support-title">Transparent per-page document printing</h2>
-              <p class="support-sub">Self-service cloud printing at local partner shops. Exact total is calculated and shown in INR before you pay.</p>
-            </div>
-            <div class="support-grid">
-              <article class="support-card">
-                <div class="support-icon blue">${icon('file')}</div>
-                <h3 class="support-card-title">B&amp;W Document Print &middot; From &#8377;2/page</h3>
-                <p class="support-card-desc">A4 single-sided or duplex monochrome printing for PDFs, notes, assignments, resumes, and official forms.</p>
-              </article>
-              <article class="support-card">
-                <div class="support-icon green">${icon('print')}</div>
-                <h3 class="support-card-title">Color Document Print &middot; From &#8377;10/page</h3>
-                <p class="support-card-desc">High-resolution color printing for presentations, certificates, charts, and project reports.</p>
-              </article>
-              <article class="support-card">
-                <div class="support-icon amber">${icon('crop')}</div>
-                <h3 class="support-card-title">ID Card &amp; Photo Sheets &middot; &#8377;10&ndash;&#8377;20/sheet</h3>
-                <p class="support-card-desc">Front-and-back ID card layout and 2/4/6/9-up photo collage sheets with instant layout preview before checkout.</p>
-              </article>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <footer class="home-why-section" style="padding-top:16px;padding-bottom:36px;">
-        <div class="home-container">
-          <div class="why-choose-card" style="padding:20px 24px;display:flex;flex-wrap:wrap;gap:14px 24px;align-items:center;justify-content:space-between;">
-            <div>
-              <strong>SmartPrint</strong> <span class="muted">by AssetMagnets &middot; Self-Service Cloud Printing</span>
-              <div class="muted" style="font-size:0.88rem;margin-top:4px;">Support: <a href="mailto:assetmagnets@gmail.com">assetmagnets@gmail.com</a></div>
-            </div>
-            <nav aria-label="Legal and support" style="display:flex;flex-wrap:wrap;gap:14px 18px;font-size:0.92rem;">
-              <a href="#services-pricing">Pricing</a>
-              <a href="/contact">Contact Us</a>
-              <a href="/privacy">Privacy Policy</a>
-              <a href="/terms">Terms &amp; Conditions</a>
-              <a href="/refund-policy">Refund &amp; Cancellation Policy</a>
-            </nav>
-          </div>
+          <nav aria-label="Legal and support" class="pf-footer-links">
+            <a href="#services-pricing">Pricing</a>
+            <a href="/contact">Contact Us</a>
+            <a href="/privacy">Privacy Policy</a>
+            <a href="/terms">Terms &amp; Conditions</a>
+            <a href="/refund-policy">Refund Policy</a>
+          </nav>
         </div>
       </footer>
 
@@ -359,7 +254,7 @@ export async function renderCustomer({ api, mount, money, escape, health, notify
         <div class="shop-finder-modal-content">
           <div class="shop-finder-header">
             <div>
-              <h3>Choose a SmartPrint Partner Shop</h3>
+              <h3>Choose a PrintFlow Partner Shop</h3>
               <p class="muted">Select an active print shop to open the document upload portal:</p>
             </div>
             <button type="button" class="icon-button modal-close-btn" id="close-shop-finder">&times;</button>

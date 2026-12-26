@@ -296,7 +296,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
           <div>
             <span class="pc-eyebrow">WINDOWS CONNECTOR REQUIRED</span>
             <h2>Connect your shop's Windows PC</h2>
-            <p class="muted small">Download and run the pre-configured SmartPrint Connector on the Windows PC connected to your printers (USB, Wi-Fi, LAN, or shared).</p>
+            <p class="muted small">Download and run the pre-configured PrintFlow Connector on the Windows PC connected to your printers (USB, Wi-Fi, LAN, or shared).</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             ${installerUrl ? `<a class="primary small" href="${escape(installerUrl)}" target="_blank" rel="noopener noreferrer">Download Installer (.exe)</a>` : ''}
@@ -307,8 +307,8 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
         </div>
         ${ld ? `<div class="notice-inline" style="margin:12px 0;">
           <strong>Link Code: <code>${escape(ld.linkCode)}</code></strong> (valid 15 min) ·
-          <a href="${escape(pairUri)}" class="link-btn">Open SmartPrint Link App</a>
-          <p class="small muted" style="margin:4px 0 0;">Right-click the SmartPrint tray icon → <em>Link to Shop with 6-Digit Code</em> and enter <strong>${escape(ld.linkCode)}</strong>, or click <em>Open SmartPrint Link App</em>.</p>
+          <a href="${escape(pairUri)}" class="link-btn">Open PrintFlow Link App</a>
+          <p class="small muted" style="margin:4px 0 0;">Right-click the PrintFlow tray icon → <em>Link to Shop with 6-Digit Code</em> and enter <strong>${escape(ld.linkCode)}</strong>, or click <em>Open PrintFlow Link App</em>.</p>
         </div>` : ''}
         <div class="pc-setup-steps">
           <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Download &amp; Run Connector</strong><p class="small muted">Click <strong>Download Connector (.zip)</strong>, extract it, and double-click <code>start-connector.bat</code> (already pre-linked to your shop — works without browser localhost permissions).</p></div></div>
@@ -329,7 +329,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
         ${icon('alert')}
         <div style="flex:1;min-width:0">
           <strong>Connector ownership conflict</strong>
-          <p class="small muted">This PC's connector is currently registered to <strong>${escape(ownerLabel)}</strong>. SmartPrint does not silently move connectors between shops. Release it from the previous shop before connecting printers to <strong>${escape(connEval.shop?.name || 'this shop')}</strong>.</p>
+          <p class="small muted">This PC's connector is currently registered to <strong>${escape(ownerLabel)}</strong>. PrintFlow does not silently move connectors between shops. Release it from the previous shop before connecting printers to <strong>${escape(connEval.shop?.name || 'this shop')}</strong>.</p>
         </div>
         <button type="button" class="primary small" id="pc-release-transfer">Release &amp; Pair to This Shop</button>
       </div>
@@ -545,14 +545,14 @@ function renderConfigModal(allItems, escape) {
             </div>
             ${device?.active ? `
               <div class="pc-form-toggles">
-                <label class="pc-checkbox"><input type="checkbox" name="paused" ${device.is_paused ? 'checked' : ''}> Pause this printer in SmartPrint shop queue</label>
+                <label class="pc-checkbox"><input type="checkbox" name="paused" ${device.is_paused ? 'checked' : ''}> Pause this printer in PrintFlow shop queue</label>
               </div>
               <div class="pc-modal-actions">
                 ${!isDefault ? `<button type="button" class="secondary small" id="pc-cfg-default" data-id="${device.id}" data-name="${escape(name)}">Set as Default</button>` : ''}
                 ${device.abilities?.source === 'owner' ? `<button type="button" class="secondary small" id="pc-cfg-sync">Reset to Driver</button>` : ''}
                 <button type="submit" class="primary small">Save Configuration</button>
               </div>
-            ` : `<p class="muted small">Connect this printer to configure SmartPrint settings.</p>`}
+            ` : `<p class="muted small">Connect this printer to configure PrintFlow settings.</p>`}
           </form>
         </div>
       </div>
@@ -1148,7 +1148,7 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
   // Disconnect Printer
   document.querySelectorAll('[data-pc-disconnect]').forEach(btn => btn.onclick = async () => {
     const id = btn.dataset.pcDisconnect, name = btn.dataset.printerName;
-    if (!confirm(`Disconnect "${name}" from SmartPrint? Its Windows driver and historical print records are preserved.`)) return;
+    if (!confirm(`Disconnect "${name}" from PrintFlow? Its Windows driver and historical print records are preserved.`)) return;
     btn.disabled = true;
     try {
       await api(`/api/owner/devices/${id}`, { method: 'DELETE' });

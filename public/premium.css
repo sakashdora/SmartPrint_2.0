@@ -8,12 +8,14 @@
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 
-  --primary: var(--c-2563eb);
-  --primary-hover: var(--c-1d4ed8);
-  --primary-subtle: var(--c-eff6ff);
-  --primary-border: var(--c-bfdbfe);
-  --brand-primary: var(--c-2563eb);
-  --brand-hover: var(--c-1d4ed8);
+  --primary: #F18B00;
+  --primary-hover: #D97A00;
+  --primary-subtle: #FFF7ED;
+  --primary-border: #FED7AA;
+  --brand-primary: #F18B00;
+  --brand-hover: #D97A00;
+  --secondary-ink: #2A2F3A;
+  --secondary-dark: #1F242D;
   --border: var(--c-e2e8f0);
   --green: var(--c-16a34a);
   --green-subtle: var(--c-f0fdf4);
@@ -48,7 +50,7 @@ a:hover { color: var(--primary-hover); text-decoration: underline; }
 button:focus-visible, a:focus-visible, summary:focus-visible, .choice:has(input:focus-visible), .check:has(input:focus-visible) { outline: 2px solid var(--primary); outline-offset: 2px; }
 input:not([type=checkbox]):not([type=radio]):focus-visible,
 select:focus-visible,
-textarea:focus-visible { outline: none; border-color: var(--primary) !important; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18) !important; }
+textarea:focus-visible { outline: none; border-color: var(--primary) !important; box-shadow: 0 0 0 3px rgba(241, 139, 0, 0.2) !important; }
 h1, h2, h3, h4, p { margin-top: 0; }
 h1, h2, h3, h4 { font-family: var(--font-heading); letter-spacing: -0.025em; color: var(--c-0f172a); }
 h1 { font-size: clamp(26px, 2.5vw, 34px); line-height: 1.22; margin-bottom: 10px; font-weight: 800; }
@@ -61,8 +63,8 @@ small { font-size: 12px; }
   font-size: 13.5px; line-height: 1.4; text-align: center; text-decoration: none; cursor: pointer;
   transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1); user-select: none;
 }
-.primary { background: var(--primary); color: white; box-shadow: 0 1px 2px rgba(37, 99, 235, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.15); }
-.primary:hover:not(:disabled) { background: var(--primary-hover); box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3); transform: translateY(-1px); text-decoration: none; }
+.primary { background: var(--primary); color: #ffffff; box-shadow: 0 1px 2px rgba(241, 139, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.18); }
+.primary:hover:not(:disabled) { background: var(--primary-hover); box-shadow: 0 4px 12px rgba(241, 139, 0, 0.34); transform: translateY(-1px); text-decoration: none; }
 .primary:active:not(:disabled) { transform: translateY(0); }
 .secondary { color: var(--c-1e293b); background: white; border-color: var(--c-cbd5e1); box-shadow: var(--shadow-xs); }
 .secondary:hover:not(:disabled) { background: var(--c-f8fafc); border-color: var(--c-94a3b8); text-decoration: none; transform: translateY(-1px); }
@@ -3077,9 +3079,9 @@ body:has(.customer-shell) {
 /* 1. HERO SECTION */
 .home-hero-section {
   position: relative;
-  padding: 44px 0 60px;
-  background: radial-gradient(circle at 85% 35%, rgba(224, 242, 254, 0.45) 0%, rgba(255, 255, 255, 0) 60%),
-              radial-gradient(circle at 10% 20%, rgba(240, 249, 255, 0.4) 0%, rgba(255, 255, 255, 0) 50%);
+  padding: 40px 0 56px;
+  background: radial-gradient(circle at 85% 30%, rgba(241, 139, 0, 0.08) 0%, rgba(255, 255, 255, 0) 60%),
+              radial-gradient(circle at 12% 20%, rgba(42, 47, 58, 0.04) 0%, rgba(255, 255, 255, 0) 50%);
 }
 
 .home-hero-inner {
@@ -3096,7 +3098,7 @@ body:has(.customer-shell) {
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.12em;
-  color: var(--c-2563eb);
+  color: #F18B00;
   text-transform: uppercase;
   margin-bottom: 14px;
 }
@@ -3105,27 +3107,25 @@ body:has(.customer-shell) {
   font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, sans-serif;
   font-size: clamp(34px, 4.4vw, 54px);
   font-weight: 800;
-  color: var(--c-0f172a);
+  color: #2A2F3A;
   line-height: 1.12;
   letter-spacing: -0.03em;
   margin: 0 0 16px;
 }
 
 .gradient-text-anytime {
-  color: var(--c-2563eb);
+  color: #2A2F3A;
 }
 
 .gradient-text-anywhere {
-  background: linear-gradient(135deg, var(--c-7c3aed) 0%, var(--c-a855f7) 35%, var(--c-ec4899) 65%, var(--c-f97316) 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
+  color: #F18B00;
   display: inline-block;
 }
 
 .home-hero-sub {
   font-size: 15.5px;
   line-height: 1.6;
-  color: var(--c-475569);
+  color: #475569;
   max-width: 540px;
   margin: 0 0 28px;
 }
@@ -3226,15 +3226,14 @@ body:has(.customer-shell) {
   justify-content: center;
   gap: 10px;
   padding: 15px 24px;
-  background: var(--c-2563eb);
-  background: var(--brand-primary, var(--c-2563eb));
-  color: var(--c-ffffff) !important;
+  background: #F18B00;
+  color: #FFFFFF !important;
   border: none;
   border-radius: 12px;
   font-size: 15px;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 4px 18px rgba(37, 99, 235, 0.35);
+  box-shadow: 0 4px 18px rgba(241, 139, 0, 0.32);
   transition: all 0.15s ease;
   text-decoration: none;
 }
@@ -3245,10 +3244,9 @@ body:has(.customer-shell) {
 }
 
 .btn-hero-primary-wide:hover {
-  background: var(--c-1d4ed8);
-  background: var(--brand-hover, var(--c-1d4ed8));
+  background: #D97A00;
   transform: translateY(-1px);
-  box-shadow: 0 8px 24px rgba(37, 99, 235, 0.45);
+  box-shadow: 0 8px 24px rgba(241, 139, 0, 0.42);
   text-decoration: none;
 }
 
@@ -3570,22 +3568,20 @@ body:has(.customer-shell) {
   align-items: center;
   gap: 8px;
   padding: 12px 24px;
-  background: var(--c-2563eb);
-  background: var(--brand-primary, var(--c-2563eb));
-  color: var(--c-ffffff) !important;
+  background: #F18B00;
+  color: #FFFFFF !important;
   border: none;
   border-radius: 10px;
   font-size: 14px;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.25);
+  box-shadow: 0 2px 10px rgba(241, 139, 0, 0.28);
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   white-space: nowrap;
 }
 
 .btn-bottom-find-shop:hover {
-  background: var(--c-1d4ed8);
-  background: var(--brand-hover, var(--c-1d4ed8));
+  background: #D97A00;
   transform: translateY(-1px);
 }
 
@@ -3640,8 +3636,8 @@ body:has(.customer-shell) {
 }
 
 .shop-finder-item:hover {
-  background: var(--c-eff6ff);
-  border-color: var(--brand-primary);
+  background: #FFF7ED;
+  border-color: #F18B00;
 }
 
 .shop-finder-item-left {
