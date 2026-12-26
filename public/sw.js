@@ -1,5 +1,5 @@
 // PrintFlow by ASSETMAGNETS Mobile Web App Service Worker
-const CACHE_NAME = 'printflow-pwa-v7';
+const CACHE_NAME = 'printflow-pwa-v8';
 const CODE_ASSET_RE = /\.(?:m?js|css)(\?.*)?$/i;
 const STATIC_ASSET_RE = /\.(?:png|jpg|jpeg|svg|webp|ico|woff2?|wasm)(\?.*)?$/i;
 

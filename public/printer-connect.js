@@ -13,10 +13,20 @@ const SUPPORT = {
   Canon: 'https://in.canon/en/support'
 };
 
+const AUTO_CONNECT_KEY = 'pf_auto_connect_printers';
+function getAutoConnectPref() {
+  try { return globalThis.localStorage?.getItem?.(AUTO_CONNECT_KEY) !== '0'; } catch { return true; }
+}
+function setAutoConnectPref(val) {
+  try { globalThis.localStorage?.setItem?.(AUTO_CONNECT_KEY, val ? '1' : '0'); } catch { }
+}
+
 let uiState = {
   filterTab: 'all',
   search: '',
   autoRefresh: true,
+  autoConnect: getAutoConnectPref(),
+  autoConnectAfterScan: false,
   freshScan: false,
   scanning: false,
   busy: false,
@@ -327,7 +337,7 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
         <div class="pc-setup-steps">
           <div class="pc-step"><span class="pc-step-num">1</span><div><strong>Download &amp; Run Connector</strong><p class="small muted">Click <strong>Download Connector (.zip)</strong>, extract it, and double-click <code>start-connector.bat</code> (already pre-linked to your shop — works without browser localhost permissions).</p></div></div>
           <div class="pc-step"><span class="pc-step-num">2</span><div><strong>Runs in Background</strong><p class="small muted">Keep-alive &amp; startup are set up automatically, so closing the window leaves printing active.</p></div></div>
-          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Scan and connect</strong><p class="small muted">Your PC's printers appear automatically below. Click <strong>Connect</strong> from any browser or phone.</p></div></div>
+          <div class="pc-step"><span class="pc-step-num">3</span><div><strong>Auto-Detect &amp; Connect</strong><p class="small muted">Ready printers connected to your PC connect automatically. Customize Colour, Duplex, or Default anytime per shop requirements.</p></div></div>
         </div>
         <div class="pc-driver-links">
           <span class="small muted">Official drivers:</span>
@@ -369,9 +379,10 @@ function renderConnectorBanner(pc, connEval, escape, connectorsData = null) {
   return '';
 }
 
-function renderDiscoveryBar(pc, items, escape) {
+function renderDiscoveryBar(pc, items, connEval, escape) {
   const usbCount = items.filter(i => i.scanned ? i.scanned.isWired : /usb/i.test(i.device?.connection_type || '')).length;
   const netCount = items.filter(i => i.scanned ? i.scanned.isWifi : /wi-?fi|network|tcp|ethernet|shared/i.test(i.device?.connection_type || '')).length;
+  const readyUnlinked = items.filter(i => i.isLocal && !i.device?.active && !i.otherPcDevice && !i.scanned?.isVirtual && !i.scanned?.windowsBlocking);
   const lastScan = pc?.lastScanAt ? fmtTime(pc.lastScanAt) : '—';
 
   return `
@@ -388,10 +399,15 @@ function renderDiscoveryBar(pc, items, escape) {
             ${icon('search')}
             <input type="search" id="pc-search" placeholder="Search printer, port, driver…" value="${escape(uiState.search)}" autocomplete="off">
           </div>
+          <label class="pc-autorefresh-toggle" title="Automatically connect newly detected ready printers when scanning">
+            <input type="checkbox" id="pc-autoconnect" ${uiState.autoConnect ? 'checked' : ''}>
+            <span>Auto-connect</span>
+          </label>
           <label class="pc-autorefresh-toggle" title="Automatically refresh status every 5 seconds">
             <input type="checkbox" id="pc-autorefresh" ${uiState.autoRefresh ? 'checked' : ''}>
             <span>Auto-refresh</span>
           </label>
+          ${pc && !connEval.hasConflict && !pc.needsRelink && readyUnlinked.length ? `<button type="button" class="secondary small" id="pc-connect-all">${icon('printer')} Connect Ready (${readyUnlinked.length})</button>` : ''}
           <button type="button" class="secondary small" id="pc-add-network">${icon('printer')} Add Network Printer</button>
           <button type="button" class="primary small" id="pc-scan-btn" ${uiState.scanning ? 'disabled' : ''}>${icon('refresh')} ${uiState.scanning ? 'Scanning…' : 'Scan Printers'}</button>
         </div>
@@ -665,7 +681,9 @@ export function prefetchPrinters(api, shopId = null, userId = '') {
 
 export async function renderPrinterConnectPage({ api, workspace, escape, notify, shopId = null, userId = '', container = null, onStateChange = null, nav = null, forceRefresh = false }) {
   const freshScan = uiState.freshScan;
+  const autoConnectOnThisScan = uiState.autoConnectAfterScan;
   uiState.freshScan = false;
+  uiState.autoConnectAfterScan = false;
   let devices = [], reported = [], connectorsData = null, pc = null, diagData = null, station = null;
   uiState.scanError = '';
   const signal = nav?.signal;
@@ -696,8 +714,8 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
             denied = perm?.state === 'denied';
           } catch { }
           uiState.scanError = denied
-            ? 'Your browser blocked local access. Allow Local network access in site settings, or just download PrintFlow-Connector.zip (works automatically via Cloud Relay without browser permissions).'
-            : 'PrintFlow Connector is not running on this PC yet. Download PrintFlow-Connector.zip and run start-connector.bat, or use Zero-Install Browser Print Station above.';
+            ? 'Your browser blocked local access. Allow Local network access in site settings, or download PrintFlow-Connector.zip (works automatically via Cloud Relay without browser permissions).'
+            : 'PrintFlow Connector is not running on this PC yet. Download PrintFlow-Connector.zip and run start-connector.bat, or use Browser Print Station below.';
         }
       }
       return null;
@@ -718,7 +736,13 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     const relayConn = (connectorsData?.connectors || []).find(c => c.status === 'active' && c.online) || null;
     if (!pc && relayConn) {
       if (freshScan) {
-        await runRelayCommand(api, relayConn.id, 'scan', { fresh: true }).catch(() => { });
+        const scanOut = await runRelayCommand(api, relayConn.id, 'scan', { fresh: true, autoConnect: autoConnectOnThisScan && uiState.autoConnect }).catch(() => ({}));
+        if (Array.isArray(scanOut?.autoConnected) && scanOut.autoConnected.length) {
+          devices = await api('/api/owner/devices', { signal }).catch(() => devices);
+          invalidateAll();
+          onStateChange?.();
+          notify(`Auto-connected ${scanOut.autoConnected.length} ready printer${scanOut.autoConnected.length === 1 ? '' : 's'}: ${scanOut.autoConnected.join(', ')}.`);
+        }
         reported = await api('/api/owner/printers/scan', { signal }).catch(() => reported);
         if (nav?.isStale?.()) return;
       }
@@ -765,20 +789,184 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     if (nav?.isStale?.()) return;
   }
 
-  const allItems = buildUnifiedPrinters(pc, devices, reported);
-  const connected = allItems.filter(i => i.device?.active);
-  const connEval = evaluateConnectorPanel(pc, connectorsData, connected);
+  let allItems = buildUnifiedPrinters(pc, devices, reported);
+  let connected = allItems.filter(i => i.device?.active);
+  let connEval = evaluateConnectorPanel(pc, connectorsData, connected);
+
+  async function connectSinglePrinter(item, { nameOverride = null, replaceDeviceId = null, waitHeartbeat = true, promptConflict = true } = {}) {
+    const name = nameOverride || item?.name;
+    if (!name) throw new Error('Choose a printer.');
+    const s = item?.scanned;
+    const wasActive = Boolean(item?.device?.active);
+    let transferConfirmed = Boolean(uiState.replaceConfirmedFor);
+    if (pc?.connectorId && !pc.isCloudRelay) {
+      const pairConnector = async (transfer = false) => {
+        const pt = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
+        return api('/api/owner/connectors/pair', {
+          method: 'POST',
+          body: {
+            connectorId: pc.connectorId,
+            machineId: pc.machineId,
+            machineName: pc.machineName,
+            version: pc.connectorVersion,
+            pairingToken: pt.pairingToken,
+            ...(transfer ? { transfer: true } : {})
+          }
+        });
+      };
+      try {
+        await pairConnector(false);
+      } catch (pairErr) {
+        const isOwnershipConflict = pairErr.status === 409 && (
+          pairErr.details?.code === 'connector.ownership_conflict' ||
+          pairErr.details?.code === 'ownership_conflict' ||
+          /already registered to/i.test(pairErr.message || '')
+        );
+        if (isOwnershipConflict) {
+          if (!promptConflict) throw Object.assign(new Error('Connector registered to another shop.'), { cancelled: true });
+          const prevShop = pairErr.details?.ownerShopName || 'another shop';
+          if (!confirm(`This PC's connector is currently registered to "${prevShop}". Release it from "${prevShop}" and connect "${name}" to ${connEval.shop?.name || 'this shop'}?`)) {
+            throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
+          }
+          await pairConnector(true);
+          await connectorCall('/release', { method: 'POST' }).catch(() => { });
+          transferConfirmed = true;
+        } else {
+          throw pairErr;
+        }
+      }
+    }
+    const linked = await api('/api/owner/printers/autoconnect', {
+      method: 'POST',
+      body: {
+        name,
+        color: Boolean(s?.color),
+        duplex: Boolean(s?.duplex),
+        manual: false,
+        portName: s?.portName,
+        driverName: s?.driverName,
+        connectionType: s?.connectionType,
+        isDefault: Boolean(s?.isDefault),
+        paperSizes: s?.paperSizes,
+        resolutionDpi: s?.resolutionDpi,
+        machineName: pc?.machineName,
+        connectorId: pc?.connectorId,
+        connectorVersion: pc?.connectorVersion,
+        ...(replaceDeviceId ? { replaceDeviceId } : {})
+      }
+    });
+    try {
+      if (pc?.isCloudRelay) {
+        await runRelayCommand(api, pc.connectorId, 'connect-printer', {
+          url: location.origin,
+          token: linked.token,
+          printer: name,
+          shopId: connEval.shop?.id,
+          shopName: connEval.shop?.name,
+          ...(transferConfirmed ? { replace: true } : {})
+        });
+      } else {
+        try {
+          await connectorCall('/pair', {
+            method: 'POST',
+            body: {
+              url: location.origin,
+              token: linked.token,
+              printer: name,
+              shopId: connEval.shop?.id,
+              shopName: connEval.shop?.name,
+              ...(transferConfirmed ? { replace: true } : {})
+            }
+          });
+        } catch (bridgeErr) {
+          if (bridgeErr.status === 409 && bridgeErr.data?.error === 'linked-elsewhere') {
+            if (!promptConflict) throw Object.assign(new Error('Connector linked elsewhere.'), { cancelled: true });
+            const prevOwner = bridgeErr.data.shopName || bridgeErr.data.server || 'another shop';
+            if (!confirm(`This PC's connector is currently linked to ${prevOwner}. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"?`)) {
+              throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
+            }
+            await connectorCall('/pair', {
+              method: 'POST',
+              body: {
+                url: location.origin,
+                token: linked.token,
+                printer: name,
+                shopId: connEval.shop?.id,
+                shopName: connEval.shop?.name,
+                replace: true
+              }
+            });
+          } else {
+            throw bridgeErr;
+          }
+        }
+      }
+    } catch (bridgeErr) {
+      if (!wasActive && linked?.id) {
+        await api(`/api/owner/devices/${linked.id}`, { method: 'DELETE' }).catch(() => { });
+      }
+      throw bridgeErr;
+    }
+    uiState.replaceConfirmedFor = null;
+    let verified = false;
+    if (waitHeartbeat) {
+      for (let i = 0; i < 10; i++) {
+        await sleep(800);
+        const latest = (await api('/api/owner/devices').catch(() => [])).find(d => d.id === linked.id);
+        if (isOnline(latest)) { verified = true; break; }
+      }
+    }
+    return { linked, verified, name };
+  }
+
+  if (autoConnectOnThisScan && uiState.autoConnect && pc && !pc.isCloudRelay && !connEval.hasConflict && !pc.needsRelink && !uiState.busy) {
+    const newReady = allItems.filter(i => i.isLocal && !i.device && !i.otherPcDevice && !i.scanned?.isVirtual && !i.scanned?.windowsBlocking);
+    if (newReady.length) {
+      uiState.busy = true;
+      const linkedNames = [];
+      try {
+        for (const item of newReady) {
+          try {
+            await connectSinglePrinter(item, { waitHeartbeat: false, promptConflict: false });
+            linkedNames.push(item.name);
+          } catch (autoErr) {
+            if (autoErr?.cancelled) break;
+          }
+        }
+        if (linkedNames.length) {
+          invalidateAll();
+          devices = await api('/api/owner/devices', { signal }).catch(() => devices);
+          const freshStatus = await connectorCall('/status?printers=0', { timeout: 1500, signal }).catch(() => null);
+          if (freshStatus) {
+            pc.linked = freshStatus.linked;
+            pc.linkedPrinters = freshStatus.linkedPrinters;
+            pc.shopId = freshStatus.shopId;
+            pc.shopName = freshStatus.shopName;
+            pc.linkedHere = freshStatus.linkedHere;
+          }
+          allItems = buildUnifiedPrinters(pc, devices, reported);
+          connected = allItems.filter(i => i.device?.active);
+          connEval = evaluateConnectorPanel(pc, connectorsData, connected);
+          onStateChange?.();
+          notify(`Auto-connected ${linkedNames.length} ready printer${linkedNames.length === 1 ? '' : 's'}: ${linkedNames.join(', ')}.`);
+        }
+      } finally {
+        uiState.busy = false;
+      }
+    }
+  }
+
   const filtered = filterPrinterItems(allItems);
 
   const downloadHref = shopId ? `/api/owner/connector/download?shopId=${encodeURIComponent(shopId)}` : '/api/owner/connector/download';
-  const hasConnectorSetup = Boolean(devices.some(d => d.active) || connectorsData?.connectors?.some(c => c.status === 'active') || pc);
+  const stationExpanded = Boolean(station?.browserOnline || station?.emailReady);
   const stationCard = `
-    <section class="panel" style="margin-bottom:16px;" id="pc-zero-install">
+    <section id="pc-zero-install" style="margin-top:14px;">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
         <div>
           <span class="pc-eyebrow">ZERO-INSTALL PRINTING · NO .ZIP REQUIRED</span>
           <h2 style="margin:4px 0 2px;">Browser Auto-Print Station &amp; Cloud Email-to-Print</h2>
-          <p class="muted small" style="margin:0;">Accept Razorpay online payments and print paid orders immediately without installing any connector software.</p>
+          <p class="muted small" style="margin:0;">Accept Razorpay online payments and print paid orders from your browser or cloud printer email without running the Windows Connector.</p>
         </div>
         <span class="status-pill ${station?.ready ? 'status-ready' : 'status-payment'}">
           <span class="status-dot"></span> ${station?.emailReady ? 'Email-to-Print Ready' : station?.browserOnline ? 'Browser Station Live' : 'Ready when dashboard is open'}
@@ -816,27 +1004,30 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     ${container ? `<div style="display:flex;justify-content:flex-end;margin-bottom:12px;"><a class="secondary small" href="${downloadHref}" download="PrintFlow-Connector.zip">Download Connector (.zip)</a></div>` : `
     <div class="workhead">
       <div>
-        <h1>Print Setup</h1>
-        <p class="muted">Use Browser Auto-Print or Cloud Email-to-Print with zero downloads, or optionally pair the Windows Connector.</p>
+        <h1>Printers &amp; Connections</h1>
+        <p class="muted">Connected Windows printers are detected automatically. Scan, auto-connect, or configure B&amp;W, Colour, Duplex, and Default options to match your shop's requirements.</p>
+      </div>
+      <div class="workhead-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <a class="secondary small" id="pc-top-download" href="${downloadHref}" download="PrintFlow-Connector.zip">Download Connector (.zip)</a>
       </div>
     </div>`}
-    ${stationCard}
-    <details class="panel" ${hasConnectorSetup ? 'open' : ''}>
+    ${renderOverview(allItems, pc, connEval, escape)}
+    ${renderConnectorBanner(pc, connEval, escape, connectorsData)}
+    ${renderShopConnectors(pc, connEval, devices, escape)}
+    ${renderDiscoveryBar(pc, allItems, connEval, escape)}
+    <section class="pc-cards-section">
+      ${filtered.length
+      ? `<div class="pc-cards-grid">${filtered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
+      : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`}
+    </section>
+    <details class="panel" id="pc-zero-install-details" style="margin-top:18px;" ${stationExpanded ? 'open' : ''}>
       <summary style="cursor:pointer;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:12px;">
-        <span>Advanced: Windows Connector (Optional for multi-printer USB shops)</span>
-        <a class="secondary small" id="pc-adv-download" href="${downloadHref}" download="PrintFlow-Connector.zip">Download Connector (.zip)</a>
+        <span>Optional: Browser Auto-Print Station &amp; Cloud Email-to-Print (Zero-install fallback)</span>
+        <span class="status-pill ${station?.ready ? 'status-ready' : 'status-payment'}" style="font-size:12px;">
+          ${station?.emailReady ? 'Email Ready' : station?.browserOnline ? 'Browser Active' : 'Standby'}
+        </span>
       </summary>
-      <div style="margin-top:16px;">
-        ${renderOverview(allItems, pc, connEval, escape)}
-        ${renderConnectorBanner(pc, connEval, escape, connectorsData)}
-        ${renderShopConnectors(pc, connEval, devices, escape)}
-        ${renderDiscoveryBar(pc, allItems, escape)}
-        <section class="pc-cards-section">
-          ${filtered.length
-          ? `<div class="pc-cards-grid">${filtered.map(item => renderPrinterCard(item, pc, connEval, escape)).join('')}</div>`
-          : `<div class="panel pc-empty-state">${icon('printer')}<strong>No printers match this view</strong><p class="muted small">${allItems.length ? 'Try clearing your search or switching tabs.' : 'Connect a USB or network printer in Windows, then click Scan Printers.'}</p></div>`}
-        </section>
-      </div>
+      ${stationCard}
     </details>
     ${renderConfigModal(allItems, escape)}
     ${renderNetworkModal(pc, escape)}
@@ -890,7 +1081,6 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
       if (btn) btn.disabled = false;
     }
   });
-  document.querySelector('#pc-adv-download')?.addEventListener('click', e => e.stopPropagation());
   document.querySelector('#pc-station-ping')?.addEventListener('click', async e => {
     e.currentTarget.disabled = true;
     try {
@@ -919,6 +1109,11 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
   });
   const searchInput = document.querySelector('#pc-search');
   if (searchInput) searchInput.oninput = e => { uiState.search = e.target.value; updateFilteredCardsInPlace(); };
+  const autoConnectChk = document.querySelector('#pc-autoconnect');
+  if (autoConnectChk) autoConnectChk.onchange = e => {
+    uiState.autoConnect = e.target.checked;
+    setAutoConnectPref(uiState.autoConnect);
+  };
   const autoChk = document.querySelector('#pc-autorefresh');
   if (autoChk) autoChk.onchange = e => { uiState.autoRefresh = e.target.checked; };
 
@@ -926,16 +1121,45 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     if (uiState.scanning) return;
     uiState.scanning = true;
     uiState.freshScan = true;
+    uiState.autoConnectAfterScan = uiState.autoConnect;
     const button = document.querySelector('#pc-scan-btn');
     if (button) {
       button.disabled = true;
       button.textContent = 'Scanning…';
     }
-    rerender();
+    return rerender();
   };
   for (const id of ['pc-scan-btn', 'pc-retry-scan', 'pc-check-connector']) {
     document.getElementById(id)?.addEventListener('click', scan);
   }
+  const connectAllBtn = document.querySelector('#pc-connect-all');
+  if (connectAllBtn) connectAllBtn.onclick = async () => {
+    if (!pc || connEval.hasConflict || pc.needsRelink) return;
+    const readyUnlinked = allItems.filter(i => i.isLocal && !i.device?.active && !i.otherPcDevice && !i.scanned?.isVirtual && !i.scanned?.windowsBlocking);
+    if (!readyUnlinked.length) return;
+    connectAllBtn.disabled = true;
+    connectAllBtn.textContent = 'Connecting…';
+    uiState.busy = true;
+    const connectedNames = [];
+    try {
+      for (const item of readyUnlinked) {
+        try {
+          await connectSinglePrinter(item, { waitHeartbeat: false });
+          connectedNames.push(item.name);
+        } catch (err) {
+          if (err?.cancelled) break;
+          notify(`${item.name}: ${err.message}`);
+        }
+      }
+      if (connectedNames.length) {
+        onStateChange?.();
+        notify(`Connected ${connectedNames.length} printer${connectedNames.length === 1 ? '' : 's'}: ${connectedNames.join(', ')}.`);
+      }
+    } finally {
+      uiState.busy = false;
+    }
+    await rerender({ refresh: true });
+  };
   document.getElementById('pc-generate-link-code')?.addEventListener('click', async e => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -1031,125 +1255,10 @@ export async function renderPrinterConnectPage({ api, workspace, escape, notify,
     const itemKey = btn.dataset.pcKey;
     const replaceDeviceId = btn.dataset.replaceDevice || null;
     const item = allItems.find(i => (itemKey ? i.key === itemKey : sameName(i.name, name)));
-    const s = item?.scanned;
-    const wasActive = Boolean(item?.device?.active);
     btn.disabled = true; btn.textContent = 'Connecting…';
     uiState.busy = true;
     try {
-      let transferConfirmed = Boolean(uiState.replaceConfirmedFor);
-      if (pc?.connectorId && !pc.isCloudRelay) {
-        const pairConnector = async (transfer = false) => {
-          const pt = await api('/api/owner/connectors/pairing-token', { method: 'POST' });
-          return api('/api/owner/connectors/pair', {
-            method: 'POST',
-            body: {
-              connectorId: pc.connectorId,
-              machineId: pc.machineId,
-              machineName: pc.machineName,
-              version: pc.connectorVersion,
-              pairingToken: pt.pairingToken,
-              ...(transfer ? { transfer: true } : {})
-            }
-          });
-        };
-        try {
-          await pairConnector(false);
-        } catch (pairErr) {
-          const isOwnershipConflict = pairErr.status === 409 && (
-            pairErr.details?.code === 'connector.ownership_conflict' ||
-            pairErr.details?.code === 'ownership_conflict' ||
-            /already registered to/i.test(pairErr.message || '')
-          );
-          if (isOwnershipConflict) {
-            const prevShop = pairErr.details?.ownerShopName || 'another shop';
-            if (!confirm(`This PC's connector is currently registered to "${prevShop}". Release it from "${prevShop}" and connect "${name}" to ${connEval.shop?.name || 'this shop'}?`)) {
-              throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
-            }
-            await pairConnector(true);
-            await connectorCall('/release', { method: 'POST' }).catch(() => { });
-            transferConfirmed = true;
-          } else {
-            throw pairErr;
-          }
-        }
-      }
-      const linked = await api('/api/owner/printers/autoconnect', {
-        method: 'POST',
-        body: {
-          name,
-          color: Boolean(s?.color),
-          duplex: Boolean(s?.duplex),
-          manual: false,
-          portName: s?.portName,
-          driverName: s?.driverName,
-          connectionType: s?.connectionType,
-          isDefault: Boolean(s?.isDefault),
-          paperSizes: s?.paperSizes,
-          resolutionDpi: s?.resolutionDpi,
-          machineName: pc?.machineName,
-          connectorId: pc?.connectorId,
-          connectorVersion: pc?.connectorVersion,
-          ...(replaceDeviceId ? { replaceDeviceId } : {})
-        }
-      });
-      try {
-        if (pc?.isCloudRelay) {
-          await runRelayCommand(api, pc.connectorId, 'connect-printer', {
-            url: location.origin,
-            token: linked.token,
-            printer: name,
-            shopId: connEval.shop?.id,
-            shopName: connEval.shop?.name,
-            ...(transferConfirmed ? { replace: true } : {})
-          });
-        } else {
-          try {
-            await connectorCall('/pair', {
-              method: 'POST',
-              body: {
-                url: location.origin,
-                token: linked.token,
-                printer: name,
-                shopId: connEval.shop?.id,
-                shopName: connEval.shop?.name,
-                ...(transferConfirmed ? { replace: true } : {})
-              }
-            });
-          } catch (bridgeErr) {
-            if (bridgeErr.status === 409 && bridgeErr.data?.error === 'linked-elsewhere') {
-              const prevOwner = bridgeErr.data.shopName || bridgeErr.data.server || 'another shop';
-              if (!confirm(`This PC's connector is currently linked to ${prevOwner}. Move it to ${connEval.shop?.name || 'this shop'} and connect "${name}"?`)) {
-                throw Object.assign(new Error('Connection cancelled.'), { cancelled: true });
-              }
-              await connectorCall('/pair', {
-                method: 'POST',
-                body: {
-                  url: location.origin,
-                  token: linked.token,
-                  printer: name,
-                  shopId: connEval.shop?.id,
-                  shopName: connEval.shop?.name,
-                  replace: true
-                }
-              });
-            } else {
-              throw bridgeErr;
-            }
-          }
-        }
-      } catch (bridgeErr) {
-        if (!wasActive && linked?.id) {
-          await api(`/api/owner/devices/${linked.id}`, { method: 'DELETE' }).catch(() => { });
-        }
-        throw bridgeErr;
-      }
-      uiState.replaceConfirmedFor = null;
-      let verified = false;
-      for (let i = 0; i < 10; i++) {
-        await sleep(800);
-        const latest = (await api('/api/owner/devices').catch(() => [])).find(d => d.id === linked.id);
-        if (isOnline(latest)) { verified = true; break; }
-      }
+      const { verified } = await connectSinglePrinter(item, { nameOverride: name, replaceDeviceId, waitHeartbeat: true });
       notify(verified ? `${name} connected and verified.` : `${name} connected. Waiting for first connector heartbeat…`);
     } catch (err) {
       if (!err?.cancelled) notify(err.message);

@@ -146,6 +146,7 @@
   "POST /api/auth/webauthn/register-verify",
   "POST /api/connector/commands/:id/complete",
   "POST /api/connector/heartbeat",
+  "POST /api/connector/printers/autoconnect",
   "POST /api/connector/register",
   "POST /api/device/claim",
   "POST /api/device/heartbeat",

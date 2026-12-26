@@ -762,6 +762,247 @@ test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery,
   assert.doesNotMatch(currentHtml, /Connector ownership conflict/);
 });
 
+test('cloud-relay auto-connect connects ready physical printers, skips virtual/offline, and respects owner requirements', async t => {
+  const { db, request, owner } = await startServer(t);
+  const pt = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  assert.equal(pt.status, 200);
+
+  const reg = await request('/api/connector/register', {
+    method: 'POST',
+    body: {
+      connectorId: 'conn-auto-1',
+      machineId: 'm-auto-1',
+      machineName: 'AUTO-SHOP-PC',
+      version: '3.2.0',
+      pairingToken: pt.body.pairingToken
+    }
+  });
+  assert.equal(reg.status, 200);
+  const connTok = reg.body.connectorToken;
+  assert.ok(connTok);
+
+  const scannedList = [
+    { name: 'Canon PIXMA Ready', portName: 'USB001', driverName: 'Canon G3010', connectionType: 'Wired USB Cable', color: true, duplex: false, isDefault: true, isVirtual: false, windowsBlocking: false },
+    { name: 'HP LaserJet Ready', portName: 'IP_192.168.1.90', driverName: 'HP LaserJet Pro', connectionType: 'TCP/IP Network', color: false, duplex: true, isDefault: false, isVirtual: false, windowsBlocking: false },
+    { name: 'Microsoft Print to PDF', portName: 'PORTPROMPT:', driverName: 'Microsoft Print To PDF', isVirtual: true, windowsBlocking: false },
+    { name: 'Epson Unplugged USB', portName: 'USB002', driverName: 'Epson L3250', isVirtual: false, windowsBlocking: true, windowsState: 'usb_missing' }
+  ];
+
+  const sync1 = await request('/api/connector/printers/autoconnect', {
+    method: 'POST',
+    token: connTok,
+    body: { printers: scannedList, respectManualDisconnect: true, alreadyLinked: [] }
+  });
+  assert.equal(sync1.status, 200);
+  assert.equal(sync1.body.connected.length, 2);
+  assert.deepEqual(sync1.body.connected.map(p => p.name).sort(), ['Canon PIXMA Ready', 'HP LaserJet Ready']);
+
+  const devs1 = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(devs1.body.filter(d => d.active).length, 2);
+  const canon = devs1.body.find(d => d.name === 'Canon PIXMA Ready');
+  const hp = devs1.body.find(d => d.name === 'HP LaserJet Ready');
+  assert.equal(canon.color, 1);
+  assert.equal(hp.duplex, 1);
+
+  // Shop owner customizes Canon capabilities manually and disconnects HP
+  const customize = await request(`/api/owner/devices/${canon.id}`, {
+    method: 'PATCH',
+    cookie: owner,
+    body: { color: false, duplex: true }
+  });
+  assert.equal(customize.status, 200);
+  const delHp = await request(`/api/owner/devices/${hp.id}`, { method: 'DELETE', cookie: owner });
+  assert.equal(delHp.status, 200);
+
+  // Re-sync respects manual disconnect for HP and keeps owner requirements on Canon
+  const sync2 = await request('/api/connector/printers/autoconnect', {
+    method: 'POST',
+    token: connTok,
+    body: { printers: scannedList, respectManualDisconnect: true, alreadyLinked: ['Canon PIXMA Ready'] }
+  });
+  assert.equal(sync2.status, 200);
+  assert.equal(sync2.body.connected.length, 0);
+  assert.ok(sync2.body.skipped.some(s => s.name === 'HP LaserJet Ready' && s.reason === 'manually_disconnected'));
+  assert.ok(sync2.body.skipped.some(s => s.name === 'Canon PIXMA Ready' && s.reason === 'already_linked'));
+
+  const devs2 = await request('/api/owner/devices', { cookie: owner });
+  const canonAfter = devs2.body.find(d => d.id === canon.id);
+  const hpAfter = devs2.body.find(d => d.id === hp.id);
+  assert.equal(canonAfter.cap_source, 'manual');
+  assert.equal(canonAfter.color, 0);
+  assert.equal(canonAfter.duplex, 1);
+  assert.equal(hpAfter.active, 0);
+
+  // Explicit reconnect when respectManualDisconnect: false re-enables HP
+  const sync3 = await request('/api/connector/printers/autoconnect', {
+    method: 'POST',
+    token: connTok,
+    body: { printers: [scannedList[1]], respectManualDisconnect: false }
+  });
+  assert.equal(sync3.status, 200);
+  assert.equal(sync3.body.connected.length, 1);
+  const devs3 = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(devs3.body.find(d => d.id === hp.id).active, 1);
+  void db;
+});
+
+test('browser Scan Printers auto-connects ready physical printers and displays printers page directly', async t => {
+  const { normalizeConfig } = await import('../connector/config.js');
+  const db = await openDatabase({ url: null, path: ':memory:' });
+  const service = await createApp({ database: db });
+  const srv = service.app.listen(0, '127.0.0.1');
+  await new Promise(r => srv.once('listening', r));
+  const serverBase = `http://127.0.0.1:${srv.address().port}`;
+  const { createServer } = await import('node:http');
+
+  let cfg = normalizeConfig({ ConnectorId: 'ui-scan-conn', Url: serverBase, Printers: [] });
+  let shopId = null;
+  let shopName = null;
+  const workers = new Map();
+  const scannedPrinters = [
+    { name: 'Brother Auto Ready', portName: 'USB004', driverName: 'Brother HL-L2350DW', connectionType: 'Wired USB Cable', color: false, duplex: true, isDefault: true, isVirtual: false, windowsBlocking: false },
+    { name: 'Epson Offline', portName: 'USB005', driverName: 'Epson L3150', connectionType: 'Wired USB Cable', color: true, duplex: false, isDefault: false, isVirtual: false, windowsBlocking: true, windowsState: 'offline' }
+  ];
+
+  const bridgeSrv = createServer(createBridgeHandler({
+    state: () => ({
+      base: serverBase,
+      connectorId: cfg.ConnectorId,
+      connectorVersion: '3.2.0',
+      machineId: 'scan-mach-1',
+      machineName: 'SCAN-PC',
+      shopId,
+      shopName,
+      linked: workers.size > 0,
+      needsRelink: false,
+      printer: [...workers.values()][0]?.name || '',
+      linkedPrinters: [...workers.values()].map(w => ({ name: w.name, authFailed: false }))
+    }),
+    printers: async () => scannedPrinters,
+    drivers: async () => [],
+    pair: async ({ url, token, printer, shopId: reqShopId, shopName: reqShopName }) => {
+      shopId = reqShopId;
+      shopName = reqShopName;
+      cfg = normalizeConfig({ ...cfg, Url: url, ShopId: shopId, ShopName: shopName });
+      workers.set(printer.toLowerCase(), { name: printer, token });
+      return { printer, shopId, shopName };
+    }
+  }));
+  await new Promise(r => bridgeSrv.listen(0, '127.0.0.1', r));
+  const bridgeBase = `http://127.0.0.1:${bridgeSrv.address().port}`;
+  const { stopUpdates } = await import('../public/live.js');
+
+  class FakeEl {
+    constructor(tag, attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = attrs;
+      this.id = attrs.id || '';
+      this.disabled = 'disabled' in attrs;
+      this.textContent = '';
+      this.listeners = {};
+    }
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    set onclick(fn) { this.listeners.click = fn ? [fn] : []; }
+    async click() {
+      const ev = { currentTarget: this, target: this, preventDefault() {} };
+      for (const fn of (this.listeners.click || [])) await fn(ev);
+    }
+  }
+  let currentHtml = '';
+  let elements = [];
+  const doc = {
+    activeElement: null,
+    hidden: false,
+    body: {},
+    querySelectorAll(sel) {
+      const attrMatch = sel.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+      if (attrMatch) return elements.filter(el => attrMatch[1] in el.attrs);
+      return [];
+    },
+    querySelector(sel) {
+      if (sel.startsWith('#')) return elements.find(el => el.id === sel.slice(1)) || null;
+      return null;
+    },
+    getElementById(id) { return elements.find(el => el.id === id) || null; }
+  };
+  const prevGlobals = {
+    document: globalThis.document,
+    location: globalThis.location,
+    confirm: globalThis.confirm,
+    fetch: globalThis.fetch
+  };
+  const notices = [];
+  const origFetch = prevGlobals.fetch;
+  globalThis.document = doc;
+  globalThis.location = { origin: serverBase };
+  globalThis.confirm = () => true;
+  globalThis.fetch = (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith('http://127.0.0.1:17650')) {
+      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17650'.length), {
+        ...init,
+        headers: { ...(init.headers || {}), Origin: serverBase }
+      });
+    }
+    return origFetch(url, init);
+  };
+  t.after(async () => {
+    stopUpdates();
+    globalThis.document = prevGlobals.document;
+    globalThis.location = prevGlobals.location;
+    globalThis.confirm = prevGlobals.confirm;
+    globalThis.fetch = prevGlobals.fetch;
+    await new Promise(r => bridgeSrv.close(r));
+    await new Promise(r => srv.close(r));
+    await service.close();
+  });
+
+  const login = await origFetch(serverBase + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: serverBase },
+    body: JSON.stringify({ email: 'owner@smartprint.local', password: 'SmartPrintDemo!2026' })
+  });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const api = async (path, { method = 'GET', body } = {}) => {
+    const res = await origFetch(serverBase + path, {
+      method,
+      headers: { Origin: serverBase, Cookie: cookie, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data.error || 'Failed'), { status: res.status, details: data });
+    return data;
+  };
+  const escape = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const workspace = html => {
+    currentHtml = html;
+    elements = [];
+    const tagRe = /<(button|input|form)\b([^>]*)>/gi;
+    let m;
+    while ((m = tagRe.exec(html))) {
+      const attrs = {};
+      const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+      let a;
+      while ((a = attrRe.exec(m[2]))) attrs[a[1]] = a[2] ?? '';
+      elements.push(new FakeEl(m[1], attrs));
+    }
+  };
+  const { renderPrinterConnectPage } = await import('../public/printer-connect.js');
+
+  await renderPrinterConnectPage({ api, workspace, escape, notify: msg => notices.push(msg) });
+  // Normal Printers screen shows Scan Printers directly and keeps Zero-Install collapsed by default
+  assert.ok(doc.getElementById('pc-scan-btn'), 'Scan Printers button is present directly');
+  assert.ok(doc.getElementById('pc-connect-all'), 'Connect Ready button shows for ready printer');
+  assert.doesNotMatch(currentHtml, /<details class="panel" open>/);
+
+  // Clicking Scan Printers auto-connects the Ready physical printer while leaving the Offline one unconnected
+  await doc.getElementById('pc-scan-btn').click();
+  const devs = await api('/api/owner/devices');
+  assert.equal(devs.filter(d => d.active).length, 1);
+  assert.equal(devs.find(d => d.active).name, 'Brother Auto Ready');
+  assert.ok(notices.some(n => n.includes('Auto-connected 1 ready printer: Brother Auto Ready')));
+});
+
 test('Windows integration: real getWindowsPrinters and probePrinterCapabilities on win32', { skip: process.platform !== 'win32' }, async () => {
   const printers = await getWindowsPrinters();
   assert.ok(Array.isArray(printers));

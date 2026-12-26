@@ -5,7 +5,7 @@ import { cleanPrinterList, setScannedPrinters, clearScannedPrinters } from './wi
 const now = () => new Date().toISOString();
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
-export function connectorRelayRoutes(app, { db, audit, onProgress = null }) {
+export function connectorRelayRoutes(app, { db, audit, onProgress = null, autoconnectPrinter = null }) {
   app.post('/api/connector/register', async (req, res) => {
     const connectorId = String(req.body.connectorId || '').trim().slice(0, 100);
     if (!connectorId) throw fail(400, 'Connector identity is required.');
@@ -123,6 +123,78 @@ export function connectorRelayRoutes(app, { db, audit, onProgress = null }) {
 
   app.get('/api/connector/bundle', async (req, res) => {
     res.json(connectorBundlePayload());
+  });
+
+  app.post('/api/connector/printers/autoconnect', async (req, res) => {
+    if (!autoconnectPrinter) throw fail(500, 'Printer auto-connect helper unavailable.');
+    const rawPrinters = Array.isArray(req.body.printers) ? req.body.printers : [];
+    const cleaned = cleanPrinterList(rawPrinters).map(p => ({
+      ...p,
+      connectorId: req.connector.id,
+      machineName: req.connector.machine_name || 'Windows PC'
+    }));
+    if (cleaned.length) {
+      setScannedPrinters(req.connector.shop_id, req.connector.id, cleaned);
+      await db.query('UPDATE connectors SET last_scan=$1 WHERE id=$2', [now(), req.connector.id]).catch(() => {});
+    }
+    const respectManualDisconnect = req.body.respectManualDisconnect !== false;
+    const alreadyLinked = new Set(
+      (Array.isArray(req.body.alreadyLinked) ? req.body.alreadyLinked : [])
+        .map(n => String(n || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const eligible = cleaned.filter(p => (
+      !p.isVirtual &&
+      !p.windowsBlocking &&
+      !/^(?:microsoft print to pdf|microsoft xps|onenote|fax|send to onenote)/i.test(p.name)
+    ));
+    const connected = [];
+    const skipped = [];
+    for (const p of eligible) {
+      const lowerName = p.name.toLowerCase();
+      if (alreadyLinked.has(lowerName)) {
+        const resKeep = await autoconnectPrinter({
+          shopId: req.connector.shop_id,
+          actorId: req.connector.id,
+          name: p.name,
+          color: Boolean(p.color),
+          duplex: Boolean(p.duplex),
+          portName: p.portName || null,
+          driverName: p.driverName || null,
+          connectionType: p.connectionType || null,
+          isDefault: Boolean(p.isDefault),
+          paperSizes: p.paperSizes,
+          resolutionDpi: p.resolutionDpi,
+          machineName: req.connector.machine_name || 'Windows PC',
+          connectorId: req.connector.id,
+          connectorVersion: req.connector.version || null,
+          skipIfManuallyDisconnected: respectManualDisconnect,
+          skipIfAlreadyLinked: true
+        });
+        skipped.push({ name: p.name, reason: resKeep.reason || 'already_linked', id: resKeep.id });
+        continue;
+      }
+      const out = await autoconnectPrinter({
+        shopId: req.connector.shop_id,
+        actorId: req.connector.id,
+        name: p.name,
+        color: Boolean(p.color),
+        duplex: Boolean(p.duplex),
+        portName: p.portName || null,
+        driverName: p.driverName || null,
+        connectionType: p.connectionType || null,
+        isDefault: Boolean(p.isDefault),
+        paperSizes: p.paperSizes,
+        resolutionDpi: p.resolutionDpi,
+        machineName: req.connector.machine_name || 'Windows PC',
+        connectorId: req.connector.id,
+        connectorVersion: req.connector.version || null,
+        skipIfManuallyDisconnected: respectManualDisconnect
+      });
+      if (out.skipped) skipped.push(out);
+      else connected.push(out);
+    }
+    res.json({ ok: true, connected, skipped });
   });
 
   app.post('/api/connector/commands/:id/complete', async (req, res) => {

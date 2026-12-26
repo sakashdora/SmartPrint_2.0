@@ -174,7 +174,7 @@ export function buildConnectorZip({ origin, pairingToken = null }) {
     '   (Runs in the background & auto-starts with Windows; safe to close the setup window!)',
     '   (Pre-linked to your shop: no browser localhost permissions required!)',
     '   (Requires Node.js from https://nodejs.org if not already installed.)',
-    '3. Go back to the Printers page in any browser and click Connect on your printer.',
+    '3. Ready printers connect automatically. Open Printers in your browser to customize B&W/Colour, Duplex, or Default settings.',
     ''
   ].join('\r\n');
 
